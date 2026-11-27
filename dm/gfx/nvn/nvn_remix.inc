@@ -265,28 +265,34 @@ static inline void nxr_pbr_apply(const uint64_t pbr[2]) {
 // depth: a G-buffer pass before a shadow pass that also writes a colour target, however large the shadow map (Fire Emblem: Three Houses draws its 1024x1024 shadow depth beside
 // an R32Float target, and its G-buffer has four). Level 0 of a single-sampled 2D texture only.
 // A pass that does not attach it reads the texture itself. A pass that attaches it (Three Houses' tone mapping and interface passes keep the scene depth attached) cannot, and
-// reads a copy: taken as that pass opens, and again only after a pass that had it attached wrote depth (a clear, or a draw with depth writes on: fb_prepare's g_fb_dwrote)
-static id<MTLTexture> g_nxr_dsnap; static int g_nxr_dsnap_stale = 1, g_nxr_depth_att; static uint64_t g_nxr_depth_rank, g_nxr_dsnaps;
+// reads a copy, taken as that pass opens. It is taken again only when both hold:
+//   - a pass that had the scene depth attached wrote depth since the copy: a depth clear (the pass's load action or a clear triangle) or a draw with the depth test and depth
+//     writes on, which is what fb_prepare records in g_fb_dwrote for the host's own same-pass depth reads. A pass that only tests against it (the interface, a decal pass) does
+//     not. With DM_NVN_FB_SNAP=0 fb_prepare records nothing, so every pass that attached it counts as a writer;
+//   - the opening pass is not the one before it going on: the host ends and reopens a long pass on the same targets (DM_NVN_PASS_SPLIT, a mid-pass copy, a compute
+//     dispatch), and NVN has no passes, only the targets the game set, so those draws keep the copy the first part opened with, as they would unsplit
+static id<MTLTexture> g_nxr_dsnap; static int g_nxr_dsnap_stale = 1, g_nxr_dsnap_valid, g_nxr_depth_att; static uint64_t g_nxr_depth_rank, g_nxr_dsnaps, g_nxr_dsnap_kept; static const void *g_nxr_last_c0, *g_nxr_last_d; static uint64_t g_nxr_last_nc;   // last_*: the targets of the game pass opened before this one
 static void nxr_pass_end(void) {   // a game render pass ends (rp_end_at), its write record still in place
-    if (g_nxr_depth_att && g_fb_pass == g_stat_pass && (g_fb_dwrote & FB_DS_DEPTH)) g_nxr_dsnap_stale = 1;
+    if (g_nxr_depth_att && (!fb_mode() || (g_fb_pass == g_stat_pass && (g_fb_dwrote & FB_DS_DEPTH)))) g_nxr_dsnap_stale = 1;
     g_nxr_depth_att = 0;
 }
-static uint64_t nxr_depth_copy(void) {   // the copy's resource ID, 0 when it cannot be made
-    __unsafe_unretained id<MTLTexture> d = g_nxr_depth;
+static uint64_t nxr_depth_copy(int going_on) {   // the copy's resource ID, 0 when it cannot be made. going_on: the pass before, reopened: a copy that exists is kept
+    __unsafe_unretained id<MTLTexture> d = g_nxr_depth; int had = g_nxr_dsnap_valid;   // a copy of this texture taken in this frame
     if (!g_nxr_dsnap || g_nxr_dsnap.width != d.width || g_nxr_dsnap.height != d.height || g_nxr_dsnap.pixelFormat != d.pixelFormat) {
         MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:d.pixelFormat width:d.width height:d.height mipmapped:NO];
         sd.usage = MTLTextureUsageShaderRead; sd.storageMode = MTLStorageModePrivate;
         if (g_nxr_dsnap) defer_obj_release(g_nxr_dsnap);
-        g_nxr_dsnap = [g_dev newTextureWithDescriptor:sd]; g_nxr_dsnap_stale = 1;
+        g_nxr_dsnap = [g_dev newTextureWithDescriptor:sd]; g_nxr_dsnap_stale = 1; had = g_nxr_dsnap_valid = 0;
         if (!g_nxr_dsnap) { RED_ONCE(180, "scene depth: cannot create the %lux%lu copy for the passes that attach it", (unsigned long)d.width, (unsigned long)d.height); return 0; }
         res_add(g_nxr_dsnap);
     }
-    if (g_nxr_dsnap_stale) {
+    if (g_nxr_dsnap_stale && going_on && had) g_nxr_dsnap_kept++;
+    else if (g_nxr_dsnap_stale) {
         id<MTL4ComputeCommandEncoder> bl = blit();
         enc_b_copy_texture(bl, d, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(d.width, d.height, 1), g_nxr_dsnap, 0, 0, MTLOriginMake(0, 0, 0));
-        g_nxr_dsnap_stale = 0; g_nxr_dsnaps++;
+        g_nxr_dsnap_stale = 0; g_nxr_dsnap_valid = 1; g_nxr_dsnaps++;
         if (g_nxr_dsnaps == 1 || g_nxr_dsnaps == 10 || g_nxr_dsnaps == 100 || g_nxr_dsnaps % 10000 == 0)
-            MLOG("scene depth: copy #%llu for a pass that attaches it (frame %llu, pass %llu, %lux%lu)", (unsigned long long)g_nxr_dsnaps, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass + 1, (unsigned long)d.width, (unsigned long)d.height);
+            MLOG("scene depth: copy #%llu for a pass that attaches it (frame %llu, pass %llu, %lux%lu; %llu reopened passes kept theirs)", (unsigned long long)g_nxr_dsnaps, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass + 1, (unsigned long)d.width, (unsigned long)d.height, (unsigned long long)g_nxr_dsnap_kept);
     }
     return g_nxr_dsnap.gpuResourceID._impl;
 }
@@ -296,20 +302,23 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     uint64_t f = atomic_load(&g_cur_frame);
     if (g_nxr_pend.count && f != g_nxr_pend_frame) nxr_dump_flush();
     if (!g_nxr_depth_on) return;
-    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; }
+    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; }
     id<MTLTexture> dt = pd.depthAttachment.texture ?: pd.stencilAttachment.texture, droot = dt, sroot = g_nxr_depth;
     while (droot.parentTexture) droot = droot.parentTexture;
     while (sroot.parentTexture) sroot = sroot.parentTexture;
+    uint64_t nc = 0; for (NSUInteger i = 0; i < 8; i++) nc += pd.colorAttachments[i].texture != nil;
+    const void *c0 = (__bridge const void *)pd.colorAttachments[0].texture, *dp = (__bridge const void *)droot;
+    int going_on = dp && c0 == g_nxr_last_c0 && dp == g_nxr_last_d && nc == g_nxr_last_nc;   // the same targets as the pass before: that pass, reopened
+    g_nxr_last_c0 = c0; g_nxr_last_d = dp; g_nxr_last_nc = nc;
     g_nxr_depth_att = g_nxr_depth && sroot == droot;
-    uint64_t rid = !g_nxr_depth ? 0 : g_nxr_depth_att ? nxr_depth_copy() : g_nxr_depth.gpuResourceID._impl;
+    uint64_t rid = !g_nxr_depth ? 0 : g_nxr_depth_att ? nxr_depth_copy(going_on) : g_nxr_depth.gpuResourceID._impl;
     nxr_slot_set(0, rid ? rid : g_nxr_fb_rid[0]);
     dt = pd.depthAttachment.texture;
     if (!dt || pd.depthAttachment.level || dt.textureType != MTLTextureType2D || dt.sampleCount > 1 || !nxr_pf_depth(dt.pixelFormat) || !(dt.usage & MTLTextureUsageShaderRead)) return;
-    uint64_t nc = 0; for (NSUInteger i = 0; i < 8; i++) nc += pd.colorAttachments[i].texture != nil;
     uint64_t rank = nc << 48 | (uint64_t)dt.width * dt.height;
     if (!nc || rank < g_nxr_depth_rank) return;
     g_nxr_depth_rank = rank;
     if (dt == g_nxr_depth) return;
     { static int nl; if (nl++ < 8) MLOG("scene depth: %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu (%llu colour targets)", (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)dt.pixelFormat, (__bridge void *)dt, g_stat_pass + 1, (unsigned long long)f, (unsigned long long)nc); }
-    g_nxr_depth = dt; g_nxr_dsnap_stale = 1; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale
+    g_nxr_depth = dt; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale
 }
