@@ -96,7 +96,7 @@ Open:
 
 ## Texture dump
 
-At each upload of a texture from the game's storage (`tex_mtl_`'s first upload and its re-uploads, on the submit thread):
+At each upload of a texture from the game's storage, on the submit thread. There are three: `tex_mtl_`'s first upload of a texture the CPU wrote before its first use, its re-uploads, and `tex_init_fill`, which fills a texture once from its storage on first use (a pool the CPU cannot access or does not cache, or storage the CPU flushed). The third was missing at first: Fire Emblem: Three Houses loads its model and environment textures (up to 2048x2048 BC1 / BC3) into `CPU_NO_ACCESS` pools, about 16,000 on the way into a monastery scene against about 950 of the first kind, so a dump held 22 interface textures and none of the scene's. A buffer-to-texture copy is not hooked: its bytes are a staging buffer's, in the copy's layout, and may cover part of a level.
 
 - **Which textures.** `NVN_TEXTURE_TARGET_2D`, single-sampled, with a float-class Metal format (normalized, float or block-compressed; no integer, depth or stencil formats), outside sparse pools. Arrays, cube maps, 3D textures, buffer textures and textures that read guest memory in place are skipped. A storage uploaded more than 8 times is left alone from then on: the CPU is rewriting it (a movie frame, a streamed atlas).
 - **The hash.** XXH64, seed 0, over level 0, layer 0: the bytes deswizzled into rows (`nvn_deswizzle`), in the texture's own format, whole blocks for compressed formats, `ceil(width / block width) x block bytes` per row and `ceil(height / block height)` rows. Written as 16 lowercase hex digits. Mip levels, the NVN format and the size are not part of it.
@@ -151,7 +151,7 @@ Memory: overrides stay loaded until the host exits. Each is a shared-storage tex
 | Boundary | Change | With no switch set |
 |---|---|---|
 | `nvn_mtl.m`, device start (`g_ft` creation) | The fragment argument table's `maxTextureBindCount` is `nxr_ft_textures()`: 1, or 4 with a hook on | 1, as before |
-| `nvn_mtl.m` `tex_mtl_`, first upload and re-upload | `nxr_uploaded()`: hash, dump request, override lookup | One untaken branch on `g_nxr_tex_on` |
+| `nvn_mtl.m` `tex_mtl_` (first upload and re-upload) and `tex_init_fill` | `nxr_uploaded()`: hash, dump request, override lookup | One untaken branch on `g_nxr_tex_on` |
 | `nvn_mtl.m` `encode_args_full`, fragment texture bindings | `nxr_bind()` replaces the resource ID and notes the maps; the three exits set slots 2 and 3 | One untaken branch on `g_nxr_ovr_on` each |
 | `nvn_mtl.m`, game render pass open (after `ms_note`) | `nxr_pass_open()`: stand-ins made once, pending dumps flushed, the depth copy taken, slot 1 set | One untaken branch on `g_nxr_any` |
 | `nvn_mtl.m` `rp_end_at` | `nxr_pass_end()`: whether the ending pass wrote the scene depth | One untaken branch on `g_nxr_any` |

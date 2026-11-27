@@ -5357,6 +5357,7 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
         return 0;
     }
     if (pkg_upload(t, NULL, mt, 0, nil, NULL, 0, NULL) != mt) return 0;
+    if (__builtin_expect(g_nxr_tex_on, 0)) { uint8_t first = 0; nxr_uploaded(t, mt, &first); }   // nvn_remix.inc: a texture filled once from its storage is hashed as an uploaded one is
     int why = no_cpu ? 0 : uncached ? 1 : 2;
     static uint64_t n[3]; if (n[why]++ < 4) MLOG("initial content: ser=%llu %ux%ux%u format %#x filled from its storage, %s (%llu so far)", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format,
                                                  (const char *[]){"a CPU_NO_ACCESS pool's", "a CPU_UNCACHED pool's", "flushed by the CPU before its first use"}[why], (unsigned long long)n[why]);

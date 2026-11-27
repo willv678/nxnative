@@ -165,7 +165,7 @@ static void nxr_dump_flush(void) {
     char mp[1100]; snprintf(mp, sizeof mp, "%s/manifest.tsv", g_nxr_dump_dir);
     FILE *mf = fopen(mp, "a"); if (mf && !ftello(mf)) fputs("hash\twidth\theight\tlevels\tnvn_format\tmetal_format\tsrgb\n", mf);
     unsigned nok = 0;
-    for (NSArray *e in list) {
+    for (NSArray *e in list) @autoreleasepool {   // a scene load queues thousands: each one's readback texture and buffer (16 MB at 2048x2048) go before the next
         id<MTLTexture> t = e[0]; uint64_t hash = [e[1] unsignedLongLongValue]; int srgb = nxr_pf_is_srgb((uint32_t)t.pixelFormat);
         NSUInteger w = t.width, h = t.height;
         MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srgb ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
@@ -204,8 +204,13 @@ static NxrOv *nxr_override(uint64_t hash) {
                                        (unsigned long)ov->albedo.mipmapLevelCount, ov->normal ? ", normal" : "", ov->rough ? ", roughness" : "");
     return ov;
 }
-// A texture just uploaded from the game's storage (first upload or re-upload; submit thread): mt holds, or will hold once the upload batch runs, the bytes at t->mem. *count: the
-// uploads of this storage so far
+// A texture just uploaded from the game's storage (submit thread): mt holds, or will hold once the upload batch runs, the bytes at t->mem. *count: the uploads of this storage
+// so far. Three places in nvn_mtl.m call it, one for each way the storage's bytes reach a host texture:
+//   - tex_mtl_: the first upload of a texture the CPU wrote before its first use, and each re-upload after the CPU writes it again (NvPkg, which keeps the count);
+//   - tex_init_fill: a texture made on first use and filled once from its storage, in a pool the CPU cannot access or does not cache, or flushed by the CPU first. Most of a
+//     game's packaged assets come this way: Fire Emblem: Three Houses loads its models' textures (up to 2048x2048 BC1 / BC3) into CPU_NO_ACCESS pools, about 16,000 of them on
+//     the way into a monastery scene against about 950 of the first kind, and with only the first kind hooked a dump held 22 interface textures and no environment texture.
+// A buffer -> texture copy (copy_b2t) is not one: its bytes are a staging buffer's, in the copy's own layout, and may cover part of a level
 static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count) {
     if (!mt) return;
     if (g_nxr_ovr_on) objc_setAssociatedObject(mt, &g_nxr_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // a reused texture object: its earlier content's override goes
