@@ -167,7 +167,7 @@ static void geo_mesh_ft_change(void);   // nvn_geometry.inc
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip, g_vbuf_copies, g_vbuf_copy_bytes;   // copies: vertex streams at addresses not 4-byte aligned (vbuf_unaligned)
 static id<MTL4ArgumentTable> g_present_args;
 // nvn_remix.inc: the opt-in scene depth, texture dump and texture override hooks (DM_EXPOSE_SCENE_DEPTH, DM_TEX_DUMP_DIR, DM_TEX_OVERRIDE_DIR). All three flags are 0 unless one is set
-static int g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on;
+static int g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on, g_nxr_bind_on;   // bind_on: nxr_bind is called (an override folder, or DM_CTL texdump_scene collecting a frame)
 static int nxr_ft_textures(void);
 static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count);
 static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[2]);
@@ -16157,7 +16157,7 @@ static int encode_args_full(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stag
                 else if (vtt == MTLTextureTypeTextureBuffer || b->dtt == MTLTextureTypeTextureBuffer) { tex_mis_note(sh, nvn_stage, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "a buffer texture: the slot reads 0 (dummy)"); t = nil; }
                 else tex_mis_note(sh, nvn_stage, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "bound as is"); }
             if (t && b->dpf == NVN_DPF_FLOAT && mtl_pf_dpf((MTLPixelFormat)vpf) != NVN_DPF_FLOAT) { uint64_t r2 = 0; id<MTLTexture> v = tex_float_fit(tid, t, &r2); if (v) { t = v; trid = r2; } }   // see tex_float_fit
-            if (__builtin_expect(g_nxr_ovr_on, 0) && t && nvn_stage == 1 && snap < 0 && b->dtt == (uint8_t)MTLTextureType2D && t.textureType == MTLTextureType2D) nxr_bind(&t, &trid, nxr_pbr);   // a texture override (nvn_remix.inc)
+            if (__builtin_expect(g_nxr_bind_on, 0) && t && nvn_stage == 1 && snap < 0 && b->dtt == (uint8_t)MTLTextureType2D && t.textureType == MTLTextureType2D) nxr_bind(&t, &trid, nxr_pbr);   // a texture override, or a binding texdump_scene collects (nvn_remix.inc)
             if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; }
             else if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) t = tbuf_shadow(tid, t, &trid);   // see tbuf_shadow
             slots[aid] = trid;

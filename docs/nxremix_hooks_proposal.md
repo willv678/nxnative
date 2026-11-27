@@ -24,11 +24,13 @@ So: anisotropy is not rebuilt, and the two hooks below are new.
 |---|---|
 | `DM_EXPOSE_SCENE_DEPTH=1` | The frame's scene depth in fragment texture slot 1 of every game render pass: the texture itself, or a copy in the passes that attach it |
 | `DM_TEX_DUMP_DIR=<dir>` | Each 2D texture uploaded from the game's storage, once per content hash, as `<dir>/<hash>.png`, with a row in `<dir>/manifest.tsv`. The host makes the folder |
+| `DM_TEX_DUMP_MIN_DIM=<px>` | With `DM_TEX_DUMP_DIR`: only textures whose width and height are both at least `<px>` (512 leaves out interface pieces and icons). The others are not hashed either, unless `DM_TEX_OVERRIDE_DIR` is set |
+| `DM_TEX_DUMP_SCENE=1` | With `DM_TEX_DUMP_DIR`: nothing is dumped at upload. Each `DM_CTL` `texdump_scene` line (Mac) dumps the 2D textures fragment shaders bind in the next frame ([below](#one-frames-textures-texdump_scene)) |
 | `DM_TEX_OVERRIDE_DIR=<dir>` | `<dir>/<hash>_albedo.ktx2` drawn in place of the texture with that hash; `<hash>_normal.ktx2` and `<hash>_rough.ktx2` in fragment texture slots 2 and 3 of the draws that bind it |
 
 | `DM_APP_POOL_MB=<MB>` | An application pool of that size instead of the profile's `app_pool`, for a run patched to render above the console's resolution ([below](#application-pool-for-a-higher-render-resolution)). Not a graphics hook: `hle_svc.c` |
 
-All of them are read once at start (the first three when the Metal device is made). Setting them later through `DM_CTL`'s `env` does nothing.
+All of them are read once at start (the graphics ones when the Metal device is made). Setting them later through `DM_CTL`'s `env` does nothing.
 
 ## Metal binding slots
 
@@ -103,6 +105,29 @@ At each upload of a texture from the game's storage, on the submit thread. There
 - **The file.** `<dir>/<hash>.png`: level 0, 8-bit RGBA with straight alpha, drawn by the GPU from the uploaded texture and read back. The values are the stored ones: an sRGB texture is drawn into an sRGB target, so the PNG holds its sRGB-encoded bytes (within one step of rounding), and a linear texture's values go in unchanged. No channel swizzle of any view is applied. BC4 and BC5 come out as red and red-green; float formats are clamped to 0..1. "Linear" in the directive is read as "deswizzled": no gamma conversion is done.
 - **When.** The file is written at the first render pass of the next frame, after waiting for the GPU (a stall per frame that has new textures: this is a capture mode). Written as `<hash>.png.part` and renamed, so a reader never sees half a file. A hash whose file exists is not written again, in this run or a later one. Textures uploaded in the last frame before the host exits are not saved.
 - **The manifest.** `<dir>/manifest.tsv`, appended: `hash`, `width`, `height`, `levels`, `nvn_format` (hex), `metal_format` (`MTLPixelFormat`, decimal), `srgb` (0 or 1: whether the game's texture is an sRGB format).
+- **The cost from boot.** With `DM_TEX_DUMP_DIR` alone, every texture a scene load fills is hashed on the submit thread and dumped at the next frame: thousands of GPU waits and PNG encodes (Three Houses' 16,000 into a monastery scene, many at 2048x2048) stall the load. The two switches below are for that.
+
+### Smaller dumps: a size floor and one frame's textures
+
+`DM_TEX_DUMP_MIN_DIM=<px>` skips a texture whose level 0 is narrower or shorter than `<px>` before it is hashed, so it costs neither the deswizzle and hash nor the dump. With `DM_TEX_OVERRIDE_DIR` also set the hash is still taken (an override may name it) but the texture is not dumped.
+
+#### One frame's textures: texdump_scene
+
+`DM_TEX_DUMP_SCENE=1` keeps the upload path to hashing: each hashed texture (at or above the size floor) is tagged with its hash, NVN format and level count, and nothing is queued. On the Mac, a `texdump_scene` line in the `DM_CTL` file asks for the next frame: from the first game render pass of the frame after the one going on, every fragment-stage 2D binding that resolves to a tagged texture (in `encode_args_full`, before any override replaces it) is collected once per hash. At the first pass of the frame after that, the collected hashes not saved before go through the dump above, all at once: one GPU wait, then one PNG each. The log line
+
+```
+DM_CTL texdump_scene: frame F bound N hashed 2D textures in fragment shaders, M not saved before; K bindings had no hash (DM_TEX_DUMP_MIN_DIM or not hashable)
+```
+
+gives what was found. Bindings with no hash are the game's render targets, textures under the floor and those the dump skips. `encode_args_full` encodes each argument block at least once per render pass, so every binding of every pass in the frame is seen; vertex-stage reads, arrays and cubes are not collected, as for overrides. A texture re-uploaded during the frame drops out. Without `DM_TEX_DUMP_SCENE`, `texdump_scene` still works, but the upload path has dumped most of them already. With no `DM_TEX_DUMP_DIR` it logs a red line and does nothing.
+
+For Track 1, entering a 3D scene and then dumping it:
+
+```
+DM_TEX_DUMP_DIR=<scratch>/nxremix/texdump DM_TEX_DUMP_SCENE=1 DM_TEX_DUMP_MIN_DIM=512 DM_CTL=<scratch>/nxremix/ctl ...
+# in the scene:
+echo texdump_scene >> <scratch>/nxremix/ctl
+```
 
 ## Texture overrides
 
@@ -152,8 +177,10 @@ Memory: overrides stay loaded until the host exits. Each is a shared-storage tex
 |---|---|---|
 | `nvn_mtl.m`, device start (`g_ft` creation) | The fragment argument table's `maxTextureBindCount` is `nxr_ft_textures()`: 1, or 4 with a hook on | 1, as before |
 | `nvn_mtl.m` `tex_mtl_` (first upload and re-upload) and `tex_init_fill` | `nxr_uploaded()`: hash, dump request, override lookup | One untaken branch on `g_nxr_tex_on` |
-| `nvn_mtl.m` `encode_args_full`, fragment texture bindings | `nxr_bind()` replaces the resource ID and notes the maps; the three exits set slots 2 and 3 | One untaken branch on `g_nxr_ovr_on` each |
+| `nvn_mtl.m` `encode_args_full`, fragment texture bindings | `nxr_bind()` replaces the resource ID and notes the maps; the three exits set slots 2 and 3. During a `texdump_scene` frame it also collects the binding's texture | One untaken branch on `g_nxr_bind_on` (the binding) and `g_nxr_ovr_on` (the exits) each; `g_nxr_bind_on` is `g_nxr_ovr_on` outside a `texdump_scene` frame |
 | `nvn_mtl.m`, game render pass open (after `ms_note`) | `nxr_pass_open()`: stand-ins made once, pending dumps flushed, the depth copy taken, slot 1 set | One untaken branch on `g_nxr_any` |
+| `nvn_remix.inc` `nxr_pass_open()` with a dump folder | `nxr_cap_step()`: takes a `texdump_scene` request, starts and ends the collected frame and queues its dumps | Not reached |
+| `dm/host/hle_hid.c` `ctl_main` (Mac `DM_CTL`), `dm/host/tests/t_hid.c` | `texdump_scene` line calls `dm_gfx_texdump_scene()` (an atomic flag); the test's stub of it | A line nobody writes |
 | `nvn_mtl.m` `rp_end_at` | `nxr_pass_end()`: whether the ending pass wrote the scene depth | One untaken branch on `g_nxr_any` |
 | `NvPkg`, `NvShader` | One `uint8_t` upload count; two `uint64_t` map resource IDs | Unused fields |
 | `g_red_once` | 179 to 181 (two new red lines) | Unused entries |
@@ -161,7 +188,7 @@ Memory: overrides stay loaded until the host exits. Each is a shared-storage tex
 | `dm/host/tests/t_heap_size.c` | The switch's rule, and a larger pool applied in a child process | Tests only |
 | `dm/gfx/nvn/nvn_remix_ktx2.h` | New: formats, parser, texture | Not called |
 | `dm/gfx/tests` | `t_remix_ktx2.c`, `t_remix_ktx2_mtl.m`, `t_remix_ktx2_fixture.h`, two build rules | Tests only |
-| `docs/env_switches.tsv` | Three rows | Documentation |
+| `docs/env_switches.tsv` | Five rows | Documentation |
 
 The hooks change nothing in the shader translation chain. The branch does pin the chain by hand, for testing against the installed Fire Emblem: Three Houses app only (not for upstream): `dmsh_chain.h` names `ac039319bdb1`, the chain of that app's libraries, and `dmsh_abi.h` sets `DMSH_BLEND_ROUND_BITS` back to 2, the layout those libraries were built with (`main` has 3 since PR #3348; `DMSH_ROUND_F16` does not fit and is never sent, which changes nothing on a Mac whose GPU converts 16-bit float targets toward zero). The other ABI difference, `DMSH_MWA_FC`, needs nothing: the host sets it only on a library that declares it. On this branch `test_nsp_chain.py`'s four header tests and `t_rop_round`'s five forced-F16 checks fail because of the pin.
 
@@ -192,7 +219,7 @@ Suggested first checks, in order:
 
 1. No switch set: a stock run with this host, compared with `main`'s (the picture must be identical; `scripts/regress.py check --games`).
 2. `DM_EXPOSE_SCENE_DEPTH=1` alone with stock shaders: the picture must again be identical (nothing reads slot 1). The log's `scene depth:` line must name the `Depth32Float_Stencil8` target at the render resolution with 4 colour targets, and the `copy #` lines give the copies per frame; compare the frame time with step 1.
-3. `DM_TEX_DUMP_DIR` alone: PNGs and `manifest.tsv` appear; the picture is unchanged.
+3. `DM_TEX_DUMP_DIR` with `DM_TEX_DUMP_SCENE=1 DM_TEX_DUMP_MIN_DIM=512`: boot and the scene load take as long as in step 1 (no `DM_TEX_DUMP_DIR: N textures saved` line); in a 3D scene, `texdump_scene` gives the log line above and PNGs of the scene's textures with `manifest.tsv` rows; the picture is unchanged. Only after that, `DM_TEX_DUMP_DIR` alone from boot, if the full set is wanted.
 4. `DM_APP_POOL_MB=6144` alone at the stock resolution: the log's `[mem] DM_APP_POOL_MB: application pool 6144 MB instead of the profile's 3285 MB` line, then the game's own `[mem] heap` line showing the larger heap. Then with the 4K patch.
 5. `DM_TEX_OVERRIDE_DIR` with one hand-made `<hash>_albedo.ktx2` (a flat colour) for a hash from step 3: that texture, and only it, changes on screen.
 
@@ -217,6 +244,8 @@ Both read `/tmp/nxremix_ktx2_interop` when it exists and no folder is given.
 | `test_docs`, `test_env_switches`, `test_gfx_tests_makefile`, `test_lint_c`, `test_architecture`, `test_dmsh_abi`, `test_host_msl` | Pass |
 | FE3H's depth sample count | 1x, from recorded pipelines and a saved pass dump (above). Read from files; no run |
 | Any run of a game with this host | Not done. This track does not launch games |
+| `t_hid` (the `DM_CTL` reader with the new `texdump_scene` line) | Passes, 593 checks |
+| `DM_TEX_DUMP_MIN_DIM`, `DM_TEX_DUMP_SCENE`, `texdump_scene` | Build only. Whether boot and a scene load are as fast as with no switch, and how many textures a monastery frame binds, are Track 1's measurements |
 | The hooks with a switch set | Not run: no dump, no override in a draw and no depth binding or depth copy has been seen working in a game. What is tested is the override files' path from bytes to a Metal texture, and the pool switch's arithmetic. Whether 6144 MB is enough for the 4K patch is Track 1's measurement, not checked here |
 | `scripts/regress.py check --games` (AGENTS.md asks for it on a host change) | Not run, for the same reason. Owed before this goes anywhere near `main` |
 | iOS | Not built |

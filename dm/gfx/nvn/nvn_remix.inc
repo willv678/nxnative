@@ -3,6 +3,8 @@
 //
 //   DM_EXPOSE_SCENE_DEPTH=1    the frame's scene depth in fragment texture slot NXR_SLOT_SCENE_DEPTH of every game render pass (a copy in the passes that attach it)
 //   DM_TEX_DUMP_DIR=<dir>      each 2D texture uploaded from the game's storage, once per content hash, as <dir>/<hash>.png, with a row in <dir>/manifest.tsv
+//     DM_TEX_DUMP_MIN_DIM=<px> only textures whose width and height are both at least <px>; the others are not hashed either unless DM_TEX_OVERRIDE_DIR needs them
+//     DM_TEX_DUMP_SCENE=1      nothing is dumped at upload; the Mac's DM_CTL "texdump_scene" dumps the textures fragment shaders bind in the next frame (dm_gfx_texdump_scene)
 //   DM_TEX_OVERRIDE_DIR=<dir>  <dir>/<hash>_albedo.ktx2 drawn in place of the texture with that hash; <hash>_normal.ktx2 and <hash>_rough.ktx2 in fragment texture
 //                              slots NXR_SLOT_NORMAL and NXR_SLOT_ROUGH of the draws that bind it
 //
@@ -29,6 +31,12 @@ static NSMutableDictionary<NSNumber *, id> *g_nxr_ov;                 // hash ->
 static NSMutableSet<NSNumber *> *g_nxr_seen;                          // hashes dumped or found dumped already
 static NSMutableArray *g_nxr_pend; static uint64_t g_nxr_pend_frame;  // dumps waiting for their uploads to run: @[texture, hash, NVN format, levels]
 static char g_nxr_key;                                                // the association key: an uploaded MTLTexture -> its NxrOv
+static char g_nxr_hkey;                                               // and, with a dump folder, -> @[hash, NVN format, levels] of what was uploaded into it
+static uint32_t g_nxr_min_dim; static int g_nxr_scene;                // DM_TEX_DUMP_MIN_DIM, DM_TEX_DUMP_SCENE
+static _Atomic int g_nxr_cap_req;                                     // DM_CTL texdump_scene asked (any thread); the submit thread takes it at the next pass open
+static uint64_t g_nxr_cap_frame = ~0ull; static int g_nxr_cap_on;     // the frame whose fragment textures are being collected, and whether that has begun
+static NSMutableDictionary<NSNumber *, NSArray *> *g_nxr_cap;         // hash -> @[texture, hash, NVN format, levels], bound in that frame
+static uint64_t g_nxr_cap_unhashed;                                   // its 2D bindings with no hash: render targets, textures under the size floor, those the dump skips
 
 @interface NxrOv : NSObject { @public id<MTLTexture> albedo, normal, rough; uint64_t n_rid, r_rid; id<MTLTexture> var_t[4]; uint64_t var_key[4]; int nvar; } @end
 @implementation NxrOv @end
@@ -92,7 +100,9 @@ static id<MTLTexture> nxr_ktx2_load(const char *path, int linear) {
 // Read once, when the device is made: the fragment argument table's texture slot count depends on it
 static int nxr_ft_textures(void) {
     const char *e = getenv("DM_EXPOSE_SCENE_DEPTH"); g_nxr_depth_on = e && atoi(e) != 0;
-    e = getenv("DM_TEX_DUMP_DIR"); if (e && *e) { g_nxr_dump_dir = strdup(e); mkdir(e, 0755); g_nxr_seen = [NSMutableSet set]; g_nxr_pend = [NSMutableArray array]; }
+    e = getenv("DM_TEX_DUMP_DIR"); if (e && *e) { g_nxr_dump_dir = strdup(e); mkdir(e, 0755); g_nxr_seen = [NSMutableSet set]; g_nxr_pend = [NSMutableArray array]; g_nxr_cap = [NSMutableDictionary dictionary]; }
+    e = getenv("DM_TEX_DUMP_MIN_DIM"); if (e && *e) g_nxr_min_dim = (uint32_t)strtoul(e, NULL, 0);
+    e = getenv("DM_TEX_DUMP_SCENE"); g_nxr_scene = e && atoi(e) != 0;
     e = getenv("DM_TEX_OVERRIDE_DIR");
     if (e && *e) {
         g_nxr_ovr_dir = strdup(e); g_nxr_ovr_on = 1; g_nxr_have = [NSMutableDictionary dictionary]; g_nxr_ov = [NSMutableDictionary dictionary];
@@ -105,8 +115,12 @@ static int nxr_ft_textures(void) {
         if (dir) closedir(dir);
         MLOG("DM_TEX_OVERRIDE_DIR: %u override files for %lu textures in %s%s; normal and roughness maps in fragment texture slots %d and %d", nfile, (unsigned long)g_nxr_have.count, e, dir ? "" : " (cannot be read)", NXR_SLOT_NORMAL, NXR_SLOT_ROUGH);
     }
-    g_nxr_tex_on = g_nxr_dump_dir || g_nxr_ovr_on; g_nxr_any = g_nxr_depth_on || g_nxr_tex_on;
-    if (g_nxr_dump_dir) MLOG("DM_TEX_DUMP_DIR: 2D textures uploaded from the game's storage are saved once per content hash as %s/<hash>.png", g_nxr_dump_dir);
+    g_nxr_tex_on = g_nxr_dump_dir || g_nxr_ovr_on; g_nxr_any = g_nxr_depth_on || g_nxr_tex_on; g_nxr_bind_on = g_nxr_ovr_on;
+    if (g_nxr_dump_dir) {
+        char floor_s[64] = ""; if (g_nxr_min_dim) snprintf(floor_s, sizeof floor_s, " at least %ux%u", g_nxr_min_dim, g_nxr_min_dim);
+        MLOG("DM_TEX_DUMP_DIR: 2D textures%s %s are saved once per content hash as %s/<hash>.png", floor_s,
+             g_nxr_scene ? "that fragment shaders bind in the frame after each DM_CTL texdump_scene (DM_TEX_DUMP_SCENE: none at upload)" : "uploaded from the game's storage", g_nxr_dump_dir);
+    }
     if (g_nxr_depth_on) MLOG("DM_EXPOSE_SCENE_DEPTH: the frame's scene depth in fragment texture slot %d of every render pass (a copy in the passes that attach it)", NXR_SLOT_SCENE_DEPTH);
     return g_nxr_any ? NXR_FT_TEXTURES : 1;
 }
@@ -190,6 +204,12 @@ static void nxr_dump_flush(void) {
 }
 
 // ---------- Upload: the hash, the dump request and the override ----------
+static void nxr_dump_want(id<MTLTexture> mt, uint64_t hash, uint32_t fmt, int levels) {   // once per hash, and not when its file is there from an earlier run
+    if ([g_nxr_seen containsObject:@(hash)]) return;
+    [g_nxr_seen addObject:@(hash)];
+    char path[1100]; snprintf(path, sizeof path, "%s/%016llx.png", g_nxr_dump_dir, (unsigned long long)hash);
+    if (access(path, F_OK)) { if (!g_nxr_pend.count) g_nxr_pend_frame = atomic_load(&g_cur_frame); [g_nxr_pend addObject:@[mt, @(hash), @(fmt), @(levels)]]; }
+}
 static NxrOv *nxr_override(uint64_t hash) {
     NSNumber *key = @(hash); int have = g_nxr_have[key].intValue; if (!have) return nil;
     NxrOv *ov = g_nxr_ov[key]; if (ov) return ov;
@@ -214,13 +234,19 @@ static NxrOv *nxr_override(uint64_t hash) {
 static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count) {
     if (!mt) return;
     if (g_nxr_ovr_on) objc_setAssociatedObject(mt, &g_nxr_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // a reused texture object: its earlier content's override goes
-    for (NSUInteger i = 0; i < g_nxr_pend.count; i++) if (g_nxr_pend[i][0] == mt) { [g_nxr_seen removeObject:g_nxr_pend[i][1]]; [g_nxr_pend removeObjectAtIndex:i--]; }   // and its dump, not yet taken
+    if (g_nxr_dump_dir) {   // and its hash, its dump not yet taken, and its place in a frame being collected
+        objc_setAssociatedObject(mt, &g_nxr_hkey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        for (NSUInteger i = 0; i < g_nxr_pend.count; i++) if (g_nxr_pend[i][0] == mt) { [g_nxr_seen removeObject:g_nxr_pend[i][1]]; [g_nxr_pend removeObjectAtIndex:i--]; }
+        if (g_nxr_cap_on) for (NSNumber *k in g_nxr_cap.allKeys) if (g_nxr_cap[k][0] == mt) [g_nxr_cap removeObjectForKey:k];
+    }
     if (*count >= NXR_REUP_MAX) return;
     ++*count;
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); MTLPixelFormat pf = mt.pixelFormat;
     if (t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 || !bpb || mt.textureType != MTLTextureType2D || nxr_pf_ds(pf) || mtl_pf_dpf(pf) != NVN_DPF_FLOAT) return;
     if ((t->pool && nvn_sparse_pool(t->pool)) || !t->mem || !nvn_host_readable((uint64_t)(uintptr_t)t->mem, t->L.size)) return;
     uint32_t w, h; tex_lsize(t, 0, &w, &h, NULL);
+    int small = g_nxr_min_dim && (w < g_nxr_min_dim || h < g_nxr_min_dim);   // DM_TEX_DUMP_MIN_DIM: no dump, and no hash unless an override may want it
+    if (small && !g_nxr_ovr_on) return;
     size_t pitch = (size_t)((w + (uint32_t)bw - 1) / (uint32_t)bw) * (size_t)bpb, rows = (h + (uint32_t)bh - 1) / (uint32_t)bh, n = pitch * rows;
     uint8_t *px = malloc(n ? n : 1); if (!px) return;
     int ok = 1;
@@ -231,19 +257,46 @@ static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count) {
     uint64_t hash = ok ? nxr_xxh64(px, n, 0) : 0; free(px);
     if (!ok) return;
     if (g_nxr_ovr_on) { NxrOv *ov = nxr_override(hash); if (ov) objc_setAssociatedObject(mt, &g_nxr_key, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-    if (g_nxr_dump_dir && ![g_nxr_seen containsObject:@(hash)]) {
-        [g_nxr_seen addObject:@(hash)];
-        char path[1100]; snprintf(path, sizeof path, "%s/%016llx.png", g_nxr_dump_dir, (unsigned long long)hash);
-        if (access(path, F_OK)) { if (!g_nxr_pend.count) g_nxr_pend_frame = atomic_load(&g_cur_frame); [g_nxr_pend addObject:@[mt, @(hash), @(t->d.format), @(t->d.levels)]]; }
+    if (g_nxr_dump_dir && !small) {
+        objc_setAssociatedObject(mt, &g_nxr_hkey, @[@(hash), @(t->d.format), @(t->d.levels)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // for texdump_scene
+        if (!g_nxr_scene) nxr_dump_want(mt, hash, t->d.format, t->d.levels);
     }
 }
 
+// ---------- DM_CTL texdump_scene: the textures of one frame ----------
+// Any thread (hle_hid.c ctl_main). The frame after the one going on when the submit thread next opens a game render pass is collected: every 2D texture a fragment shader's
+// argument block binds in it (encode_args_full re-encodes each block at least once per pass, so a pass's every binding is seen), once per hash, then dumped as the upload
+// path would, skipping hashes saved before. Textures under DM_TEX_DUMP_MIN_DIM were not hashed and are counted, not dumped. The dump is one wait on the GPU and one PNG per texture
+void dm_gfx_texdump_scene(void) {
+    if (!g_nxr_dump_dir) { MLOG("[RED] DM_CTL texdump_scene: DM_TEX_DUMP_DIR is not set"); return; }
+    atomic_store(&g_nxr_cap_req, 1); MLOG("DM_CTL: the fragment textures of the next frame -> %s", g_nxr_dump_dir);
+}
+static void nxr_cap_note(__unsafe_unretained id<MTLTexture> root) {   // a 2D texture a fragment binding resolves to, during the frame being collected
+    NSArray *h = objc_getAssociatedObject(root, &g_nxr_hkey);
+    if (!h) { g_nxr_cap_unhashed++; return; }
+    if (!g_nxr_cap[h[0]]) g_nxr_cap[h[0]] = @[root, h[0], h[1], h[2]];
+}
+static void nxr_cap_step(uint64_t f) {   // at each game render pass open, before pending dumps are flushed
+    if (atomic_exchange(&g_nxr_cap_req, 0) && g_nxr_cap_frame == ~0ull) g_nxr_cap_frame = f + 1;
+    if (g_nxr_cap_frame == ~0ull || f < g_nxr_cap_frame) return;
+    if (!g_nxr_cap_on) { g_nxr_cap_frame = f; g_nxr_cap_on = 1; g_nxr_bind_on = 1; [g_nxr_cap removeAllObjects]; g_nxr_cap_unhashed = 0; return; }   // the first pass of that frame or later
+    if (f == g_nxr_cap_frame) return;
+    int was_empty = !g_nxr_pend.count; NSUInteger before = g_nxr_seen.count, nb = g_nxr_cap.count;
+    for (NSArray *e in g_nxr_cap.allValues) nxr_dump_want(e[0], [e[1] unsignedLongLongValue], [e[2] unsignedIntValue], [e[3] intValue]);
+    if (was_empty && g_nxr_pend.count) g_nxr_pend_frame = g_nxr_cap_frame;   // their uploads ran before that frame drew them: flushed at once
+    MLOG("DM_CTL texdump_scene: frame %llu bound %lu hashed 2D textures in fragment shaders, %lu not saved before; %llu bindings had no hash%s", (unsigned long long)g_nxr_cap_frame,
+         (unsigned long)nb, (unsigned long)(g_nxr_seen.count - before), (unsigned long long)g_nxr_cap_unhashed, g_nxr_min_dim ? " (DM_TEX_DUMP_MIN_DIM or not hashable)" : " (not hashable)");
+    [g_nxr_cap removeAllObjects]; g_nxr_cap_on = 0; g_nxr_bind_on = g_nxr_ovr_on; g_nxr_cap_frame = ~0ull;
+}
+
 // ---------- Draw: the override in place of the game's texture, and its maps ----------
-// *tp: the 2D texture a fragment binding resolved to. With an albedo override for its content, *tp and *rid become the override, read through the game view's swizzle and
+// *tp: the 2D texture a fragment binding resolved to (called with an override folder, or while texdump_scene collects a frame). With an albedo override for its content, *tp and *rid become the override, read through the game view's swizzle and
 // with its sRGB decoding. pbr[0] / pbr[1] take the normal / roughness map of the first binding that has one
 static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[2]) {
     __unsafe_unretained id<MTLTexture> t = *tp, root = t; NSUInteger lv = 0;
     while (root.parentTexture) { lv += root.parentRelativeLevel; root = root.parentTexture; }
+    if (g_nxr_cap_on) nxr_cap_note(root);   // texdump_scene: the game's own texture, before any override
+    if (!g_nxr_ovr_on) return;
     NxrOv *ov = objc_getAssociatedObject(root, &g_nxr_key); if (!ov) return;
     if (ov->n_rid && !pbr[0]) pbr[0] = ov->n_rid;
     if (ov->r_rid && !pbr[1]) pbr[1] = ov->r_rid;
@@ -305,6 +358,7 @@ static uint64_t nxr_depth_copy(int going_on) {   // the copy's resource ID, 0 wh
 static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (!g_nxr_ready) nxr_ready();
     uint64_t f = atomic_load(&g_cur_frame);
+    if (g_nxr_dump_dir) nxr_cap_step(f);
     if (g_nxr_pend.count && f != g_nxr_pend_frame) nxr_dump_flush();
     if (!g_nxr_depth_on) return;
     if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; }
