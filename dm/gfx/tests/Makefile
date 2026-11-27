@@ -178,6 +178,10 @@ t_remix_ktx2: t_remix_ktx2.c t_remix_ktx2_fixture.h ../nvn/nvn_remix_ktx2.h
 t_remix_ktx2_mtl: t_remix_ktx2_mtl.m t_remix_ktx2_fixture.h ../nvn/nvn_remix_ktx2.h
 	clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -o $@ t_remix_ktx2_mtl.m -framework Metal -framework Foundation
 check_t_remix_ktx2_mtl: RUN_ENV = MTL_DEBUG_LAYER=1
+# DM_SHELL_GRASS: the fragment module (nvn_remix_grass.metal) compiled and drawn as the host draws a grass draw and its shells, with the host's constants and moves (nvn_remix_grass.h)
+t_remix_grass: t_remix_grass.m ../nvn/nvn_remix_grass.h ../nvn/nvn_remix_grass.metal
+	clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -o $@ t_remix_grass.m -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics
+check_t_remix_grass: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
