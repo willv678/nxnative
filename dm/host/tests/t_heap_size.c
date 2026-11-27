@@ -126,7 +126,37 @@ static void used_memory(size_t heap_size) {
     assert(svc_dispatch(0x29, r, 0) == 0);
     assert(r[0] == 0 && r[1] == heap_size + DM_GAME_MEM_USED);
 }
+// DM_APP_POOL_MB's rule: only a whole number of MB above the profile's pool, up to 16384; 0 = refused, the profile's pool is kept
+static void app_pool_env(void) {
+    const uint64_t prof = 0xCD500000ull;   // 3285 MB
+    assert(dm_app_pool_env(NULL, prof) == prof && dm_app_pool_env("", prof) == prof);
+    assert(dm_app_pool_env("6144", prof) == 6144ull << 20 && dm_app_pool_env("3286", prof) == 3286ull << 20 && dm_app_pool_env("16384", prof) == 16384ull << 20);
+    assert(!dm_app_pool_env("3285", prof) && !dm_app_pool_env("1024", prof) && !dm_app_pool_env("0", prof));
+    assert(!dm_app_pool_env("16385", prof) && !dm_app_pool_env("6g", prof) && !dm_app_pool_env("6144 ", prof) && !dm_app_pool_env("-1", prof) && !dm_app_pool_env(" 6144", prof) && !dm_app_pool_env("99999999999999999999", prof));
+    assert(!getenv("DM_APP_POOL_MB") && APP_POOL == DM_GAME_APP_POOL && RESERVE == DM_GAME_MEM_RESERVE);   // unset: the profile's pool and block
+}
+// With DM_APP_POOL_MB set (in a child: the pool is read once): the game is told the larger pool, and the guest block and its heap region grow by at least the difference
+static void app_pool_larger(void) {
+    fflush(NULL);
+    pid_t pid = fork(); assert(pid >= 0);
+    if (!pid) {
+        uint64_t want = (DM_GAME_APP_POOL + ((uint64_t)2859 << 20)) & ~(uint64_t)0xfffff; char mb[32]; snprintf(mb, sizeof mb, "%llu", (unsigned long long)(want >> 20));
+        if (want >> 20 > 16384) _exit(0);   // a profile whose own pool leaves no room under the switch's limit
+        setenv("DM_APP_POOL_MB", mb, 1);
+        uint64_t heap0 = DM_GAME_MEM_RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000;
+        if (APP_POOL != want || RESERVE < DM_GAME_MEM_RESERVE + (want - DM_GAME_APP_POOL) || (RESERVE - DM_GAME_MEM_RESERVE) & 0xfffffff) _exit(1);
+        mem_init();
+        if (g_heap_cap != heap0 + (RESERVE - DM_GAME_MEM_RESERVE) || g_heap_cap - heap0 < want - DM_GAME_APP_POOL) _exit(2);
+        uint64_t r[31] = {0, I_TotalMem};
+        if (svc_dispatch(0x29, r, 0) != 0 || r[0] != 0 || r[1] != want) _exit(3);
+        _exit(0);
+    }
+    int status; assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) { fprintf(stderr, "DM_APP_POOL_MB: a larger pool was not applied (status %#x)\n", status); exit(1); }
+}
 int main(void) {
+    app_pool_larger();
+    app_pool_env();
     mem_init();
     page = (size_t)getpagesize(); g_heap_cap = 4 * page;
     assert(g_heap_cap < APP_POOL);

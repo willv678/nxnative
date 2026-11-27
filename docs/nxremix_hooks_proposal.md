@@ -26,7 +26,9 @@ So: anisotropy is not rebuilt, and the two hooks below are new.
 | `DM_TEX_DUMP_DIR=<dir>` | Each 2D texture uploaded from the game's storage, once per content hash, as `<dir>/<hash>.png`, with a row in `<dir>/manifest.tsv`. The host makes the folder |
 | `DM_TEX_OVERRIDE_DIR=<dir>` | `<dir>/<hash>_albedo.ktx2` drawn in place of the texture with that hash; `<hash>_normal.ktx2` and `<hash>_rough.ktx2` in fragment texture slots 2 and 3 of the draws that bind it |
 
-All three are read once, when the Metal device is made. Setting them later through `DM_CTL`'s `env` does nothing.
+| `DM_APP_POOL_MB=<MB>` | An application pool of that size instead of the profile's `app_pool`, for a run patched to render above the console's resolution ([below](#application-pool-for-a-higher-render-resolution)). Not a graphics hook: `hle_svc.c` |
+
+All of them are read once at start (the first three when the Metal device is made). Setting them later through `DM_CTL`'s `env` does nothing.
 
 ## Metal binding slots
 
@@ -54,7 +56,9 @@ Decided as each game render pass opens (`nxr_pass_open`), with the pass before i
 
 1. **Which texture.** Among the passes so far in the frame that draw both colour and depth, the scene depth is the depth attachment of the one with the most colour targets, then the largest, then the latest. Only level 0 of a single-sampled 2D depth texture (`Depth16Unorm`, `Depth32Float`, `Depth32Float_Stencil8`) that has shader-read usage qualifies. The choice starts again at each frame; passes before the frame's first qualifying pass see the stand-in.
 2. **A pass that does not attach it** gets the texture itself in slot 1. No copy, no cost.
-3. **A pass that attaches it** (as depth or as stencil) cannot sample it, and gets a copy: a private texture of the same format and size, filled by one texture copy as that pass opens. The copy is taken again only after a pass that had the scene depth attached wrote depth (a clear, or a draw with the depth test and depth writes on), so a run of passes that only test against it share one copy.
+3. **A pass that attaches it** (as depth or as stencil) cannot sample it, and gets a copy: a private texture of the same format and size, filled by one texture copy as that pass opens. The copy is taken again only when both of these hold:
+   - **Depth was written since the copy**, by a pass that had the scene depth attached: a depth clear, or a draw with the depth test and depth writes both on. A pass that only tests against it (the interface, decals, the tone mapping pass) never makes the copy stale, however many of them follow each other.
+   - **The opening pass is not the previous one going on.** The host ends and reopens a long pass on the same targets (after 256 draws, around a compute dispatch or a copy). NVN has no passes, only the targets the game set, so the reopened part keeps the copy the first part opened with, as its draws would have had unsplit.
 
 The log names each new choice (the first eight), `scene depth: 1920x1080 Metal format 260 mtl=0x… from pass N of frame F (4 colour targets)`, and the copies at the 1st, 10th and 100th: `scene depth: copy #10 for a pass that attaches it (frame F, pass N, 1920x1080)`, from which the copies per frame can be read. `DM_NVN_PASSDUMP`'s `P` lines carry the same `mtl=` pointer.
 
@@ -72,14 +76,23 @@ The same pass dump changed two rules of the first version of this hook:
 - **The tone mapping and interface passes keep the scene depth attached.** Passes 241207 to 241217 of that frame (the pass that samples the HDR target, then the interface on the window texture) all attach serial 6. Under the first rule ("only passes that do not attach it") they would have read the stand-in, which is exactly where an ambient occlusion or tone mapping edit wants the depth. Rule 3 above is for them. The passes after the scene that do not attach it are small ones: the 16 exposure and bloom passes and four others.
 - **The shadow pass has a colour target.** Pass 241175 draws a 1024x1024 `Depth32Float` beside an `R32Float` target. "A shadow pass has no colour target" does not hold, and "the largest pass" alone would pick a 4096x4096 shadow map over a 3840x2160 scene. The colour target count comes first for that reason: the G-buffer pass has four.
 
-Expected copies in a frame like that one: one when the first pass after the G-buffer opens, and one more after each later pass that writes depth. How many that is has not been measured; the log lines above give it.
+Expected copies in a frame like that one: one when the first pass after the G-buffer opens, and one more after each later pass that writes depth; none for the seven tone mapping and interface passes at the end unless one of them writes depth. How many that is has not been measured; the log lines above give it, with the number of reopened passes that kept their copy.
 
 Open:
 
 - The copy is the whole depth-stencil texture (5 bytes a pixel for format 260: 41 MB at 3840x2160). A depth-only or dirty-rectangle copy, as `DM_NVN_FB_DEPTH_RECT` does for the game's own reads, would be cheaper.
-- "Wrote depth" is read from the record the host keeps for its own same-pass depth reads (`g_fb_dwrote`: clears and each draw's depth state). A write that reaches the texture another way (a texture copy into it, an image store) does not mark the copy stale until the next frame.
+- "Wrote depth" is read from the record the host keeps for its own same-pass depth reads (`g_fb_dwrote`, set by `fb_prepare` from each draw's depth state and by depth clears). It is the game's depth state, not the attachment's store action: the host stores a written depth attachment anyway. A write that reaches the texture another way (a texture copy into it, an image store) does not mark the copy stale until the next frame. With `DM_NVN_FB_SNAP=0` the host keeps no such record, and every pass that attached the scene depth then counts as having written it (more copies, never a stale one).
 - With `DM_NVN_BARRIER=game` the host orders a pass only after the previous pass's fragment stage. The default (`full`) orders every pass after all earlier work, which is what the hook relies on.
 - The hook keeps the chosen texture alive for the frame but does not stop the host's render-target recycling (`DM_NVN_RT_RECYCLE`) from giving its heap to another texture if the game releases the target in the same frame. Not seen, not excluded.
+
+## Application pool for a higher render resolution
+
+`DM_APP_POOL_MB=<MB>`, off by default. Checked first: no switch set the pool (`DM_ALIAS_SIZE` sizes the alias region's address space, `DM_MEM_CAP_GB` is the host's own watchdog, `DM_UE_TEXTURE_POOL` is Unreal's streaming pool); the pool was the profile's `app_pool` alone.
+
+- **What it changes.** The application pool the host reports and enforces (`GetInfo` `TotalMemorySize`, the `SetHeapSize` and `MapPhysicalMemory` limits) becomes that many MB, and the guest block grows by the difference rounded up to 256 MB, all of it added to the heap region, so the larger heap fits. Nothing else moves: the alias region and the stacks keep their sizes.
+- **What it takes.** A whole number of MB above the profile's pool, up to 16384. Anything else (a smaller value, a suffix, a sign) is ignored with one `[RED] [mem] DM_APP_POOL_MB=… ignored` line and the profile's pool is used. It cannot shrink a pool.
+- **Why it is a switch and not the profile.** Three Houses' `app_pool` is the console's 3285 MB (`0xCD500000`), which is right for the game as shipped. Track 1 found that its binary patch to 3840x2160 runs out of that pool and needs about 6 GB. That need belongs to the patched run, so it is asked for by the run: `DM_APP_POOL_MB=6144`.
+- **Cost.** Address space only until the game maps it. The game is told it has more memory than a console, so it may also keep more loaded; that is the point here and a reason not to set it otherwise. On iOS a block past 6 GB needs the extended virtual addressing entitlement, and the host stops at start without it.
 
 ## Texture dump
 
@@ -144,6 +157,8 @@ Memory: overrides stay loaded until the host exits. Each is a shared-storage tex
 | `nvn_mtl.m` `rp_end_at` | `nxr_pass_end()`: whether the ending pass wrote the scene depth | One untaken branch on `g_nxr_any` |
 | `NvPkg`, `NvShader` | One `uint8_t` upload count; two `uint64_t` map resource IDs | Unused fields |
 | `g_red_once` | 179 to 181 (two new red lines) | Unused entries |
+| `dm/host/hle_svc.c` `APP_POOL`, `RESERVE` | Functions of `DM_APP_POOL_MB` instead of the profile's constants | The profile's values: `app_pool()` returns `DM_GAME_APP_POOL`, and `RESERVE` adds 0 |
+| `dm/host/tests/t_heap_size.c` | The switch's rule, and a larger pool applied in a child process | Tests only |
 | `dm/gfx/nvn/nvn_remix_ktx2.h` | New: formats, parser, texture | Not called |
 | `dm/gfx/tests` | `t_remix_ktx2.c`, `t_remix_ktx2_mtl.m`, `t_remix_ktx2_fixture.h`, two build rules | Tests only |
 | `docs/env_switches.tsv` | Three rows | Documentation |
@@ -165,6 +180,8 @@ in this worktree (`/Users/willvarner/dev/nxnative/.claude/worktrees/nxremix-hook
 Track 1 (the only track that may launch the game) points its runner at it and sets the switches in the run's environment, with the dump and override folders in the game's work folder, never in a repository:
 
 ```
+DM_APP_POOL_MB=6144 \
+DM_NVN_ANISO=16 \
 DM_EXPOSE_SCENE_DEPTH=1 \
 DM_TEX_DUMP_DIR=<scratch>/nxremix/texdump \
 DM_TEX_OVERRIDE_DIR=<scratch>/nxremix/texoverride \
@@ -176,7 +193,8 @@ Suggested first checks, in order:
 1. No switch set: a stock run with this host, compared with `main`'s (the picture must be identical; `scripts/regress.py check --games`).
 2. `DM_EXPOSE_SCENE_DEPTH=1` alone with stock shaders: the picture must again be identical (nothing reads slot 1). The log's `scene depth:` line must name the `Depth32Float_Stencil8` target at the render resolution with 4 colour targets, and the `copy #` lines give the copies per frame; compare the frame time with step 1.
 3. `DM_TEX_DUMP_DIR` alone: PNGs and `manifest.tsv` appear; the picture is unchanged.
-4. `DM_TEX_OVERRIDE_DIR` with one hand-made `<hash>_albedo.ktx2` (a flat colour) for a hash from step 3: that texture, and only it, changes on screen.
+4. `DM_APP_POOL_MB=6144` alone at the stock resolution: the log's `[mem] DM_APP_POOL_MB: application pool 6144 MB instead of the profile's 3285 MB` line, then the game's own `[mem] heap` line showing the larger heap. Then with the 4K patch.
+5. `DM_TEX_OVERRIDE_DIR` with one hand-made `<hash>_albedo.ktx2` (a flat colour) for a hash from step 3: that texture, and only it, changes on screen.
 
 The override reader's tests need no game and can be run against any folder of the asset factory's output:
 
@@ -194,11 +212,12 @@ Both read `/tmp/nxremix_ktx2_interop` when it exists and no folder is given.
 | `make -C dm/host GAME=010055D009F78000 dmhost` | Builds and links; the host's own `--check-tables` step passes. No warning in `nvn_remix.inc`, in `nvn_remix_ktx2.h` or on any line this branch added to `nvn_mtl.m`. The build as a whole prints 59 warnings, all in code this branch did not write (`nvn_mtl.m` 45, `nvn_geometry.inc` 9, `nvn_tess.inc` 3, `nvn_feedback.inc` 2) |
 | `t_remix_ktx2` (plain C, `-Wall -Wextra -Werror`, address and undefined-behaviour sanitizers) | Passes, 3,813 checks: 15 formats at 7 sizes in the asset factory's layout parse to the right `MTLPixelFormat`, size, level count and level ranges; the decoding rules above; 20 damaged files are each refused with a reason and no read past their end; the 9 files of `/tmp/nxremix_ktx2_interop` (the asset factory's three profiles, 304x176, 9 levels) parse |
 | `t_remix_ktx2_mtl` (Metal validation on, Apple M2 Pro) | Passes, 286 checks: the same parser's output made into textures with the function the host calls; format, size and level count as expected, every level reads back as that level's bytes of the file, a map declared sRGB comes out linear, and the twin-format view with a swizzle that an albedo needs can be made. The 9 interop files included |
+| `t_heap_size` and the `memory` tests of `dm/host/tests` | Pass. `t_heap_size` now checks `DM_APP_POOL_MB`'s rule (what is taken, what is refused, unset = the profile's pool and block) and, in a child process with the switch set to the profile's pool plus 2859 MB (6144 for this profile), that the reported total, the guest block and the heap region all grow |
 | XXH64 | The host's function, compiled alone, gives the published values for the empty input (`ef46db3751d8e999`) and `abc` (`44bc2cf5ad770999`) and matches an independent implementation at 11 lengths from 1 to 1000 bytes |
 | `test_docs`, `test_env_switches`, `test_gfx_tests_makefile`, `test_lint_c`, `test_architecture`, `test_dmsh_abi`, `test_host_msl` | Pass |
 | FE3H's depth sample count | 1x, from recorded pipelines and a saved pass dump (above). Read from files; no run |
 | Any run of a game with this host | Not done. This track does not launch games |
-| The hooks with a switch set | Not run: no dump, no override in a draw and no depth binding or depth copy has been seen working in a game. What is tested is the override files' path from bytes to a Metal texture |
+| The hooks with a switch set | Not run: no dump, no override in a draw and no depth binding or depth copy has been seen working in a game. What is tested is the override files' path from bytes to a Metal texture, and the pool switch's arithmetic. Whether 6144 MB is enough for the 4K patch is Track 1's measurement, not checked here |
 | `scripts/regress.py check --games` (AGENTS.md asks for it on a host change) | Not run, for the same reason. Owed before this goes anywhere near `main` |
 | iOS | Not built |
 
