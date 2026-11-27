@@ -189,6 +189,42 @@ So an albedo keeps the original texture's colour pipeline: where the game sample
 
 Memory: overrides stay loaded until the host exits. Each is a shared-storage texture in the residency set.
 
+## Frame-counted DM_CTL lines
+
+Two runs have to reach the same game frame for a stock against candidate comparison, but a heavier run (4K, more effects) draws fewer frames a second, so a press held for 0.15 s and a `shot` some seconds later land on different frames. Under `DM_DETCLOCK=<step> DM_DETCLOCK_PACE=1` the game's progress follows its frame count, so these lines count frames instead (`hle_hid.c` `ctl_main`, `ctl_sync`; `nvn_mtl.m` `dm_gfx_shot_frame`).
+
+Frame F is the frame whose input reads see `dm_guest_frame() == F`; its picture is the present the game queues in it (the NVN frame count at `nvnQueuePresentTexture`, the queue item's `frame`). The ctl thread keeps a count, the frame the next counting line starts from:
+
+| Line | Effect |
+|---|---|
+| `mark` | The count starts at the next frame (now + 1) |
+| `<keys>~f<n>` | Player 1 presses `<keys>` (any `DM_KEYS` key list: buttons, sticks, `T<x>x<y>` touches) in frames count .. count+n-1, applied at the game's reads of those frames, and lets go in frame count+n. The count moves to count+n+1, so a following press is a separate press. `~f0` is a tap: pressed and let go before the first read of the count's frame |
+| `waitframes <n>` | The count moves n frames on |
+| `untilframe <F>` | The count is set to frame F |
+| `shotf <path>` | A PNG of the count's frame (the count does not move) |
+| `shotat <F> <path>` | A PNG of frame F |
+| `frame` | Logs the frame now and the count |
+
+Example, two runs that must match:
+
+```
+mark
+A~f2
+waitframes 90
+shotf /tmp/after_a.png
+```
+
+A is read in frames C and C+1 (C = the mark's frame), let go in C+2, and the picture is that of frame C+93 in both runs, whatever their frame rates. Each line's log gives the frames it used.
+
+Rules and limits:
+
+- A counting line returns once the frame `CTL_LEAD` (2) before its count has begun, so the next lines are read before their frame. Lines that act at once (`shot`, `env`, `passdump`, `texdump_scene`, a press in seconds) therefore act about two frames before the count's frame; use `shotf` for an exact picture.
+- A line whose count is already past (the ctl thread was late, or the count was set by hand into the past) counts from the next frame with a `[RED] DM_CTL <line>: frame F has begun already ...` line naming how many frames late. The run is then not frame-exact from there on.
+- A press whose frames no input read fell in (a loading screen that does not read the controller) is pressed and let go at the first read after, with a red line.
+- The display link merges late frames (a frame two behind the newest is dropped). A frame a `shotf` / `shotat` request names is kept: the frames before it are dropped instead. A requested frame dropped another way (a suspend) is taken at the next frame shown, with a red line naming both frames. At most 16 frame screenshots are queued at once.
+- The old lines are unchanged: `A`, `A~0.5` hold in seconds, `shot <path>` takes the next host present. Frame holds are player 1's only (`P2 A~f2` is refused with a red line).
+- The frame numbering is NVN's (the NVN frame count and `dm_guest_frame()` both advance in `nvnQueuePresentTexture`); a Vulkan or OpenGL game's queue items carry another count, and `shotf` is not checked there.
+
 ## Boundaries touched
 
 | Boundary | Change | With no switch set |
@@ -201,6 +237,8 @@ Memory: overrides stay loaded until the host exits. Each is a shared-storage tex
 | `nvn_mtl.m`, game render pass open (after `ms_note`) | `nxr_pass_open()`: stand-ins made once, the pass's attachments marked as render targets, queued readbacks run (first pass of a frame: blit to a shared buffer on the host's own command buffer, wait, hash), pending dumps flushed, the depth copy taken, slot 1 set | One untaken branch on `g_nxr_any` |
 | `nvn_remix.inc` `nxr_pass_open()` with a dump folder | `nxr_cap_step()`: takes a `texdump_scene` request, starts and ends the collected frame and queues its dumps | Not reached |
 | `dm/host/hle_hid.c` `ctl_main` (Mac `DM_CTL`), `dm/host/tests/t_hid.c` | `texdump_scene` line calls `dm_gfx_texdump_scene()` (an atomic flag); the test's stub of it | A line nobody writes |
+| `dm/host/hle_hid.c` `ctl_main`, `keys_sync` | The frame-counted lines (`mark`, `<keys>~f<n>`, `waitframes`, `untilframe`, `shotf`, `shotat`, `frame`); `keys_sync` calls `ctl_sync()` first, which applies queued frame presses | One untaken branch on `g_ctl_on` per input read |
+| `nvn_mtl.m` `present_now`, the display link's frame choice | `dm_gfx_shot_frame()`: a screenshot queue keyed by the game's frame; the link does not drop a frame a request names | One atomic load per present (`g_fshot_min`) |
 | `nvn_mtl.m` `rp_end_at` | `nxr_pass_end()`: whether the ending pass wrote the scene depth | One untaken branch on `g_nxr_any` |
 | `NvPkg`, `NvShader` | One `uint8_t` upload count; two `uint64_t` map resource IDs | Unused fields |
 | `g_red_once` | 179 to 181 (two new red lines) | Unused entries |

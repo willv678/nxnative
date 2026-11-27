@@ -126,8 +126,38 @@ static void *keys_main(void *arg) {
 // in frame N then sees the state stamped on frame N, as DM_REC stamps a state with the frame of the reads that saw it (rec_read). A list with a step in seconds goes through keys_main
 static _Atomic int g_sync_on; static pthread_mutex_t g_sync_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_sync_next, g_sync_held;   // the next step to press; whether g_steps[g_sync_next - 1] is held
+// DM_CTL presses held in frames ("A~f3", ctl_main): queued with the frame they begin in and the frame they let go in, and applied at player 1's reads as DM_KEYS frame steps are
+// (keys_sync calls ctl_sync first), so the game reads them in exactly those frames whatever the wall clock does. A read that comes after both frames presses and lets go
+// at once (the press latch hands the press to that read); one whose press frame no read saw is logged by ctl_main
+#define CTL_STEPS 64
+static struct { key_step st; uint64_t from, to, pressed_at; int pressed; } g_ctl_q[CTL_STEPS];
+static unsigned g_ctl_head, g_ctl_tail; static _Atomic int g_ctl_on; static pthread_mutex_t g_ctl_mu = PTHREAD_MUTEX_INITIALIZER;
+static void ctl_sync(void) {
+    if (!atomic_load_explicit(&g_ctl_on, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_ctl_mu);
+    uint64_t f = dm_guest_frame();
+    while (g_ctl_head != g_ctl_tail) {
+        __typeof__(g_ctl_q[0]) *c = &g_ctl_q[g_ctl_head % CTL_STEPS];
+        if (!c->pressed) { if (f < c->from) break;
+            if (c->st.tap) { dm_touch t = {0, c->st.tx, c->st.ty}; dm_touch_script(&t, 1); }
+            script_set(c->st.btn, c->st.lx, c->st.ly, c->st.rx, c->st.ry); c->pressed = 1; c->pressed_at = f; }
+        if (f < c->to) break;
+        script_set(0, 0, 0, 0, 0); if (c->st.tap) dm_touch_script(NULL, 0);
+        if (c->to > c->from && c->pressed_at >= c->to) LOG("[RED] DM_CTL: no input read in frames %llu to %llu: press %#llx read first in frame %llu, pressed and let go at once",
+                                                            (unsigned long long)c->from, (unsigned long long)(c->to - 1), (unsigned long long)c->st.btn, (unsigned long long)c->pressed_at);
+        g_ctl_head++;
+    }
+    if (g_ctl_head == g_ctl_tail) atomic_store(&g_ctl_on, 0);
+    pthread_mutex_unlock(&g_ctl_mu);
+}
+static int ctl_step_add(const key_step *st, uint64_t from, uint64_t to) {
+    pthread_mutex_lock(&g_ctl_mu); int ok = g_ctl_tail - g_ctl_head < CTL_STEPS;
+    if (ok) { __typeof__(g_ctl_q[0]) *c = &g_ctl_q[g_ctl_tail++ % CTL_STEPS]; c->st = *st; c->from = from; c->to = to; c->pressed = 0; atomic_store(&g_ctl_on, 1); }
+    pthread_mutex_unlock(&g_ctl_mu); return ok;
+}
 static int keys_framed(void) { for (int i = 0; i < g_nsteps; i++) if (!g_steps[i].frame || !g_steps[i].fhold) return 0; return g_nsteps > 0; }
 static void keys_sync(void) {
+    ctl_sync();   // DM_CTL presses held in frames
     if (!atomic_load_explicit(&g_sync_on, memory_order_acquire)) return;
     pthread_mutex_lock(&g_sync_mu);
     uint64_t f = dm_guest_frame();
@@ -233,7 +263,28 @@ void hid_keys_init(void) {
 //   address (nvn_mtl.m dm_gfx_addr_note: its memory pool, a texture's storage, a recorded GPU write, the raw memory table, a sparse pool's page), "drag <x0> <y0> <x1> <y1> [seconds=0.3]" moves one finger in a straight line between the two normalized picture
 //   points over that time and lifts it (the touch screen's pans and swipes, hle_touch.c gesture_sample), "dump" logs what each guest thread waits on and the graphics wait points
 //   (crash_dump_now, as the iOS app's DM_LOG_PORT dump; scripts/regress.py asks for it before stopping a hung game), "program <n>" makes oe::ExecuteProgram(n) with no parameters (a multi-program application's way between its programs, headless), "webshot <path>" saves the offline page shown as a PNG, "#…" is ignored.
-//   Look at a screen, decide, press, look again: menus whose timing moves from run to run (loading) need no blind timed script
+//   Look at a screen, decide, press, look again: menus whose timing moves from run to run (loading) need no blind timed script.
+//   Frame-counted lines, for two runs that must reach the same game frame however fast each draws (under DM_DETCLOCK the game's progress follows its frames, not the wall clock):
+//   "mark" starts counting from the next frame; "key[+key]~f<n>" presses in n frames from the count (at the game's reads, ctl_sync) and lets go in the next, which the count then
+//   passes (n + 1 frames in all; ~f0 is one tap read by the count's first frame); "waitframes <n>" moves the count n frames on; "untilframe <F>" sets it to frame F; "shotf <path>"
+//   saves the picture of the count's frame, "shotat <F> <path>" that of frame F (nvn_mtl.m dm_gfx_shot_frame: by the game's own frame, which the display link then does not
+//   merge away); "frame" logs the frame now and the count. Each counting line returns when the frame CTL_LEAD before its count has begun, so the lines after it are queued in time
+//   and lines that act at once act about then
+// DM_CTL's frame cursor (ctl_main's thread): the frame the next frame-counted line counts from. Frame F is the one whose input reads see dm_guest_frame() == F; its present
+// is the one the game queues in it (nvn_mtl.m dm_gfx_shot_frame). 0: none yet, the next line counts from the next frame. A line whose frame has begun already counts from
+// the next one instead, with a red line: the frames after it are then late by as much
+static uint64_t g_ctl_cur;
+static uint64_t ctl_base(const char *what) {
+    uint64_t now = dm_guest_frame();
+    if (g_ctl_cur > now) return g_ctl_cur;
+    if (g_ctl_cur) LOG("[RED] DM_CTL %s: frame %llu has begun already (now %llu): counting from frame %llu, %llu frames late", what, (unsigned long long)g_ctl_cur,
+                       (unsigned long long)now, (unsigned long long)(now + 1), (unsigned long long)(now + 1 - g_ctl_cur));
+    return now + 1;
+}
+// Until frame f - CTL_LEAD has begun: the lines after it are read in time for frame f (their presses and screenshots are queued by frame, ahead), and the lines that act at
+// once (env, passdump, texdump_scene, shot) act up to CTL_LEAD frames before f
+#define CTL_LEAD 2
+static void ctl_wait_frame(uint64_t f) { while (dm_guest_frame() + CTL_LEAD < f) usleep(1000); }
 static void *ctl_main(void *arg) {
     const char *path = arg; long off = 0; char line[1100];
     if (getenv("DM_PREV_PROGRAM") || getenv("DM_RELAUNCH")) {   // oe::ExecuteProgram or oe::RequestToRelaunchApplication started this program in the last one's place: that program acted on what the file holds
@@ -250,6 +301,17 @@ static void *ctl_main(void *arg) {
                 if (!strncmp(line, "atrace ", 7)) { void probe_atrace(uint64_t lo, uint64_t n); char *e2; uint64_t a = strtoull(line + 7, &e2, 16); probe_atrace(a, strtoull(e2, NULL, 0)); continue; }   // probe.c
                 if (!strncmp(line, "program ", 8)) { void dm_oe_execute(int index, const void *param, size_t n); LOG("DM_CTL: oe::ExecuteProgram(%d)", atoi(line + 8)); dm_oe_execute(atoi(line + 8), NULL, 0); continue; }
                 if (!strncmp(line, "webshot ", 8)) { void front_web_shot(const char *path); front_web_shot(line + 8); continue; }
+                if (!strcmp(line, "mark")) { g_ctl_cur = dm_guest_frame() + 1; LOG("DM_CTL: mark: frame counting from frame %llu", (unsigned long long)g_ctl_cur); continue; }
+                if (!strncmp(line, "waitframes ", 11)) { uint64_t b = ctl_base("waitframes"); g_ctl_cur = b + strtoull(line + 11, NULL, 0); ctl_wait_frame(g_ctl_cur);
+                    LOG("DM_CTL: waitframes: at frame %llu (now %llu)", (unsigned long long)g_ctl_cur, (unsigned long long)dm_guest_frame()); continue; }
+                if (!strncmp(line, "untilframe ", 11)) { uint64_t f = strtoull(line + 11, NULL, 0), now = dm_guest_frame();
+                    if (f <= now) { LOG("[RED] DM_CTL untilframe %llu: frame %llu has begun already, counting from frame %llu", (unsigned long long)f, (unsigned long long)now, (unsigned long long)(now + 1)); f = now + 1; }
+                    g_ctl_cur = f; ctl_wait_frame(f); LOG("DM_CTL: untilframe: at frame %llu (now %llu)", (unsigned long long)f, (unsigned long long)dm_guest_frame()); continue; }
+                if (!strncmp(line, "shotf ", 6)) { uint64_t f = ctl_base("shotf"); g_ctl_cur = f; if (dm_gfx_shot_frame(f, line + 6)) LOG("DM_CTL: screenshot of frame %llu → %s", (unsigned long long)f, line + 6); continue; }
+                if (!strncmp(line, "shotat ", 7)) { char *e2; uint64_t f = strtoull(line + 7, &e2, 0); while (*e2 == ' ') e2++; uint64_t now = dm_guest_frame();
+                    if (f <= now) LOG("[RED] DM_CTL shotat %llu: frame %llu has begun already: the next frame shown is taken", (unsigned long long)f, (unsigned long long)now);
+                    if (dm_gfx_shot_frame(f, e2)) LOG("DM_CTL: screenshot of frame %llu → %s", (unsigned long long)f, e2); continue; }
+                if (!strcmp(line, "frame")) { LOG("DM_CTL: frame: now %llu, counting from %llu", (unsigned long long)dm_guest_frame(), (unsigned long long)g_ctl_cur); continue; }
                 if (!strncmp(line, "shot ", 5)) { dm_gfx_shot_at(1, line + 5); LOG("DM_CTL: screenshot of the next frame → %s", line + 5); continue; }
                 if (!strncmp(line, "texlist ", 8)) { void dm_gfx_texlist(int target); dm_gfx_texlist(atoi(line + 8)); continue; }
                 if (!strcmp(line, "restop")) { void dm_gfx_restop(void); dm_gfx_restop(); continue; }   // what the residency set holds (nvn_mtl.m res_top)
@@ -277,8 +339,17 @@ static void *ctl_main(void *arg) {
                     for (int i = 0; i <= n; i++) { dm_touch t = {0, x0 + (x1 - x0) * (float)i / (float)n, y0 + (y1 - y0) * (float)i / (float)n}; dm_touch_script(&t, 1); usleep((useconds_t)(s * 1e6f / (float)n)); }
                     dm_touch_script(NULL, 0); continue;
                 }
-                key_step st = {0, 0.15, 0}; char *h = strchr(line, '~'); if (h) { *h = 0; st.hold = atof(h + 1); }
+                key_step st = {0, 0.15, 0}; char *h = strchr(line, '~'); if (h) { *h = 0; if (h[1] == 'f' || h[1] == 'F') { st.fhold = 1; st.hold = atof(h + 2); } else st.hold = atof(h + 1); }
+                if (st.fhold && !(line[0] == 'P' && line[1] >= '2' && line[1] <= '0' + DM_PLAYERS && line[2] == ' ')) {   // key[+key]~f<n>: player 1, pressed in frames F..F+n-1, let go in F+n
+                    parse_keys(line, &st); uint64_t from = ctl_base("press"), to = from + (uint64_t)st.hold;
+                    if (!ctl_step_add(&st, from, to)) { LOG("[RED] DM_CTL: more than %d frame presses queued; dropping %#llx", CTL_STEPS, (unsigned long long)st.btn); continue; }
+                    g_ctl_cur = to + 1;   // one frame let go before anything after it: two presses stay two
+                    if (to > from) LOG("DM_CTL: press %#llx in frames %llu to %llu, let go in %llu", (unsigned long long)st.btn, (unsigned long long)from, (unsigned long long)(to - 1), (unsigned long long)to);
+                    else LOG("DM_CTL: press %#llx and let go before the first read of frame %llu", (unsigned long long)st.btn, (unsigned long long)from);
+                    ctl_wait_frame(g_ctl_cur); continue;
+                }
                 if (line[0] == 'P' && line[1] >= '2' && line[1] <= '0' + DM_PLAYERS && line[2] == ' ') {   // P<n> <keys>: player n's controller, for games that need a second player (Orbitals)
+                    if (st.fhold) { LOG("[RED] DM_CTL: a hold in frames (~f) is player 1's only: %s", line); continue; }
                     void dm_pad_script_player(int p); int p = line[1] - '1'; dm_pad_script_player(p);
                     parse_keys(line + 3, &st);
                     LOG("DM_CTL: player %d press %#llx (hold %.2f s)", p + 1, (unsigned long long)st.btn, st.hold);

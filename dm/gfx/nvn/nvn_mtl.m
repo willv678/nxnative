@@ -21741,6 +21741,21 @@ void mtl_res_counts(uint32_t tick, const char *why) {
 #define SHOTQ_MAX 8
 static struct { uint64_t frame; char path[1024]; } g_shotq[SHOTQ_MAX]; static int g_nshotq;
 static pthread_mutex_t g_shotq_mu = PTHREAD_MUTEX_INITIALIZER;
+// Screenshot of a game frame (DM_CTL shotat / shotf, hle_hid.c): the present the game queued in frame f (its pq_item.frame, the NVN frame count when it called
+// nvnQueuePresentTexture, which is dm_guest_frame() during that frame's input reads). By the game's frame, not the host's present count: the display link merges
+// frames that come late, so under load the host's count falls behind the game's and a frame may never be shown. The link keeps a frame a request names (link_tick), and a
+// request whose frame went by unshown (a suspend dropped it) takes the next one, with a red line. g_fshot_min: the earliest frame asked for, ~0 when none
+#define FSHOTQ_MAX 16
+static struct { uint64_t frame; char path[1024]; } g_fshotq[FSHOTQ_MAX]; static int g_nfshotq;
+static _Atomic uint64_t g_fshot_min = ~0ull;
+static void fshot_min_locked(void) { uint64_t m = ~0ull; for (int i = 0; i < g_nfshotq; i++) if (g_fshotq[i].frame < m) m = g_fshotq[i].frame; atomic_store(&g_fshot_min, m); }
+int dm_gfx_shot_frame(uint64_t f, const char *path) {
+    pthread_mutex_lock(&g_shotq_mu); int ok = g_nfshotq < FSHOTQ_MAX;
+    if (ok) { g_fshotq[g_nfshotq].frame = f; strlcpy(g_fshotq[g_nfshotq].path, path, sizeof g_fshotq[0].path); g_nfshotq++; fshot_min_locked(); }
+    pthread_mutex_unlock(&g_shotq_mu);
+    if (!ok) MLOG("[RED] more than %d frame screenshot requests; dropping %s", FSHOTQ_MAX, path);
+    return ok;
+}
 static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4]);
 static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r[4]);
 enum { PRESENT_FAILED, PRESENT_STANDARD, PRESENT_METALFX };
@@ -22683,6 +22698,14 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     for (int i = 0; i < nshot; i++) if ((long)g_present_n == shots[i]) { char path[1024]; snprintf(path, sizeof path, shot_path, (int)g_present_n); present_shot(src, path, crop, ev_val, &shot_ready); }
     pthread_mutex_lock(&g_shotq_mu);
     for (int i = 0; i < g_nshotq;) if (g_present_n >= g_shotq[i].frame) { present_shot(src, g_shotq[i].path, crop, ev_val, &shot_ready); g_shotq[i] = g_shotq[--g_nshotq]; } else i++;
+    if (atomic_load(&g_fshot_min) <= frame) {
+        for (int i = 0; i < g_nfshotq;) if (frame >= g_fshotq[i].frame) {
+            if (frame != g_fshotq[i].frame) MLOG("[RED] screenshot of frame %llu: that frame was not shown, frame %llu taken instead -> %s", (unsigned long long)g_fshotq[i].frame, (unsigned long long)frame, g_fshotq[i].path);
+            else MLOG("screenshot of frame %llu (host present %llu) -> %s", (unsigned long long)frame, (unsigned long long)g_present_n, g_fshotq[i].path);
+            present_shot(src, g_fshotq[i].path, crop, ev_val, &shot_ready); g_fshotq[i] = g_fshotq[--g_nfshotq];
+        } else i++;
+        fshot_min_locked();
+    }
     pthread_mutex_unlock(&g_shotq_mu);
 
     if (atomic_load(&g_gpu_lost) || atomic_load(&g_present_suspended)) return 0;
@@ -22937,6 +22960,8 @@ static struct timespec link_deadline(uint64_t ns);
     // (Dark Souls Remastered, from PR #31: presents within 14.7-18.7 ms 98.2 -> 99.98 %, about 2 ms more from enqueue to display). DM_PRESENT_FIFO=0 takes the newest, as before
     static int fifo = -1; if (fifo < 0) { const char *e = getenv("DM_PRESENT_FIFO"); fifo = !(e && !strcmp(e, "0")); MLOG("display link: %s", fifo ? "frames in order, at most one behind" : "the newest frame each tick (DM_PRESENT_FIFO=0)"); }
     if (fifo && ticket > first) ticket = ticket - first >= 2 ? g_pq_in - 1 : first;
+    { const uint64_t fs = atomic_load(&g_fshot_min);   // a frame a screenshot asks for (dm_gfx_shot_frame) is shown, not merged away: the frames before it go, the ones after wait their tick
+      if (fs != ~0ull) for (uint64_t k = first; k < ticket; k++) if (g_pq[(k - 1) % PQ].frame >= fs) { ticket = k; break; } }
     pq_item it = g_pq[(ticket - 1) % PQ]; g_link_it_tin = it.t_in;
     const double pres_gpu = g_present_gpu_s;
     g_pq_read = ticket;

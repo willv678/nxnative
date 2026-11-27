@@ -66,6 +66,7 @@ int touch_fill_n(void *out, int max, uint64_t now, int points) {
 }
 int gesture_fill(void *out, int n, uint64_t now) { (void)out; (void)n; (void)now; return 0; }
 void dm_gfx_shot_at(long frame, const char *path) { (void)frame; (void)path; }
+int dm_gfx_shot_frame(uint64_t frame, const char *path) { (void)frame; (void)path; return 1; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_signal_system_event(void *g) { g_signalled = g; g_signals++; }
 int hle_signal_bound_system_event(void *g) { g_signalled = g; g_signals++; return 1; }
@@ -609,6 +610,23 @@ static frame_view game_reads(void) {   // what the game reads in this frame (and
 static void live_to(uint64_t f) { while (test_frame < f) { rec_live[test_frame] = game_reads(); test_frame++; } }   // the game reads, then the next frame is presented
 static void replay_frame(void) { if (test_frame < REC_FRAMES) rec_replay[test_frame] = game_reads(); test_frame++; }   // keys_main waits: a frame goes by
 static void replay_late(void) { replay_frame(); replay_frame(); }   // keys_main waits and wakes late: two frames go by
+// DM_CTL presses held in frames ("A~f2"): applied at the game's reads of their frames (ctl_sync, through keys_sync), however late the ctl thread queued them
+static void t_ctl_frames(void) {
+    g_mode = 1; dm_pad_players(1); dm_input_set(0, 0, 0, 0, 0); dm_pad_set(0, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0); buttons_of(0, STYLE_FULLKEY);
+    key_step a = {0}; a.btn = DM_BTN_A; key_step b = {0}; b.btn = DM_BTN_B;
+    test_frame = 9; CHECK(ctl_step_add(&a, 10, 12) && ctl_step_add(&b, 13, 13), "ctl frames: two presses queued");
+    CHECK(buttons_of(0, STYLE_FULLKEY) == 0, "ctl frames: nothing before the press frame");
+    uint64_t got[6]; for (int i = 0; i < 6; i++) { test_frame = 10 + (uint64_t)i; got[i] = buttons_of(0, STYLE_FULLKEY); }
+    CHECK(got[0] == DM_BTN_A && got[1] == DM_BTN_A, "ctl frames: A read in frames 10 and 11");
+    CHECK(got[2] == 0, "ctl frames: let go in frame 12");
+    CHECK(got[3] == DM_BTN_B && got[4] == 0 && got[5] == 0, "ctl frames: a hold of 0 frames is one tap, read by its frame's first read");
+    CHECK(!atomic_load(&g_ctl_on), "ctl frames: the queue is empty");
+    // A step whose frames no read saw: pressed and let go at its first read, which the latch hands the press
+    CHECK(ctl_step_add(&a, 20, 22), "ctl frames: a press queued");
+    test_frame = 25; CHECK(buttons_of(0, STYLE_FULLKEY) == DM_BTN_A, "ctl frames: a late read still sees the press once");
+    test_frame = 26; CHECK(buttons_of(0, STYLE_FULLKEY) == 0 && !atomic_load(&g_ctl_on), "ctl frames: and then the release");
+    test_frame = 0;
+}
 static void t_rec(void) {
     g_mode = 1; dm_pad_players(1);
     dm_input_set(0, 0, 0, 0, 0); dm_pad_set(0, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0); game_reads();
@@ -1943,6 +1961,7 @@ int main(void) {
     t_six_ic_info();
     t_touch_sampling();
     t_rec();
+    t_ctl_frames();
     {   // Nmouse with no device (SDK 21's forms): the pointer range is kept, the merged handle 0 takes settings, the standard mouse and the handle queries report nothing
         int w = 0, h = 0; uint64_t std = 7; uint32_t npad = 9;
         h_hid_NmouseInitT(NULL, 0, 1920, 1080, 1); h_hid_NmouseGetRange(&w, &h);
