@@ -170,7 +170,7 @@ static id<MTL4ArgumentTable> g_present_args;
 static int g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on, g_nxr_bind_on, g_nxr_grass_on;   // grass_on: DM_SHELL_GRASS with a grass.tsv (nxr_grass_draw); bind_on: nxr_bind is called (an override folder, or DM_CTL texdump_scene collecting a frame)
 static int nxr_ft_textures(void);
 static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count);
-static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[3], const tex_t *tx);
+static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[4], const tex_t *tx, int reg);
 static void nxr_copied(const tex_t *t, __unsafe_unretained id<MTLTexture> mt, unsigned level, unsigned layer, int nz, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img);
 static void nxr_gpu_wrote(__unsafe_unretained id<MTLTexture> mt);
 static inline void nxr_pbr_apply(const uint64_t pbr[2]);
@@ -8085,7 +8085,7 @@ static void shmap_read(void) {
     id<MTLLibrary> xlib; int xlib_state;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn
     uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, layer_out, viewport_mask; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     NSDictionary *rtMetadata;   // immutable RT runtime/catalog JSON, present only for the universal RT library
-    uint64_t nxr_pbr[3];   // DM_TEX_OVERRIDE_DIR: the normal and roughness maps of the textures in its argument block (nvn_remix.inc nxr_bind), 0 for none; [2]: DM_SHELL_GRASS, the grass.tsv entry of one of them (an NxrGrass, kept for the run)
+    uint64_t nxr_pbr[4];   // DM_TEX_OVERRIDE_DIR: the normal and roughness maps of the textures in its argument block (nvn_remix.inc nxr_bind), 0 for none; [2]: DM_SHELL_GRASS, the grass.tsv entry of one of them (an NxrGrass, kept for the run); [3]: a bit for the texture register of each that has an entry
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;
     uint8_t mesh_kind, mesh_notask; uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader, a mesh shader with no task, its workgroup's threads, its payload's bytes (dmsh_meshstage.py)
     id<MTLFunction> mesh_obj;   // a mesh shader with no task: the object function that launches its workgroups in blocks of DMSH_MESH_GRID (dmsh_meshstage.py main0_o)
@@ -16058,7 +16058,7 @@ static int encode_args_full(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stag
         return 1;
     }
     int gmem_aid = -1; id<MTLBuffer> raw_map = nil; int gml_taken = 0;   // the slot that holds the raw pool table (gmem_slot_note), and the table this block's log and table slot share
-    uint64_t nxr_pbr[3] = {0, 0, 0};   // DM_TEX_OVERRIDE_DIR: the maps of this block's fragment textures, and its grass entry (nxr_bind)
+    uint64_t nxr_pbr[4] = {0, 0, 0, 0};   // DM_TEX_OVERRIDE_DIR: the maps of this block's fragment textures, its grass entry and the registers of its grass textures (nxr_bind)
     uint64_t slots[NVN_REFL_MAXARG]; memset(slots, 0, arg_len < sizeof slots ? arg_len : sizeof slots);   // only the bytes that are copied out (they used to be zeroed in full, before the reuse check too)
     #define USE(r, u) do { (void)(u); if (__builtin_expect(g_res_check_on, 0)) res_check((r), sh->key, reg); } while (0)
     // DM_NVN_PASSDUMP: on the first new encode per pass per stage, records the shader key (K) and the actual source of each binding (B: UBO address / length / first 4 floats, texture ID and serial, or "dummy")
@@ -16159,7 +16159,7 @@ static int encode_args_full(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stag
                 else if (vtt == MTLTextureTypeTextureBuffer || b->dtt == MTLTextureTypeTextureBuffer) { tex_mis_note(sh, nvn_stage, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "a buffer texture: the slot reads 0 (dummy)"); t = nil; }
                 else tex_mis_note(sh, nvn_stage, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "bound as is"); }
             if (t && b->dpf == NVN_DPF_FLOAT && mtl_pf_dpf((MTLPixelFormat)vpf) != NVN_DPF_FLOAT) { uint64_t r2 = 0; id<MTLTexture> v = tex_float_fit(tid, t, &r2); if (v) { t = v; trid = r2; } }   // see tex_float_fit
-            if (__builtin_expect(g_nxr_bind_on, 0) && t && nvn_stage == 1 && snap < 0 && b->dtt == (uint8_t)MTLTextureType2D && t.textureType == MTLTextureType2D) nxr_bind(&t, &trid, nxr_pbr, tid >= 0 && tid < g_ntreg ? &g_treg[tid].t : NULL);   // a texture override, or a binding texdump_scene collects (nvn_remix.inc)
+            if (__builtin_expect(g_nxr_bind_on, 0) && t && nvn_stage == 1 && snap < 0 && b->dtt == (uint8_t)MTLTextureType2D && t.textureType == MTLTextureType2D) nxr_bind(&t, &trid, nxr_pbr, tid >= 0 && tid < g_ntreg ? &g_treg[tid].t : NULL, b->kind == NVN_RB_TEX ? reg : -1);   // a texture override, or a binding texdump_scene collects (nvn_remix.inc)
             if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; }
             else if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) t = tbuf_shadow(tid, t, &trid);   // see tbuf_shadow
             slots[aid] = trid;
@@ -16435,7 +16435,7 @@ static int encode_args_full(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stag
     bind_args(en, nvn_stage, metal_vertex, ab, at.gpu, off, sh->rf.abi);
     sh->ab_buf = ab; sh->ab_gpu = at.gpu; sh->ab_off = off; sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_psnap_gen; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; g_args_wrote[nvn_stage] = g_args_seq;
     g_stat_args_enc++;
-    if (__builtin_expect(g_nxr_ovr_on, 0) && nvn_stage == 1) { sh->nxr_pbr[0] = nxr_pbr[0]; sh->nxr_pbr[1] = nxr_pbr[1]; sh->nxr_pbr[2] = nxr_pbr[2]; nxr_pbr_apply(sh->nxr_pbr); }
+    if (__builtin_expect(g_nxr_ovr_on, 0) && nvn_stage == 1) { sh->nxr_pbr[0] = nxr_pbr[0]; sh->nxr_pbr[1] = nxr_pbr[1]; sh->nxr_pbr[2] = nxr_pbr[2]; sh->nxr_pbr[3] = nxr_pbr[3]; nxr_pbr_apply(sh->nxr_pbr); }
     return 1;
 }
 static id<MTLBuffer> g_quad_ib; static uint64_t g_quad_gpu;
@@ -18862,7 +18862,7 @@ static int rt_has_depth(void) {
     return nvn_fmt_to_mtl((int)nf, &pf, NULL) && (pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth32Float_Stencil8);
 }
 // nvn_remix.inc, DM_SHELL_GRASS: the draw and then its shells; the shells' viewport; the fragment stage's grass constants
-static void nxr_grass_draw(const p_draw *dw, const p_draw_idx *di); static void nxr_grass_viewport(MTLViewport *v); static void nxr_grass_bind(id<MTLCommandEncoder> en, NvShader *fs, const p_draw *dw, const p_draw_idx *di);
+static void nxr_grass_draw(const p_draw *dw, const p_draw_idx *di); static void nxr_grass_viewport(MTLViewport *v); static void nxr_grass_bias(float bi[3]); static void nxr_grass_bind(id<MTLCommandEncoder> en, NvShader *fs, const p_draw *dw, const p_draw_idx *di);
 static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (dw && dw->prim == DM_PRIM_MESH_TASKS) mesh_tasks_draw(dw); else if (__builtin_expect(g_nxr_grass_on, 0)) nxr_grass_draw(dw, di); else draw_(dw, di); cp_end(5, start); }
 static void draw_(const p_draw *dw, const p_draw_idx *di) {
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di ? di->base_instance : 0);   // c0 + 0x644 of the stages that read the driver segment (encode_args)
@@ -19061,6 +19061,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
       if (!(g_ed.ok & ED_CULL) || g_ed.cull != cu) { enc_r_cull(en, (MTLCullMode)cu); g_ed.cull = cu; g_ed.ok |= ED_CULL; }
       if (!(g_ed.ok & ED_WIND) || g_ed.wind != wi) { enc_r_winding(en, (MTLWinding)wi); g_ed.wind = wi; g_ed.ok |= ED_WIND; }
       if (!(g_ed.ok & ED_FILL) || g_ed.fill != fi) { enc_r_fill(en, (MTLTriangleFillMode)fi); g_ed.fill = fi; g_ed.ok |= ED_FILL; }
+      if (__builtin_expect(g_nxr_grass_on, 0)) nxr_grass_bias(bi);   // a grass shell lies on its ground, not at its root's depth (nvn_remix.inc)
       if (!(g_ed.ok & ED_BIAS) || memcmp(g_ed.bias, bi, sizeof bi)) { enc_r_depth_bias(en, bi[0], bi[1], bi[2]); memcpy(g_ed.bias, bi, sizeof bi); g_ed.ok |= ED_BIAS; }
       if (!(g_ed.ok & ED_CLIP) || g_ed.clip != cl) { enc_r_depth_clip(en, cl); g_ed.clip = cl; g_ed.ok |= ED_CLIP; }
       if (!(g_ed.ok & ED_BLEND) || memcmp(g_ed.blend, S.blend_color, sizeof g_ed.blend)) { enc_r_blend_color(en, S.blend_color[0], S.blend_color[1], S.blend_color[2], S.blend_color[3]); memcpy(g_ed.blend, S.blend_color, sizeof g_ed.blend); g_ed.ok |= ED_BLEND; }

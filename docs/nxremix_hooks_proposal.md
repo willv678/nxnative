@@ -255,10 +255,11 @@ The host repeats the draw. A draw gets shells when all of these hold:
 - it is a plain triangle list or strip: not indirect, not a multi-draw, no geometry or tessellation stage, not a mesh, wide-line, face-split or slice-merged draw, no transform feedback;
 - `grass.tsv` has no `fs` row, or one that begins its fragment shader's key.
 
-Right after such a draw the host encodes it again `DM_SHELL_GRASS_LAYERS` times through the same function that encoded it (`draw_`), so a shell has the draw's program, pipeline, depth-stencil state, stencil reference, argument blocks, vertex streams and scissor. Two things differ:
+Right after such a draw the host encodes it again `DM_SHELL_GRASS_LAYERS` times through the same function that encoded it (`draw_`), so a shell has the draw's program, pipeline, depth-stencil state, stencil reference, argument blocks, vertex streams and scissor. Three things differ:
 
 1. **The viewport** is moved a whole number of pixels up the screen. The moves grow from shell to shell, closer together at first, and the last one is `reach` of the target's height (65 pixels at 2160 lines with the default 0.03). Whole pixels, so a shell rasterizes exactly the samples the draw did: every varying, the depth and the screen-space derivatives of a shell's fragment are those of the surface point that many pixels below it. A target with fewer lines than moves gets fewer shells.
-2. **Fragment buffer 27** (`NXR_BUF_GRASS`) holds that layer's constants, 48 bytes (`nxr_grass_params` in `dm/gfx/nvn/nvn_remix_grass.h`): `mode` 2, the shell's move and the one before it, which way up is, the blades' height, density and reach, the present counter (for the wind), the wind and root-darkening strengths. The draw itself has the same constants with `mode` 1; every other draw of the frame finds constants with `mode` 0 there.
+2. **Fragment buffer 27** (`NXR_BUF_GRASS`) holds that layer's constants, 48 bytes (`nxr_grass_params` in `dm/gfx/nvn/nvn_remix_grass.h`): `mode` 2, the shell's move and the one before it, which way up is, the blades' height, density and reach, the present counter (for the wind), the wind and root-darkening strengths, and `tex`, a bit for each fragment texture register (0 to 31) whose 2D texture `grass.tsv` names. The draw itself has the same constants with `mode` 1; every other draw of the frame finds constants with `mode` 0 there.
+3. **The depth bias** (branch `nxremix-grass2`) has the shell's move, less `stand` of it, added to its slope scale (`nxr_grass_slope`; negated under a `GREATER` compare, the game's own polygon offset kept). See [A shell's depth](#a-shells-depth).
 
 The host does not make the blades, and this is the part of the brief that was changed. The reasons:
 
@@ -278,7 +279,21 @@ A blade of length L standing on a surface, seen at view angle θ (between the vi
 - The tilt direction is the eigenvector of JᵀJ for the larger value. A shell only moves along the target's y, so the length counts by that direction's y part and fades out below 0.8 of it: the ground under an upright camera gets blades, a wall seen side on does not.
 - 1 / depth (`gl_FragCoord.w`) must grow down the screen: the surface faces up. A ceiling gets none.
 
-A shell moved s pixels is then, at each fragment, the layer at height h = s / (that length): a low layer near the camera, a high one further away, none where the blade is shorter than a pixel. The same shells serve every distance. Its depth is the root's, which is nearer than whatever the shell covers, so the game's own depth compare orders blades against the ground behind them and against a character standing in them (blades in front of the feet cover them, blades behind do not).
+A shell moved s pixels is then, at each fragment, the layer at height h = s / (that length): a low layer near the camera, a high one further away, none where the blade is shorter than a pixel. The same shells serve every distance.
+
+### A shell's depth
+
+As first written, a shell kept its root's depth, on the reasoning that it is nearer than whatever the shell covers and so orders blades against the ground behind them. The first game run showed what that misses (Fire Emblem: Three Houses, the Officers Academy, 3840x2160, shader set `phase3g` of the recipe): the paving by the bulletin board grew a solid black carpet of blades. The draws were lawn meshes (fragment shader `765f636b8206e97c`, one albedo and no layer blend) that run on under the paving, never seen, with a black baked light, which a blade copies from its root. Their own surface failed the depth test against the paving or was covered by it; their shells, with a depth nearer than anything the ground passes under, did not. The paving between the blades was not darkened as a grass draw's own surface is, which is how the run's picture shows that it was not that surface.
+
+So a shell (branch `nxremix-grass2`) takes the depth of its ground at the pixel it covers. A shell moved s pixels up carries the depth of the point s pixels below; on the ground under an upright camera depth changes along the target's y only, and window depth is linear across a plane, so a slope-scaled depth bias of s pixels of slope is exactly the ground's depth there, or what it would be past the mesh's edge. `stand` of the move is left out (default 0.1): each shell lies a little in front of the ground, a later shell (a root nearer the eye) in front of an earlier one, so the blades order among themselves as before. What follows:
+
+- A shell is seen exactly where its ground would be seen, whatever is drawn before or after it. A floor over a lawn hides the lawn's blades; a lawn that runs under a wall does not grow through it.
+- The lighting passes find the ground's position under a blade (shadow lookup, ambient occlusion from depth), not a point floating above it.
+- Lost: a blade no longer stands in front of something that rises from the ground behind its root: a wall's foot, a character's feet. It still stands in front of what lies lower or further (the ground past a ledge, the sky).
+- A cover closer to the ground than `stand` of a shell's move lets that shell's part of the blade through: at 2160 lines and the defaults, the last shell (65 pixels) tolerates 6.5 pixels of slope, about 5 mm of height at 3 m.
+- Metal takes the larger of the two slopes. Where depth changes more along x than along y the shell lands behind its ground and is hidden; the fragment module already draws no blade there.
+
+`stand 1` in `grass.tsv` is the root's depth again, for comparing.
 
 Near the camera the shells are several pixels apart. Each fragment therefore also tries up to four smaller moves between its shell's and the one before, carrying the root's uv along the uv's own y derivative, so 10 draws give blades as continuous as about 40 layers would.
 
@@ -299,9 +314,10 @@ density  160        # blade cells across one texture width
 reach    0.03       # the last shell's move, as a fraction of the target's height
 wind     0.12       # sway of the tip, as a fraction of the blade's length; 0 for none
 ao       0.45       # how much darker the root is than the tip, 0 to 1
+stand    0.1        # how much of a shell's move its depth stays in front of its ground; 1: the root's depth
 targets  3          # the fewest colour targets of a pass whose draws get shells
 flip     0          # 1: shells move down the target (a scene drawn upside down)
-fs       00d7aca292898f19    # a fragment shader that calls nxr_grass (a key or its beginning); any number of rows
+fs       00d7aca292898f19    # a fragment shader that calls nxr_grass (a key or its beginning); up to 512 rows
 ```
 
 The values shown are the defaults; only the hash rows are needed. `height` and `density` are in the texture's own units because that is all the fragment shader can measure: a texture that tiles every 4 m with `height 0.03` has 12 cm blades. A row the host does not know gets a red line. With `DM_SHELL_GRASS=1` and no `DM_TEX_OVERRIDE_DIR`, no readable `grass.tsv`, or no hash row in it, one red line says so and nothing is drawn twice.
@@ -314,11 +330,13 @@ Three lines, in each G-buffer material shader that can bind a tagged texture (`n
 // on each fragment entry point (main0, main0_u, ...), passed on to the body
 constant nxr_grass_params& nxr_grass_c [[buffer(27)]]
 // where the albedo's uv is known, before the parallax march and outside any branch
-bool nxr_kill; float nxr_g = nxr_grass(nxr_grass_c, uv, float(tex.get_width()) / float(tex.get_height()), gl_FragCoord, nxr_kill);
+bool nxr_kill; float nxr_g = nxr_grass(nxr_grass_c, uv, float(tex.get_width()) / float(tex.get_height()), gl_FragCoord, nxr_grass_weight(nxr_grass_c, reg), nxr_kill);
 if (nxr_kill) discard_fragment();
 // on the albedo the shader writes
 albedo.rgb *= nxr_g;
 ```
+
+The weight (0 to 1, branch `nxremix-grass2`) is how much of the surface is grass at the fragment. The host gives shells to a draw that binds a tagged texture in any of its 2D slots, and says which in the constants' `tex`; `nxr_grass_weight(c, reg)` is 1 when the register the shader reads its albedo from (`reg`: the translator names the member `fp_t_tcb_<8 + 2 * reg, in hex>`) is one of them, else 0. At 0 the draw's own surface is left as it was and every shell fragment is discarded. A shader that blends its albedo with other layers multiplies the blend's weight in: blades thin out as it falls (each blade's cell has its own threshold) and the root darkening fades with it. A shader built against the first contract (five arguments) does not compile against this module, and one built for this contract draws no blade on a host without `tex` (the word was padding, 0).
 
 `uv` is the one the game samples the albedo with, before parallax moves it; `gl_FragCoord` is the `[[position]]` input, which the parallax edit already adds. With `mode` 0 the function returns 1 and never asks for a discard, so the shader computes what it did before.
 
@@ -327,12 +345,14 @@ The same rule as for the texture slots: such a shader must run only on a host st
 ### What to look for in a run
 
 - **The log.** `DM_SHELL_GRASS: N shells for the G-buffer draws … that bind one of 4 textures of …/grass.tsv` at start; `DM_SHELL_GRASS: texture <hash> is in use` once per tagged texture the game fills; `DM_SHELL_GRASS: draw #1 with shells (frame, pass, fragment shader <key>): 10 shells up to 65 pixels` at the 1st, 2nd, 4th, 8th such draw and so on, which also gives the fragment shader keys for the `fs` rows. `DM_NVN_PASSDUMP` shows the shells as further draws of the pass.
-- **The ground drawn several times, moved up** (a smear, no blades): a fragment shader without the edit got shells. Name the edited ones in `fs` rows.
+- **The ground drawn several times, moved up** (a smear, no blades): a fragment shader without the edit got shells. Name the edited ones in `fs` rows. With the depth bias the copies lie in front of the ground and show in full.
+- **Blades on a surface that is not grass**, lit like something else (black, in the first run). The draw's ground lies under that surface. With `stand 1` this is expected; otherwise the cover is closer to the ground than `stand` allows: lower `stand`.
 - **Blades that are short or missing on a slope to one side, or with the camera rolled.** A shell moves along the target's y only. Expected; not fixable without the vertex stage.
 - **Blades too long or too short everywhere.** `height` is in texture widths, and the default is a guess at this game's tiling. A mesh that stretches its uv reads as more tilted than it is and gets longer blades along the stretch.
 - **A flat top near the camera.** `reach` caps a blade's length on screen; the module shortens blades to fit, so they stop growing as the camera comes close. Raise `reach` (the shells then stand further apart: raise `DM_SHELL_GRASS_LAYERS` with it).
 - **Stair steps along a blade near the camera.** The gap between shells is more than the four smaller moves cover: more layers, or `NXR_GRASS_SUBSTEPS` up to 8 in the module.
-- **Grass standing over the bottom edge of an object in front of it.** Should not happen (the blade's depth is its root's); if it does, the pass's depth compare is not the one assumed.
+- **Grass standing over the bottom edge of an object in front of it.** Should not happen (a shell is hidden wherever its ground is); if it does, the pass's depth compare is not the one assumed.
+- **Blades cut off where they would cross a wall's foot or a character's feet.** Expected since `nxremix-grass2`: see [A shell's depth](#a-shells-depth).
 - **Blades at the edge of a grass mesh hanging over the neighbouring material by a few pixels.** Expected: a shell is the whole mesh moved, and the smaller moves extend the uv past the edge.
 - **Shimmer in the distance when the camera moves.** The cell size steps by powers of two with distance; raise `NXR_GRASS_CELL_PX` or lower `density`.
 - **Shadows.** The shadow-map pass has one colour target and gets no shells: blades receive shadows but cast none.
@@ -381,6 +401,16 @@ The branch `nxremix-grass` adds, for [Shell grass](#shell-grass):
 | `dm/gfx/nvn/nvn_remix_grass.h`, `nvn_remix_grass.metal` | New: the constants and the shells' moves (plain C); the fragment module (not compiled into the host) | Not called |
 | `dm/gfx/tests` | `t_remix_grass.m` and its build rule | Tests only |
 | `docs/env_switches.tsv` | Two rows | Documentation |
+
+The branch `nxremix-grass2` (from `nxremix-overnight`) changes, after the first game run:
+
+| Place | What changed | Cost with `DM_SHELL_GRASS` unset |
+|---|---|---|
+| `nvn_mtl.m` `draw_`, the depth bias | `nxr_grass_bias`: a shell's slope scale has its move added | One untaken branch |
+| `nvn_mtl.m` `encode_args_full`, `NvShader` | `nxr_pbr` has a fourth word, the registers of the block's tagged textures; `nxr_bind` is told the binding's register | With an override folder: one more word stored per encoded block |
+| `nvn_remix.inc` | `grass.tsv` `stand`; up to 512 `fs` rows (64 before, the rest dropped without a word); `nxr_grass_params.tex` in place of the padding; the log's draw line names the registers | Not reached |
+| `nvn_remix_grass.h`, `nvn_remix_grass.metal` | `nxr_grass_slope`; `nxr_grass` takes a weight, `nxr_grass_weight` reads the register bit | Not called |
+| `dm/gfx/tests/t_remix_grass.m` | Draws with the bias; a floor over the ground, a rolled camera, the register bit and the weight | Tests only |
 
 The hooks change nothing in the shader translation chain. The branch does pin the chain by hand, for testing against the installed Fire Emblem: Three Houses app only (not for upstream): `dmsh_chain.h` names `ac039319bdb1`, the chain of that app's libraries, and `dmsh_abi.h` sets `DMSH_BLEND_ROUND_BITS` back to 2, the layout those libraries were built with (`main` has 3 since PR #3348; `DMSH_ROUND_F16` does not fit and is never sent, which changes nothing on a Mac whose GPU converts 16-bit float targets toward zero). The other ABI difference, `DMSH_MWA_FC`, needs nothing: the host sets it only on a library that declares it. On this branch `test_nsp_chain.py`'s four header tests and `t_rop_round`'s five forced-F16 checks fail because of the pin.
 
@@ -449,7 +479,9 @@ cd dm/gfx/tests && ./t_remix_grass /tmp/grass.png
 | `scripts/regress.py check --games` (AGENTS.md asks for it on a host change) | Not run, for the same reason. Owed before this goes anywhere near `main` |
 | iOS | Not built |
 | Shell grass: the host (`nxremix-grass`) | Builds and links, `--check-tables` passes, no warning on its lines. Not run in a game: no draw has been repeated by this code outside the test below, which draws with the same constants and moves but through the plain Metal API, not through `draw_` |
-| Shell grass: `t_remix_grass` (Metal validation on) | Passes, 10 checks, on a 640x480 target: `mode` 0 leaves every pixel the albedo; a ground seen 26 degrees from above gets blades over most of it, standing up to 12 rows above its far edge and never past the last shell's 24; none below its near edge; a flipped viewport gives the same picture upside down; a surface seen face on, a ceiling and a side wall get none; 4 and 32 layers reach as far as 10 |
+| Shell grass: the host (`nxremix-grass2`) | Builds and links, `--check-tables` passes, no warning on its lines. Not run in a game: the bias and the register word have been drawn only by the test below |
+| Shell grass: `t_remix_grass` on `nxremix-grass2` (Metal validation on, Apple M2 Pro) | Passes, 18 checks. Beside the first ten: with the bias, the same pixels are blades over the ground as with the root's depth, and the same blade in each (0 of 208,922 differ); a floor 5 cm over the ground, drawn first or last, lets no blade through, and with `stand 1` 46,092 blade pixels stand on it; the camera rolled 20 degrees keeps its blades (189,942 both ways); a tagged texture in another register than the albedo's, or weight 0, leaves every pixel the albedo; weight 0.5 leaves 69% of the blade pixels |
+| Shell grass: `t_remix_grass` on `nxremix-grass` (Metal validation on) | Passes, 10 checks, on a 640x480 target: `mode` 0 leaves every pixel the albedo; a ground seen 26 degrees from above gets blades over most of it, standing up to 12 rows above its far edge and never past the last shell's 24; none below its near edge; a flipped viewport gives the same picture upside down; a surface seen face on, a ceiling and a side wall get none; 4 and 32 layers reach as far as 10 |
 | Shell grass: the module in a game shader | `nvn_remix_grass.metal` and the three-line edit, put by hand into one of the recipe's parallax-edited Three Houses G-buffer shaders (`00d7aca292898f19`, both entry points), compile with the chain's `metal` flags. Not built into libraries, not loaded |
 
 If the hooks are adopted, the mechanism belongs in [reference/rendering.md](reference/rendering.md) as an entry and the switches in [04-graphics.md](agents/04-graphics.md)'s table; this page is the proposal, not the reference.
