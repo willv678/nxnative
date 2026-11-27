@@ -172,6 +172,12 @@ t_hmap: t_hmap.c ../nvn/nvn_hmap.h
 	clang -O1 -Wall -o $@ t_hmap.c
 t_aniso: t_aniso.c ../nvn/nvn_aniso.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_aniso.c
+# DM_TEX_OVERRIDE_DIR's KTX2 reader (nvn_remix_ktx2.h): the parser alone, under the sanitizers (a damaged file must not be read past its end), then the textures on a device
+t_remix_ktx2: t_remix_ktx2.c t_remix_ktx2_fixture.h ../nvn/nvn_remix_ktx2.h
+	clang -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ t_remix_ktx2.c
+t_remix_ktx2_mtl: t_remix_ktx2_mtl.m t_remix_ktx2_fixture.h ../nvn/nvn_remix_ktx2.h
+	clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -o $@ t_remix_ktx2_mtl.m -framework Metal -framework Foundation
+check_t_remix_ktx2_mtl: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h

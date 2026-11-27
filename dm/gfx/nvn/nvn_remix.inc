@@ -1,7 +1,7 @@
 // Opt-in hooks for shader and texture replacement work outside this repository (docs/nxremix_hooks_proposal.md). All of it is off unless one of three environment switches is set;
 // with none set the fragment argument table keeps its one texture slot and every call site below is one untaken branch.
 //
-//   DM_EXPOSE_SCENE_DEPTH=1    the frame's scene depth texture in fragment texture slot NXR_SLOT_SCENE_DEPTH of every game render pass that does not attach it
+//   DM_EXPOSE_SCENE_DEPTH=1    the frame's scene depth in fragment texture slot NXR_SLOT_SCENE_DEPTH of every game render pass (a copy in the passes that attach it)
 //   DM_TEX_DUMP_DIR=<dir>      each 2D texture uploaded from the game's storage, once per content hash, as <dir>/<hash>.png, with a row in <dir>/manifest.tsv
 //   DM_TEX_OVERRIDE_DIR=<dir>  <dir>/<hash>_albedo.ktx2 drawn in place of the texture with that hash; <hash>_normal.ktx2 and <hash>_rough.ktx2 in fragment texture
 //                              slots NXR_SLOT_NORMAL and NXR_SLOT_ROUGH of the draws that bind it
@@ -17,13 +17,13 @@
 #define NXR_SLOT_ROUGH 3
 #define NXR_FT_TEXTURES 4          // the fragment argument table's texture slots with a hook on: slot 0 as before, then the three above
 #define NXR_REUP_MAX 8             // uploads of one texture's storage that are hashed: past them the CPU is rewriting it (a movie frame, a streamed atlas) and it is left alone
-#define NXR_KTX2_MAX_DIM 16384u
+#include "nvn_remix_ktx2.h"       // the override files: formats, parser, texture (plain C but for the last, shared with dm/gfx/tests/t_remix_ktx2*)
 
 static int g_nxr_depth_on, g_nxr_ready;   // g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on: declared in nvn_mtl.m, before their first use
 static const char *g_nxr_dump_dir, *g_nxr_ovr_dir;
 static uint64_t g_nxr_fb_rid[3], g_nxr_cur[3];                       // the stand-ins' resource IDs and what each slot holds now, by slot - 1
 static id<MTLTexture> g_nxr_fb[3];
-static id<MTLTexture> g_nxr_depth; static uint64_t g_nxr_depth_area, g_nxr_depth_frame = ~0ull;   // this frame's scene depth so far
+static id<MTLTexture> g_nxr_depth; static uint64_t g_nxr_depth_frame = ~0ull;   // this frame's scene depth so far
 static NSMutableDictionary<NSNumber *, NSNumber *> *g_nxr_have;      // hash -> the kinds the override folder holds (bit 0 albedo, 1 normal, 2 rough), read once at start
 static NSMutableDictionary<NSNumber *, id> *g_nxr_ov;                 // hash -> its loaded NxrOv, kept for the run
 static NSMutableSet<NSNumber *> *g_nxr_seen;                          // hashes dumped or found dumped already
@@ -61,76 +61,29 @@ static uint64_t nxr_xxh64(const uint8_t *p, size_t len, uint64_t seed) {
 }
 
 // ---------- Formats ----------
-static const MTLPixelFormat g_nxr_srgb_pairs[][2] = {   // {linear, sRGB} of the formats that have both
-    {MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm_sRGB}, {MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB},
-    {MTLPixelFormatBC1_RGBA, MTLPixelFormatBC1_RGBA_sRGB}, {MTLPixelFormatBC2_RGBA, MTLPixelFormatBC2_RGBA_sRGB}, {MTLPixelFormatBC3_RGBA, MTLPixelFormatBC3_RGBA_sRGB},
-    {MTLPixelFormatBC7_RGBAUnorm, MTLPixelFormatBC7_RGBAUnorm_sRGB},
-    {MTLPixelFormatASTC_4x4_LDR, MTLPixelFormatASTC_4x4_sRGB}, {MTLPixelFormatASTC_5x4_LDR, MTLPixelFormatASTC_5x4_sRGB}, {MTLPixelFormatASTC_5x5_LDR, MTLPixelFormatASTC_5x5_sRGB},
-    {MTLPixelFormatASTC_6x5_LDR, MTLPixelFormatASTC_6x5_sRGB}, {MTLPixelFormatASTC_6x6_LDR, MTLPixelFormatASTC_6x6_sRGB}, {MTLPixelFormatASTC_8x5_LDR, MTLPixelFormatASTC_8x5_sRGB},
-    {MTLPixelFormatASTC_8x6_LDR, MTLPixelFormatASTC_8x6_sRGB}, {MTLPixelFormatASTC_8x8_LDR, MTLPixelFormatASTC_8x8_sRGB}, {MTLPixelFormatASTC_10x5_LDR, MTLPixelFormatASTC_10x5_sRGB},
-    {MTLPixelFormatASTC_10x6_LDR, MTLPixelFormatASTC_10x6_sRGB}, {MTLPixelFormatASTC_10x8_LDR, MTLPixelFormatASTC_10x8_sRGB}, {MTLPixelFormatASTC_10x10_LDR, MTLPixelFormatASTC_10x10_sRGB},
-    {MTLPixelFormatASTC_12x10_LDR, MTLPixelFormatASTC_12x10_sRGB}, {MTLPixelFormatASTC_12x12_LDR, MTLPixelFormatASTC_12x12_sRGB},
-};
-#define NXR_NPAIRS (sizeof g_nxr_srgb_pairs / sizeof *g_nxr_srgb_pairs)
-static int nxr_pf_is_srgb(MTLPixelFormat pf) { for (size_t i = 0; i < NXR_NPAIRS; i++) if (g_nxr_srgb_pairs[i][1] == pf) return 1; return 0; }
-static MTLPixelFormat nxr_pf_as(MTLPixelFormat pf, int srgb) {   // the same format with or without sRGB decoding; itself when it has no twin
-    for (size_t i = 0; i < NXR_NPAIRS; i++) if (g_nxr_srgb_pairs[i][0] == pf || g_nxr_srgb_pairs[i][1] == pf) return g_nxr_srgb_pairs[i][srgb != 0];
-    return pf;
-}
+// nvn_remix_ktx2.h writes MTLPixelFormat values as numbers so its parser compiles without Metal: each one against Metal's own
+#define NXR_PF_IS(n, name) _Static_assert((n) == MTLPixelFormat##name, "nvn_remix_ktx2.h: the value of MTLPixelFormat" #name)
+NXR_PF_IS(NXR_PF_R8, R8Unorm); NXR_PF_IS(NXR_PF_RGBA8, RGBA8Unorm); NXR_PF_IS(NXR_PF_RGBA8_SRGB, RGBA8Unorm_sRGB); NXR_PF_IS(NXR_PF_BGRA8, BGRA8Unorm); NXR_PF_IS(NXR_PF_BGRA8_SRGB, BGRA8Unorm_sRGB);
+NXR_PF_IS(NXR_PF_BC1, BC1_RGBA); NXR_PF_IS(NXR_PF_BC1_SRGB, BC1_RGBA_sRGB); NXR_PF_IS(NXR_PF_BC2, BC2_RGBA); NXR_PF_IS(NXR_PF_BC2_SRGB, BC2_RGBA_sRGB); NXR_PF_IS(NXR_PF_BC3, BC3_RGBA); NXR_PF_IS(NXR_PF_BC3_SRGB, BC3_RGBA_sRGB);
+NXR_PF_IS(NXR_PF_BC4, BC4_RUnorm); NXR_PF_IS(NXR_PF_BC5, BC5_RGUnorm); NXR_PF_IS(NXR_PF_BC7, BC7_RGBAUnorm); NXR_PF_IS(NXR_PF_BC7_SRGB, BC7_RGBAUnorm_sRGB);
+NXR_PF_IS(204, ASTC_4x4_LDR); NXR_PF_IS(186, ASTC_4x4_sRGB); NXR_PF_IS(205, ASTC_5x4_LDR); NXR_PF_IS(187, ASTC_5x4_sRGB); NXR_PF_IS(206, ASTC_5x5_LDR); NXR_PF_IS(188, ASTC_5x5_sRGB);
+NXR_PF_IS(207, ASTC_6x5_LDR); NXR_PF_IS(189, ASTC_6x5_sRGB); NXR_PF_IS(208, ASTC_6x6_LDR); NXR_PF_IS(190, ASTC_6x6_sRGB); NXR_PF_IS(210, ASTC_8x5_LDR); NXR_PF_IS(192, ASTC_8x5_sRGB);
+NXR_PF_IS(211, ASTC_8x6_LDR); NXR_PF_IS(193, ASTC_8x6_sRGB); NXR_PF_IS(212, ASTC_8x8_LDR); NXR_PF_IS(194, ASTC_8x8_sRGB); NXR_PF_IS(213, ASTC_10x5_LDR); NXR_PF_IS(195, ASTC_10x5_sRGB);
+NXR_PF_IS(214, ASTC_10x6_LDR); NXR_PF_IS(196, ASTC_10x6_sRGB); NXR_PF_IS(215, ASTC_10x8_LDR); NXR_PF_IS(197, ASTC_10x8_sRGB); NXR_PF_IS(216, ASTC_10x10_LDR); NXR_PF_IS(198, ASTC_10x10_sRGB);
+NXR_PF_IS(217, ASTC_12x10_LDR); NXR_PF_IS(199, ASTC_12x10_sRGB); NXR_PF_IS(218, ASTC_12x12_LDR); NXR_PF_IS(200, ASTC_12x12_sRGB);
+#undef NXR_PF_IS
 static int nxr_pf_depth(MTLPixelFormat pf) { return pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth32Float_Stencil8; }
 static int nxr_pf_ds(MTLPixelFormat pf) { return nxr_pf_depth(pf) || pf == MTLPixelFormatStencil8 || pf == MTLPixelFormatX32_Stencil8; }
-// A KTX2 file's vkFormat: the Metal format and its block (width, height, bytes). 0 for a format the hooks do not take
-static MTLPixelFormat nxr_vk_format(uint32_t vk, uint32_t *bw, uint32_t *bh, uint32_t *bpb) {
-    *bw = *bh = 4; *bpb = 16;
-    switch (vk) {
-        case 37: *bw = *bh = 1; *bpb = 4; return MTLPixelFormatRGBA8Unorm;
-        case 43: *bw = *bh = 1; *bpb = 4; return MTLPixelFormatRGBA8Unorm_sRGB;
-        case 131: case 133: *bpb = 8; return MTLPixelFormatBC1_RGBA;        // BC1 RGB and RGBA: Metal has the one format
-        case 132: case 134: *bpb = 8; return MTLPixelFormatBC1_RGBA_sRGB;
-        case 135: return MTLPixelFormatBC2_RGBA;
-        case 136: return MTLPixelFormatBC2_RGBA_sRGB;
-        case 137: return MTLPixelFormatBC3_RGBA;
-        case 138: return MTLPixelFormatBC3_RGBA_sRGB;
-        case 139: *bpb = 8; return MTLPixelFormatBC4_RUnorm;
-        case 141: return MTLPixelFormatBC5_RGUnorm;
-        case 145: return MTLPixelFormatBC7_RGBAUnorm;
-        case 146: return MTLPixelFormatBC7_RGBAUnorm_sRGB;
-    }
-    if (vk >= 157 && vk <= 184) {   // ASTC 4x4 UNORM, 4x4 SRGB, 5x4 UNORM ... 12x12 SRGB, in Vulkan's and this table's order
-        static const uint8_t fp[14][2] = {{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
-        uint32_t i = (vk - 157) / 2; *bw = fp[i][0]; *bh = fp[i][1];
-        return g_nxr_srgb_pairs[6 + i][(vk - 157) & 1];
-    }
-    return MTLPixelFormatInvalid;
-}
 
 // ---------- KTX2 ----------
-// One 2D texture with its mip chain, not supercompressed: what Track 4's packer writes. nil (with one log line saying why) for anything else
-static id<MTLTexture> nxr_ktx2_load(const char *path) {
-    static const uint8_t magic[12] = {0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A};
+// An override file as a texture in the residency set. linear: a normal or roughness map, never sRGB-decoded whatever the file declares. nil with one red line saying why
+static id<MTLTexture> nxr_ktx2_load(const char *path, int linear) {
     NSData *data = [NSData dataWithContentsOfFile:@(path) options:NSDataReadingMappedIfSafe error:nil];
-    const uint8_t *p = data.bytes; uint64_t n = data.length;
-    #define NXR_KTX_FAIL(...) do { MLOG("[RED] texture override " __VA_ARGS__); return nil; } while (0)
-    if (!p || n < 80 + 24 || memcmp(p, magic, 12)) NXR_KTX_FAIL("%s: not a KTX2 file", path);
-    uint32_t vk = nxr_rd32(p + 12), w = nxr_rd32(p + 20), h = nxr_rd32(p + 24), depth = nxr_rd32(p + 28), layers = nxr_rd32(p + 32), faces = nxr_rd32(p + 36), levels = nxr_rd32(p + 40), super = nxr_rd32(p + 44);
-    uint32_t bw, bh, bpb; MTLPixelFormat pf = nxr_vk_format(vk, &bw, &bh, &bpb);
-    if (pf == MTLPixelFormatInvalid) NXR_KTX_FAIL("%s: vkFormat %u is not RGBA8, BC1-5, BC7 or ASTC LDR", path, vk);
-    if (super) NXR_KTX_FAIL("%s: supercompression scheme %u (only uncompressed level data is read)", path, super);
-    if (!w || !h || w > NXR_KTX2_MAX_DIM || h > NXR_KTX2_MAX_DIM || depth || layers > 1 || faces != 1) NXR_KTX_FAIL("%s: %ux%u depth %u layers %u faces %u is not one 2D image", path, w, h, depth, layers, faces);
-    if (!levels) levels = 1;
-    uint32_t full = 1; while ((MAX(w, h) >> full) != 0) full++;
-    if (levels > full || n < 80 + 24ull * levels) NXR_KTX_FAIL("%s: %u levels for %ux%u", path, levels, w, h);
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
-    d.mipmapLevelCount = levels; d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView; d.storageMode = MTLStorageModeShared;
-    id<MTLTexture> t = [g_dev newTextureWithDescriptor:d];
-    if (!t) NXR_KTX_FAIL("%s: cannot create a %ux%u texture of Metal format %lu", path, w, h, (unsigned long)pf);
-    for (uint32_t l = 0; l < levels; l++) {
-        uint64_t off = nxr_rd64(p + 80 + 24 * l), len = nxr_rd64(p + 88 + 24 * l);
-        uint32_t lw = MAX(w >> l, 1u), lh = MAX(h >> l, 1u); uint64_t row = (uint64_t)((lw + bw - 1) / bw) * bpb, need = row * ((lh + bh - 1) / bh);
-        if (off > n || len > n - off || len < need) NXR_KTX_FAIL("%s: level %u holds %llu bytes at %llu of %llu, %llu needed", path, l, (unsigned long long)len, (unsigned long long)off, (unsigned long long)n, (unsigned long long)need);
-        [t replaceRegion:MTLRegionMake2D(0, 0, lw, lh) mipmapLevel:l withBytes:p + off bytesPerRow:(NSUInteger)row];
-    }
-    #undef NXR_KTX_FAIL
+    nxr_ktx2 k; char err[240];
+    if (!data) { MLOG("[RED] texture override %s: cannot be read", path); return nil; }
+    if (nxr_ktx2_parse(data.bytes, data.length, &k, err, sizeof err)) { MLOG("[RED] texture override %s: %s", path, err); return nil; }
+    id<MTLTexture> t = nxr_ktx2_texture(g_dev, &k, data.bytes, linear);
+    if (!t) { MLOG("[RED] texture override %s: cannot create a %ux%u texture of Metal format %u", path, k.width, k.height, k.pf); return nil; }
     res_add(t);
     return t;
 }
@@ -154,7 +107,7 @@ static int nxr_ft_textures(void) {
     }
     g_nxr_tex_on = g_nxr_dump_dir || g_nxr_ovr_on; g_nxr_any = g_nxr_depth_on || g_nxr_tex_on;
     if (g_nxr_dump_dir) MLOG("DM_TEX_DUMP_DIR: 2D textures uploaded from the game's storage are saved once per content hash as %s/<hash>.png", g_nxr_dump_dir);
-    if (g_nxr_depth_on) MLOG("DM_EXPOSE_SCENE_DEPTH: the frame's scene depth in fragment texture slot %d of the render passes that do not attach it", NXR_SLOT_SCENE_DEPTH);
+    if (g_nxr_depth_on) MLOG("DM_EXPOSE_SCENE_DEPTH: the frame's scene depth in fragment texture slot %d of every render pass (a copy in the passes that attach it)", NXR_SLOT_SCENE_DEPTH);
     return g_nxr_any ? NXR_FT_TEXTURES : 1;
 }
 static void nxr_slot_set(int i, uint64_t rid) { if (g_nxr_cur[i] == rid) return; g_nxr_cur[i] = rid; [g_ft setTexture:(MTLResourceID){rid} atIndex:(NSUInteger)(NXR_SLOT_SCENE_DEPTH + i)]; }
@@ -213,7 +166,7 @@ static void nxr_dump_flush(void) {
     FILE *mf = fopen(mp, "a"); if (mf && !ftello(mf)) fputs("hash\twidth\theight\tlevels\tnvn_format\tmetal_format\tsrgb\n", mf);
     unsigned nok = 0;
     for (NSArray *e in list) {
-        id<MTLTexture> t = e[0]; uint64_t hash = [e[1] unsignedLongLongValue]; int srgb = nxr_pf_is_srgb(t.pixelFormat);
+        id<MTLTexture> t = e[0]; uint64_t hash = [e[1] unsignedLongLongValue]; int srgb = nxr_pf_is_srgb((uint32_t)t.pixelFormat);
         NSUInteger w = t.width, h = t.height;
         MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srgb ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
         od.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; od.storageMode = MTLStorageModePrivate;
@@ -244,7 +197,7 @@ static NxrOv *nxr_override(uint64_t hash) {
     static const char *kind[3] = {"albedo", "normal", "rough"}; char path[1100];
     for (int k = 0; k < 3; k++) { if (!(have >> k & 1)) continue;
         snprintf(path, sizeof path, "%s/%016llx_%s.ktx2", g_nxr_ovr_dir, (unsigned long long)hash, kind[k]);
-        id<MTLTexture> t = nxr_ktx2_load(path); if (!t) continue;
+        id<MTLTexture> t = nxr_ktx2_load(path, k != 0); if (!t) continue;   // the albedo as its file declares; the maps as linear data
         if (k == 0) ov->albedo = t; else if (k == 1) { ov->normal = t; ov->n_rid = t.gpuResourceID._impl; } else { ov->rough = t; ov->r_rid = t.gpuResourceID._impl; }
     }
     static int nl; if (nl++ < 16) MLOG("texture override %016llx: albedo %lux%lu levels %lu%s%s", (unsigned long long)hash, (unsigned long)ov->albedo.width, (unsigned long)ov->albedo.height,
@@ -290,7 +243,7 @@ static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint
     if (ov->n_rid && !pbr[0]) pbr[0] = ov->n_rid;
     if (ov->r_rid && !pbr[1]) pbr[1] = ov->r_rid;
     if (!ov->albedo || lv) return;   // a view that starts below level 0 names levels the override does not have one for one
-    MTLPixelFormat pf = nxr_pf_as(ov->albedo.pixelFormat, nxr_pf_is_srgb(t.pixelFormat)); MTLTextureSwizzleChannels sw = t.swizzle;
+    MTLPixelFormat pf = (MTLPixelFormat)nxr_pf_as((uint32_t)ov->albedo.pixelFormat, nxr_pf_is_srgb((uint32_t)t.pixelFormat)); MTLTextureSwizzleChannels sw = t.swizzle;   // the game view's decoding, not the file's
     uint64_t key = (uint64_t)pf << 32 | (uint64_t)sw.red << 24 | (uint64_t)sw.green << 16 | (uint64_t)sw.blue << 8 | sw.alpha;
     for (int i = 0; i < ov->nvar; i++) if (ov->var_key[i] == key) { if (ov->var_t[i]) { *tp = ov->var_t[i]; *rid = ov->var_t[i].gpuResourceID._impl; } return; }   // nil: no such view, the game's own texture is drawn
     if (ov->nvar >= 4) return;   // more views of one texture than expected: the game's own texture is drawn
@@ -308,22 +261,55 @@ static inline void nxr_pbr_apply(const uint64_t pbr[2]) {
 }
 
 // ---------- Render pass: the scene depth ----------
-// Called as a game render pass opens, the one before it ended. The scene depth is the depth attachment of the largest pass so far in the frame that draws colour and depth
-// (the latest among equals): a shadow pass has no colour target, a post-process pass no depth. Level 0 of a single-sampled 2D texture only
+// The scene depth is the depth attachment of the pass so far in the frame with the most colour targets, then the largest, then the latest, among passes that draw colour and
+// depth: a G-buffer pass before a shadow pass that also writes a colour target, however large the shadow map (Fire Emblem: Three Houses draws its 1024x1024 shadow depth beside
+// an R32Float target, and its G-buffer has four). Level 0 of a single-sampled 2D texture only.
+// A pass that does not attach it reads the texture itself. A pass that attaches it (Three Houses' tone mapping and interface passes keep the scene depth attached) cannot, and
+// reads a copy: taken as that pass opens, and again only after a pass that had it attached wrote depth (a clear, or a draw with depth writes on: fb_prepare's g_fb_dwrote)
+static id<MTLTexture> g_nxr_dsnap; static int g_nxr_dsnap_stale = 1, g_nxr_depth_att; static uint64_t g_nxr_depth_rank, g_nxr_dsnaps;
+static void nxr_pass_end(void) {   // a game render pass ends (rp_end_at), its write record still in place
+    if (g_nxr_depth_att && g_fb_pass == g_stat_pass && (g_fb_dwrote & FB_DS_DEPTH)) g_nxr_dsnap_stale = 1;
+    g_nxr_depth_att = 0;
+}
+static uint64_t nxr_depth_copy(void) {   // the copy's resource ID, 0 when it cannot be made
+    __unsafe_unretained id<MTLTexture> d = g_nxr_depth;
+    if (!g_nxr_dsnap || g_nxr_dsnap.width != d.width || g_nxr_dsnap.height != d.height || g_nxr_dsnap.pixelFormat != d.pixelFormat) {
+        MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:d.pixelFormat width:d.width height:d.height mipmapped:NO];
+        sd.usage = MTLTextureUsageShaderRead; sd.storageMode = MTLStorageModePrivate;
+        if (g_nxr_dsnap) defer_obj_release(g_nxr_dsnap);
+        g_nxr_dsnap = [g_dev newTextureWithDescriptor:sd]; g_nxr_dsnap_stale = 1;
+        if (!g_nxr_dsnap) { RED_ONCE(180, "scene depth: cannot create the %lux%lu copy for the passes that attach it", (unsigned long)d.width, (unsigned long)d.height); return 0; }
+        res_add(g_nxr_dsnap);
+    }
+    if (g_nxr_dsnap_stale) {
+        id<MTL4ComputeCommandEncoder> bl = blit();
+        enc_b_copy_texture(bl, d, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(d.width, d.height, 1), g_nxr_dsnap, 0, 0, MTLOriginMake(0, 0, 0));
+        g_nxr_dsnap_stale = 0; g_nxr_dsnaps++;
+        if (g_nxr_dsnaps == 1 || g_nxr_dsnaps == 10 || g_nxr_dsnaps == 100 || g_nxr_dsnaps % 10000 == 0)
+            MLOG("scene depth: copy #%llu for a pass that attaches it (frame %llu, pass %llu, %lux%lu)", (unsigned long long)g_nxr_dsnaps, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass + 1, (unsigned long)d.width, (unsigned long)d.height);
+    }
+    return g_nxr_dsnap.gpuResourceID._impl;
+}
+// Called as a game render pass opens, the one before it ended
 static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (!g_nxr_ready) nxr_ready();
     uint64_t f = atomic_load(&g_cur_frame);
     if (g_nxr_pend.count && f != g_nxr_pend_frame) nxr_dump_flush();
     if (!g_nxr_depth_on) return;
-    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_depth_area = 0; }
+    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; }
     id<MTLTexture> dt = pd.depthAttachment.texture ?: pd.stencilAttachment.texture, droot = dt, sroot = g_nxr_depth;
     while (droot.parentTexture) droot = droot.parentTexture;
     while (sroot.parentTexture) sroot = sroot.parentTexture;
-    nxr_slot_set(0, g_nxr_depth && sroot != droot ? g_nxr_depth.gpuResourceID._impl : g_nxr_fb_rid[0]);
+    g_nxr_depth_att = g_nxr_depth && sroot == droot;
+    uint64_t rid = !g_nxr_depth ? 0 : g_nxr_depth_att ? nxr_depth_copy() : g_nxr_depth.gpuResourceID._impl;
+    nxr_slot_set(0, rid ? rid : g_nxr_fb_rid[0]);
     dt = pd.depthAttachment.texture;
-    if (!dt || !pd.colorAttachments[0].texture || pd.depthAttachment.level || dt.textureType != MTLTextureType2D || dt.sampleCount > 1 || !nxr_pf_depth(dt.pixelFormat) || !(dt.usage & MTLTextureUsageShaderRead)) return;
-    uint64_t area = (uint64_t)dt.width * dt.height;
-    if (area < g_nxr_depth_area) return;
-    if (dt != g_nxr_depth) { static int nl; if (nl++ < 8) MLOG("scene depth: %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu", (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)dt.pixelFormat, (__bridge void *)dt, g_stat_pass + 1, (unsigned long long)f); }
-    g_nxr_depth = dt; g_nxr_depth_area = area;
+    if (!dt || pd.depthAttachment.level || dt.textureType != MTLTextureType2D || dt.sampleCount > 1 || !nxr_pf_depth(dt.pixelFormat) || !(dt.usage & MTLTextureUsageShaderRead)) return;
+    uint64_t nc = 0; for (NSUInteger i = 0; i < 8; i++) nc += pd.colorAttachments[i].texture != nil;
+    uint64_t rank = nc << 48 | (uint64_t)dt.width * dt.height;
+    if (!nc || rank < g_nxr_depth_rank) return;
+    g_nxr_depth_rank = rank;
+    if (dt == g_nxr_depth) return;
+    { static int nl; if (nl++ < 8) MLOG("scene depth: %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu (%llu colour targets)", (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)dt.pixelFormat, (__bridge void *)dt, g_stat_pass + 1, (unsigned long long)f, (unsigned long long)nc); }
+    g_nxr_depth = dt; g_nxr_dsnap_stale = 1; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale
 }

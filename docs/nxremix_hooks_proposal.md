@@ -1,8 +1,8 @@
 # NXRemix hooks in the NVN layer (proposal)
 
-Two opt-in hooks in the NVN-on-Metal layer for shader and texture replacement work that lives outside this repository: the scene depth in a fixed fragment texture slot, and textures dumped and replaced by content hash. Both are off unless their environment switch is set. This branch (`worktree-nxremix-hooks`) holds them as a proposal: they compile, the hash is checked against reference values, and nothing here has been run in a game yet (see [What is and is not checked](#what-is-and-is-not-checked)).
+Two opt-in hooks in the NVN-on-Metal layer for shader and texture replacement work that lives outside this repository: the scene depth in a fixed fragment texture slot, and textures dumped and replaced by content hash. Both are off unless their environment switch is set. This branch (`worktree-nxremix-hooks`) holds them as a proposal: they compile, the override file reader is tested against the asset factory's own files, and nothing here has been run in a game yet (see [What is and is not checked](#what-is-and-is-not-checked)).
 
-The code is `dm/gfx/nvn/nvn_remix.inc`, included at the end of `nvn_mtl.m`, plus the call sites listed under [Boundaries touched](#boundaries-touched).
+The code is `dm/gfx/nvn/nvn_remix.inc`, included at the end of `nvn_mtl.m`, the KTX2 reader `dm/gfx/nvn/nvn_remix_ktx2.h`, and the call sites listed under [Boundaries touched](#boundaries-touched).
 
 ## What was already there
 
@@ -22,7 +22,7 @@ So: anisotropy is not rebuilt, and the two hooks below are new.
 
 | Switch | Effect |
 |---|---|
-| `DM_EXPOSE_SCENE_DEPTH=1` | The frame's scene depth texture in fragment texture slot 1 of every game render pass that does not attach it |
+| `DM_EXPOSE_SCENE_DEPTH=1` | The frame's scene depth in fragment texture slot 1 of every game render pass: the texture itself, or a copy in the passes that attach it |
 | `DM_TEX_DUMP_DIR=<dir>` | Each 2D texture uploaded from the game's storage, once per content hash, as `<dir>/<hash>.png`, with a row in `<dir>/manifest.tsv`. The host makes the folder |
 | `DM_TEX_OVERRIDE_DIR=<dir>` | `<dir>/<hash>_albedo.ktx2` drawn in place of the texture with that hash; `<hash>_normal.ktx2` and `<hash>_rough.ktx2` in fragment texture slots 2 and 3 of the draws that bind it |
 
@@ -35,7 +35,7 @@ The translated shaders read every texture through their argument block (a buffer
 | Fragment texture index | Constant | Holds | MSL declaration on the fragment entry point |
 |---|---|---|---|
 | 0 | none | Nothing, as before | none |
-| 1 | `NXR_SLOT_SCENE_DEPTH` | The scene depth, or a 1x1 `Depth32Float` of 1.0 | `depth2d<float> nxr_scene_depth [[texture(1)]]` |
+| 1 | `NXR_SLOT_SCENE_DEPTH` | The scene depth or its copy, or a 1x1 `Depth32Float` of 1.0 | `depth2d<float> nxr_scene_depth [[texture(1)]]` |
 | 2 | `NXR_SLOT_NORMAL` | The normal map of the draw's override, or 1x1 RGBA8 (128, 128, 255, 0) | `texture2d<float> nxr_normal [[texture(2)]]` |
 | 3 | `NXR_SLOT_ROUGH` | The roughness map of the draw's override, or 1x1 RGBA8 (255, 255, 255, 0) | `texture2d<float> nxr_rough [[texture(3)]]` |
 
@@ -46,20 +46,38 @@ Rules for a shader that uses them:
 - A slot always holds a texture. `get_width() > 1` tells a real one from the stand-in; the two colour stand-ins also have alpha 0.
 - Vertex, compute and mesh stages get nothing.
 - The depth value is what the game's pass wrote, in Metal's range (0 near, 1 far for a game that keeps NVN's GL depth mode, after the vertex shaders' `z' = z/2 + w/2`; see [04-graphics.md, Depth convention](agents/04-graphics.md#5-depth-convention)). Turning it into view-space distance needs the game's projection constants, which the host does not know.
+- Roughness is read from the red channel: the roughness file may be one channel (R8, BC4) or carry the value in R, G and B.
 
 ## Scene depth: which texture, in which passes
 
 Decided as each game render pass opens (`nxr_pass_open`), with the pass before it ended:
 
-1. The frame's scene depth is the depth attachment of the largest pass so far in the frame that has both a colour target and a depth attachment (the latest among equals). A shadow pass has no colour target, so its depth map is never taken, whatever its size. Only level 0 of a single-sampled 2D depth texture (`Depth16Unorm`, `Depth32Float`, `Depth32Float_Stencil8`) that has shader-read usage qualifies.
-2. The pass being opened gets that texture in slot 1, unless it attaches the same texture as its own depth or stencil. Then it gets the stand-in: a pass cannot sample the depth it is writing.
-3. The choice starts again at each frame. Passes before the frame's first colour-and-depth pass see the stand-in.
+1. **Which texture.** Among the passes so far in the frame that draw both colour and depth, the scene depth is the depth attachment of the one with the most colour targets, then the largest, then the latest. Only level 0 of a single-sampled 2D depth texture (`Depth16Unorm`, `Depth32Float`, `Depth32Float_Stencil8`) that has shader-read usage qualifies. The choice starts again at each frame; passes before the frame's first qualifying pass see the stand-in.
+2. **A pass that does not attach it** gets the texture itself in slot 1. No copy, no cost.
+3. **A pass that attaches it** (as depth or as stencil) cannot sample it, and gets a copy: a private texture of the same format and size, filled by one texture copy as that pass opens. The copy is taken again only after a pass that had the scene depth attached wrote depth (a clear, or a draw with the depth test and depth writes on), so a run of passes that only test against it share one copy.
 
-The log names each new choice (the first eight): `scene depth: 3840x2160 Metal format 260 mtl=0x… from pass N of frame F`. `DM_NVN_PASSDUMP`'s `P` lines carry the same `mtl=` pointer, so the pass that produced it can be found.
+The log names each new choice (the first eight), `scene depth: 1920x1080 Metal format 260 mtl=0x… from pass N of frame F (4 colour targets)`, and the copies at the 1st, 10th and 100th: `scene depth: copy #10 for a pass that attaches it (frame F, pass N, 1920x1080)`, from which the copies per frame can be read. `DM_NVN_PASSDUMP`'s `P` lines carry the same `mtl=` pointer.
+
+### Fire Emblem: Three Houses: the depth buffer is single-sampled
+
+Checked offline. The profile's own files do not say: `pso_manifest.tsv` in `dm/games/010055D009F78000` is the empty seed list (no pipeline recorded), `shader_facts.tsv` holds only compute work-group sizes, and the game note does not mention multisampling. The evidence is in the game's work folder, read without running anything:
+
+- **Recorded pipelines.** The `pso_user.tsv` of ten earlier runs (1080p and 4K) and of the installed app: 2,095 render pipeline rows, decoded with `pso_skey`'s layout. Every row has sample count 1. 1,548 use depth-stencil format 260 (`Depth32Float_Stencil8`), 71 use 252 (`Depth32Float`), 476 no depth.
+- **A pass dump of one 3D frame** (`runs/scene1/passdump.txt`, frame 7641, the map view, 44 passes): every attachment line reads `ms1`. The scene's depth is one `Depth32Float_Stencil8` texture at the render resolution (serial 6, 1920x1080 in that run), attached by the four-target G-buffer pass and by 17 later passes.
+
+So no multisample resolve is needed for this game, and none was added. A game with a multisampled scene depth still gets the stand-in (it would need `depth2d_ms` in the shader or a resolve in the host); that stays open.
+
+The same pass dump changed two rules of the first version of this hook:
+
+- **The tone mapping and interface passes keep the scene depth attached.** Passes 241207 to 241217 of that frame (the pass that samples the HDR target, then the interface on the window texture) all attach serial 6. Under the first rule ("only passes that do not attach it") they would have read the stand-in, which is exactly where an ambient occlusion or tone mapping edit wants the depth. Rule 3 above is for them. The passes after the scene that do not attach it are small ones: the 16 exposure and bloom passes and four others.
+- **The shadow pass has a colour target.** Pass 241175 draws a 1024x1024 `Depth32Float` beside an `R32Float` target. "A shadow pass has no colour target" does not hold, and "the largest pass" alone would pick a 4096x4096 shadow map over a 3840x2160 scene. The colour target count comes first for that reason: the G-buffer pass has four.
+
+Expected copies in a frame like that one: one when the first pass after the G-buffer opens, and one more after each later pass that writes depth. How many that is has not been measured; the log lines above give it.
 
 Open:
 
-- A multisampled scene depth is not exposed (it would need `depth2d_ms`). Fire Emblem: Three Houses' depth targets have not been checked for this.
+- The copy is the whole depth-stencil texture (5 bytes a pixel for format 260: 41 MB at 3840x2160). A depth-only or dirty-rectangle copy, as `DM_NVN_FB_DEPTH_RECT` does for the game's own reads, would be cheaper.
+- "Wrote depth" is read from the record the host keeps for its own same-pass depth reads (`g_fb_dwrote`: clears and each draw's depth state). A write that reaches the texture another way (a texture copy into it, an image store) does not mark the copy stale until the next frame.
 - With `DM_NVN_BARRIER=game` the host orders a pass only after the previous pass's fragment stage. The default (`full`) orders every pass after all earlier work, which is what the hook relies on.
 - The hook keeps the chosen texture alive for the frame but does not stop the host's render-target recycling (`DM_NVN_RT_RECYCLE`) from giving its heap to another texture if the game releases the target in the same frame. Not seen, not excluded.
 
@@ -71,16 +89,46 @@ At each upload of a texture from the game's storage (`tex_mtl_`'s first upload a
 - **The hash.** XXH64, seed 0, over level 0, layer 0: the bytes deswizzled into rows (`nvn_deswizzle`), in the texture's own format, whole blocks for compressed formats, `ceil(width / block width) x block bytes` per row and `ceil(height / block height)` rows. Written as 16 lowercase hex digits. Mip levels, the NVN format and the size are not part of it.
 - **The file.** `<dir>/<hash>.png`: level 0, 8-bit RGBA with straight alpha, drawn by the GPU from the uploaded texture and read back. The values are the stored ones: an sRGB texture is drawn into an sRGB target, so the PNG holds its sRGB-encoded bytes (within one step of rounding), and a linear texture's values go in unchanged. No channel swizzle of any view is applied. BC4 and BC5 come out as red and red-green; float formats are clamped to 0..1. "Linear" in the directive is read as "deswizzled": no gamma conversion is done.
 - **When.** The file is written at the first render pass of the next frame, after waiting for the GPU (a stall per frame that has new textures: this is a capture mode). Written as `<hash>.png.part` and renamed, so a reader never sees half a file. A hash whose file exists is not written again, in this run or a later one. Textures uploaded in the last frame before the host exits are not saved.
-- **The manifest.** `<dir>/manifest.tsv`, appended: `hash`, `width`, `height`, `levels`, `nvn_format` (hex), `metal_format` (`MTLPixelFormat`, decimal), `srgb` (0 or 1).
+- **The manifest.** `<dir>/manifest.tsv`, appended: `hash`, `width`, `height`, `levels`, `nvn_format` (hex), `metal_format` (`MTLPixelFormat`, decimal), `srgb` (0 or 1: whether the game's texture is an sRGB format).
 
 ## Texture overrides
 
 `DM_TEX_OVERRIDE_DIR` is listed once at start. A file counts when its name is 16 lowercase hex digits followed by `_albedo.ktx2`, `_normal.ktx2` or `_rough.ktx2`.
 
-- **File format.** KTX2, one 2D image with its mip chain (`levelCount` 1 up to the full chain), `supercompressionScheme` 0, `faceCount` 1, no array layers, at most 16384 in each direction. `vkFormat`: RGBA8 (37, 43), BC1 (131 to 134), BC2 (135, 136), BC3 (137, 138), BC4 unorm (139), BC5 unorm (141), BC7 (145, 146), ASTC LDR 4x4 to 12x12 (157 to 184). Anything else is refused with one `[RED] texture override …` line and the game's texture is drawn. Zstandard, Basis and BC6H are not read.
+### File format
+
+KTX2, one 2D image with its mip chain (`levelCount` 1 up to the full chain), `supercompressionScheme` 0, `faceCount` 1, no array layers, at most 16384 in each direction. Each level's `byteLength` must be exactly its size in whole blocks, and its data must lie after the level index and inside the file; the levels may be stored in any order (the specification, and the asset factory, store the smallest first). The data format descriptor and the key/value data are not read.
+
+| `vkFormat` | Metal format |
+|---|---|
+| 9 `R8_UNORM` | `R8Unorm` |
+| 37, 43 `R8G8B8A8_UNORM` / `_SRGB` | `RGBA8Unorm` / `_sRGB` |
+| 131 to 134 BC1 | `BC1_RGBA` / `_sRGB` |
+| 135 to 138 BC2, BC3 | `BC2_RGBA`, `BC3_RGBA` / `_sRGB` |
+| 139 `BC4_UNORM`, 141 `BC5_UNORM` | `BC4_RUnorm`, `BC5_RGUnorm` |
+| 145, 146 BC7 | `BC7_RGBAUnorm` / `_sRGB` |
+| 157 to 184 ASTC 4x4 to 12x12 | `ASTC_<block>_LDR` / `_sRGB` |
+
+Anything else is refused with one `[RED] texture override <file>: <reason>` line and the game's texture is drawn. Zstandard, Basis and BC6H are not read.
+
+All three of the asset factory's profiles are in the table: `astc` (158 / 157 / 157), `bc7` (146 / 145 / 139) and `rgba8` (43 / 37, with roughness as 37 or as 9: its README names `R8_UNORM` and its `ktx2.py` writes `R8G8B8A8_UNORM`; both load).
+
+### sRGB and linear
+
+The file's own sRGB flag is not what decides decoding:
+
+| File | Made as | Sampled as |
+|---|---|---|
+| `<hash>_albedo.ktx2` | The format its `vkFormat` declares | With sRGB decoding when the game's view of the original texture decodes sRGB, without when it does not, whichever twin the file declares. The host makes a view of the override in the twin format when the two differ |
+| `<hash>_normal.ktx2`, `<hash>_rough.ktx2` | The linear (UNORM) twin, always, also when the file declares an sRGB format | As made: never sRGB-decoded. No view of them is ever created |
+
+So an albedo keeps the original texture's colour pipeline: where the game sampled an sRGB texture, the override's values are decoded the same way, and where the game sampled a UNORM texture holding colour it converts itself, the override's stored values reach the shader unconverted. `manifest.tsv`'s `srgb` column says which of the two a texture is, so the packer can filter its mips in the right space. A format with no sRGB twin (R8, BC4, BC5) is read as it is under either view.
+
+### Binding
+
 - **Size.** Any. The override need not match the original's size or format. A game shader that reads the texture's size or fetches texels by integer coordinate will see the override's size.
-- **Albedo.** At upload the texture's hash is looked up; a match loads the files (once per hash, kept for the run) and ties them to that Metal texture. When a fragment shader's binding resolves to a 2D view of it that starts at level 0, the override's resource ID goes into the argument block instead. The override is read with the game view's channel swizzle and with sRGB decoding when the game's view decodes sRGB, whatever the file's `vkFormat` says (so an albedo may be written as UNORM or SRGB; a format with no sRGB twin, BC4 or BC5, is read as it is).
-- **Normal and roughness.** For each draw, the first fragment texture binding (in the shader's binding order) whose texture has a normal map puts it in slot 2; the same for roughness and slot 3. Draws whose textures have none get the stand-ins. They are bound as the file says, with no swizzle. A hash may have a normal or roughness map and no albedo.
+- **Albedo.** At upload the texture's hash is looked up; a match loads the files (once per hash, kept for the run) and ties them to that Metal texture. When a fragment shader's binding resolves to a 2D view of it that starts at level 0, the override's resource ID goes into the argument block instead, read with the game view's channel swizzle and decoding.
+- **Normal and roughness.** For each draw, the first fragment texture binding (in the shader's binding order) whose texture has a normal map puts it in slot 2; the same for roughness and slot 3. Draws whose textures have none get the stand-ins. A hash may have a normal or roughness map and no albedo.
 - **Not covered.** Vertex-stage texture reads, textures sampled as part of an array or cube, views that start below level 0 (the game's own texture is drawn), textures the game renders into, and the cases the dump skips.
 
 Memory: overrides stay loaded until the host exits. Each is a shared-storage texture in the residency set.
@@ -92,9 +140,12 @@ Memory: overrides stay loaded until the host exits. Each is a shared-storage tex
 | `nvn_mtl.m`, device start (`g_ft` creation) | The fragment argument table's `maxTextureBindCount` is `nxr_ft_textures()`: 1, or 4 with a hook on | 1, as before |
 | `nvn_mtl.m` `tex_mtl_`, first upload and re-upload | `nxr_uploaded()`: hash, dump request, override lookup | One untaken branch on `g_nxr_tex_on` |
 | `nvn_mtl.m` `encode_args_full`, fragment texture bindings | `nxr_bind()` replaces the resource ID and notes the maps; the three exits set slots 2 and 3 | One untaken branch on `g_nxr_ovr_on` each |
-| `nvn_mtl.m`, game render pass open (after `ms_note`) | `nxr_pass_open()`: stand-ins made once, pending dumps flushed, slot 1 set | One untaken branch on `g_nxr_any` |
+| `nvn_mtl.m`, game render pass open (after `ms_note`) | `nxr_pass_open()`: stand-ins made once, pending dumps flushed, the depth copy taken, slot 1 set | One untaken branch on `g_nxr_any` |
+| `nvn_mtl.m` `rp_end_at` | `nxr_pass_end()`: whether the ending pass wrote the scene depth | One untaken branch on `g_nxr_any` |
 | `NvPkg`, `NvShader` | One `uint8_t` upload count; two `uint64_t` map resource IDs | Unused fields |
-| `g_red_once` | 179 to 180 (one new red line) | Unused entry |
+| `g_red_once` | 179 to 181 (two new red lines) | Unused entries |
+| `dm/gfx/nvn/nvn_remix_ktx2.h` | New: formats, parser, texture | Not called |
+| `dm/gfx/tests` | `t_remix_ktx2.c`, `t_remix_ktx2_mtl.m`, `t_remix_ktx2_fixture.h`, two build rules | Tests only |
 | `docs/env_switches.tsv` | Three rows | Documentation |
 
 Nothing in the shader translation chain changed (`dmsh_chain.h` is untouched), so no shader library needs rebuilding.
@@ -123,19 +174,31 @@ DM_TEX_OVERRIDE_DIR=<scratch>/nxremix/texoverride \
 Suggested first checks, in order:
 
 1. No switch set: a stock run with this host, compared with `main`'s (the picture must be identical; `scripts/regress.py check --games`).
-2. `DM_EXPOSE_SCENE_DEPTH=1` alone with stock shaders: the picture must again be identical (nothing reads slot 1), and the log's `scene depth:` line must name the 3D scene's depth target at the internal resolution. Then a pass dump of one 3D frame to confirm which passes follow it.
+2. `DM_EXPOSE_SCENE_DEPTH=1` alone with stock shaders: the picture must again be identical (nothing reads slot 1). The log's `scene depth:` line must name the `Depth32Float_Stencil8` target at the render resolution with 4 colour targets, and the `copy #` lines give the copies per frame; compare the frame time with step 1.
 3. `DM_TEX_DUMP_DIR` alone: PNGs and `manifest.tsv` appear; the picture is unchanged.
 4. `DM_TEX_OVERRIDE_DIR` with one hand-made `<hash>_albedo.ktx2` (a flat colour) for a hash from step 3: that texture, and only it, changes on screen.
+
+The override reader's tests need no game and can be run against any folder of the asset factory's output:
+
+```
+make -C dm/gfx/tests GAME=010055D009F78000 check_t_remix_ktx2 check_t_remix_ktx2_mtl
+dm/gfx/tests/t_remix_ktx2 <folder of .ktx2 files>
+```
+
+Both read `/tmp/nxremix_ktx2_interop` when it exists and no folder is given.
 
 ## What is and is not checked
 
 | Check | Result |
 |---|---|
-| `make -C dm/host GAME=010055D009F78000 dmhost` | Builds and links; the host's own `--check-tables` step passes. `nvn_mtl.m` compiles with 59 warnings, none of which names `nvn_remix.inc` or a line of the new code (the count on `main` was not taken for comparison) |
+| `make -C dm/host GAME=010055D009F78000 dmhost` | Builds and links; the host's own `--check-tables` step passes. No warning in `nvn_remix.inc`, in `nvn_remix_ktx2.h` or on any line this branch added to `nvn_mtl.m`. The build as a whole prints 59 warnings, all in code this branch did not write (`nvn_mtl.m` 45, `nvn_geometry.inc` 9, `nvn_tess.inc` 3, `nvn_feedback.inc` 2) |
+| `t_remix_ktx2` (plain C, `-Wall -Wextra -Werror`, address and undefined-behaviour sanitizers) | Passes, 3,813 checks: 15 formats at 7 sizes in the asset factory's layout parse to the right `MTLPixelFormat`, size, level count and level ranges; the decoding rules above; 20 damaged files are each refused with a reason and no read past their end; the 9 files of `/tmp/nxremix_ktx2_interop` (the asset factory's three profiles, 304x176, 9 levels) parse |
+| `t_remix_ktx2_mtl` (Metal validation on, Apple M2 Pro) | Passes, 286 checks: the same parser's output made into textures with the function the host calls; format, size and level count as expected, every level reads back as that level's bytes of the file, a map declared sRGB comes out linear, and the twin-format view with a swizzle that an albedo needs can be made. The 9 interop files included |
 | XXH64 | The host's function, compiled alone, gives the published values for the empty input (`ef46db3751d8e999`) and `abc` (`44bc2cf5ad770999`) and matches an independent implementation at 11 lengths from 1 to 1000 bytes |
-| `python3 dm/tools/env_switches.py --check`, `dm/tools/tests/test_env_switches.py`, `test_docs.py` | Pass |
+| `test_docs`, `test_env_switches`, `test_gfx_tests_makefile`, `test_lint_c`, `test_architecture`, `test_dmsh_abi`, `test_host_msl` | Pass |
+| FE3H's depth sample count | 1x, from recorded pipelines and a saved pass dump (above). Read from files; no run |
 | Any run of a game with this host | Not done. This track does not launch games |
-| The hooks with a switch set | Not run: no dump, no override and no depth binding has been seen working. The KTX2 reader has not read a real file |
+| The hooks with a switch set | Not run: no dump, no override in a draw and no depth binding or depth copy has been seen working in a game. What is tested is the override files' path from bytes to a Metal texture |
 | `scripts/regress.py check --games` (AGENTS.md asks for it on a host change) | Not run, for the same reason. Owed before this goes anywhere near `main` |
 | iOS | Not built |
 
