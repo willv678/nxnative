@@ -189,6 +189,18 @@ So an albedo keeps the original texture's colour pipeline: where the game sample
 
 Memory: overrides stay loaded until the host exits. Each is a shared-storage texture in the residency set.
 
+### Coverage: ovrstats
+
+The log lists only the first 16 `texture override <hash>:` lines. The counts cover every override:
+
+- `DM_CTL` `ovrstats` (Mac) logs two lines at the next game render pass: the counts since the last `ovrstats` (or the start) and over the run. Each gives how many of the folder's override textures were bound by a fragment shader binding, how many of those have an albedo, normal and roughness file loaded, how many hashes a game texture had (matched at upload, copy or readback, bound or not), and the folder's file counts.
+- `ovrstats <path>` also writes `<path>` (through `<path>.part` and a rename): one row per override bound in the run, `hash albedo normal rough first_frame in_window`, where `in_window` is 1 when it was bound since the previous `ovrstats`. A scene's coverage is `ovrstats`, go there and look around, then `ovrstats <path>`: the window counts and the `in_window` rows are that scene's.
+- The graceful exit (SIGTERM, `dm_gfx_quit_begin`) logs the run's line once: `exit: texture overrides in this run: <bound> of <folder textures> ...`.
+
+The line's form: `DM_CTL ovrstats: texture overrides since the last ovrstats: <bound> of <folder textures> override textures bound in fragment shaders (albedo <a>, normal map <n>, roughness map <r>), <m> matched a game texture; the folder: <a> albedo, <n> normal, <r> roughness files`.
+
+The counts are atomics written on the submit thread; the request is a flag taken at the next pass open, so the list is read on the thread that writes it.
+
 ## Frame-counted DM_CTL lines
 
 Two runs have to reach the same game frame for a stock against candidate comparison, but a heavier run (4K, more effects) draws fewer frames a second, so a press held for 0.15 s and a `shot` some seconds later land on different frames. Under `DM_DETCLOCK=<step> DM_DETCLOCK_PACE=1` the game's progress follows its frame count, so these lines count frames instead (`hle_hid.c` `ctl_main`, `ctl_sync`; `nvn_mtl.m` `dm_gfx_shot_frame`).
@@ -237,8 +249,9 @@ Rules and limits:
 | `nvn_mtl.m`, game render pass open (after `ms_note`) | `nxr_pass_open()`: stand-ins made once, the pass's attachments marked as render targets, queued readbacks run (first pass of a frame: blit to a shared buffer on the host's own command buffer, wait, hash), pending dumps flushed, the depth copy taken, slot 1 set | One untaken branch on `g_nxr_any` |
 | `nvn_remix.inc` `nxr_pass_open()` with a dump folder | `nxr_cap_step()`: takes a `texdump_scene` request, starts and ends the collected frame and queues its dumps | Not reached |
 | `dm/host/hle_hid.c` `ctl_main` (Mac `DM_CTL`), `dm/host/tests/t_hid.c` | `texdump_scene` line calls `dm_gfx_texdump_scene()` (an atomic flag); the test's stub of it | A line nobody writes |
-| `dm/host/hle_hid.c` `ctl_main`, `keys_sync` | The frame-counted lines (`mark`, `<keys>~f<n>`, `waitframes`, `untilframe`, `shotf`, `shotat`, `frame`); `keys_sync` calls `ctl_sync()` first, which applies queued frame presses | One untaken branch on `g_ctl_on` per input read |
+| `dm/host/hle_hid.c` `ctl_main`, `keys_sync` | The frame-counted lines (`mark`, `<keys>~f<n>`, `waitframes`, `untilframe`, `shotf`, `shotat`, `frame`) and `ovrstats`; `keys_sync` calls `ctl_sync()` first, which applies queued frame presses | One untaken branch on `g_ctl_on` per input read |
 | `nvn_mtl.m` `present_now`, the display link's frame choice | `dm_gfx_shot_frame()`: a screenshot queue keyed by the game's frame; the link does not drop a frame a request names | One atomic load per present (`g_fshot_min`) |
+| `nvn_remix.inc` `nxr_bind`, `nxr_override`, `nxr_pass_open`; `hle_nvn.c` `dm_gfx_quit_begin` | Override coverage counts, the `ovrstats` request and the exit line | Not reached without `DM_TEX_OVERRIDE_DIR` |
 | `nvn_mtl.m` `rp_end_at` | `nxr_pass_end()`: whether the ending pass wrote the scene depth | One untaken branch on `g_nxr_any` |
 | `NvPkg`, `NvShader` | One `uint8_t` upload count; two `uint64_t` map resource IDs | Unused fields |
 | `g_red_once` | 179 to 181 (two new red lines) | Unused entries |

@@ -67,6 +67,7 @@ int touch_fill_n(void *out, int max, uint64_t now, int points) {
 int gesture_fill(void *out, int n, uint64_t now) { (void)out; (void)n; (void)now; return 0; }
 void dm_gfx_shot_at(long frame, const char *path) { (void)frame; (void)path; }
 int dm_gfx_shot_frame(uint64_t frame, const char *path) { (void)frame; (void)path; return 1; }
+void dm_gfx_ovrstats(const char *path) { (void)path; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_signal_system_event(void *g) { g_signalled = g; g_signals++; }
 int hle_signal_bound_system_event(void *g) { g_signalled = g; g_signals++; return 1; }

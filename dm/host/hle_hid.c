@@ -269,7 +269,7 @@ void hid_keys_init(void) {
 //   passes (n + 1 frames in all; ~f0 is one tap read by the count's first frame); "waitframes <n>" moves the count n frames on; "untilframe <F>" sets it to frame F; "shotf <path>"
 //   saves the picture of the count's frame, "shotat <F> <path>" that of frame F (nvn_mtl.m dm_gfx_shot_frame: by the game's own frame, which the display link then does not
 //   merge away); "frame" logs the frame now and the count. Each counting line returns when the frame CTL_LEAD before its count has begun, so the lines after it are queued in time
-//   and lines that act at once act about then
+//   and lines that act at once act about then. "ovrstats [path]" logs how many texture overrides were bound (nvn_remix.inc dm_gfx_ovrstats), and with a path writes them as a table
 // DM_CTL's frame cursor (ctl_main's thread): the frame the next frame-counted line counts from. Frame F is the one whose input reads see dm_guest_frame() == F; its present
 // is the one the game queues in it (nvn_mtl.m dm_gfx_shot_frame). 0: none yet, the next line counts from the next frame. A line whose frame has begun already counts from
 // the next one instead, with a red line: the frames after it are then late by as much
@@ -312,6 +312,7 @@ static void *ctl_main(void *arg) {
                     if (f <= now) LOG("[RED] DM_CTL shotat %llu: frame %llu has begun already: the next frame shown is taken", (unsigned long long)f, (unsigned long long)now);
                     if (dm_gfx_shot_frame(f, e2)) LOG("DM_CTL: screenshot of frame %llu → %s", (unsigned long long)f, e2); continue; }
                 if (!strcmp(line, "frame")) { LOG("DM_CTL: frame: now %llu, counting from %llu", (unsigned long long)dm_guest_frame(), (unsigned long long)g_ctl_cur); continue; }
+                if (!strncmp(line, "ovrstats", 8) && (!line[8] || line[8] == ' ')) { void dm_gfx_ovrstats(const char *path); const char *p = line + 8; while (*p == ' ') p++; dm_gfx_ovrstats(p); continue; }
                 if (!strncmp(line, "shot ", 5)) { dm_gfx_shot_at(1, line + 5); LOG("DM_CTL: screenshot of the next frame → %s", line + 5); continue; }
                 if (!strncmp(line, "texlist ", 8)) { void dm_gfx_texlist(int target); dm_gfx_texlist(atoi(line + 8)); continue; }
                 if (!strcmp(line, "restop")) { void dm_gfx_restop(void); dm_gfx_restop(); continue; }   // what the residency set holds (nvn_mtl.m res_top)

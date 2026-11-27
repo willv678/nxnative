@@ -45,8 +45,15 @@ static NSMutableSet *g_nxr_cap_miss;                                  // its 2D 
 static char g_nxr_skey;                                               // the association key: a host texture -> its NxrSt
 static NSMutableArray *g_nxr_rbq; static uint64_t g_nxr_rbq_frame;    // textures a fragment binding found unhashed, waiting for their readback: @[texture, NVN format, levels, pitch, rows, small]
 static uint64_t g_nxr_nhash[3];                                       // textures hashed from their storage, from a whole copy's source, by readback
+// Override coverage (ovrstats): written on the submit thread only (nxr_override, nxr_bind), read anywhere. [0] whole run, [1] since the last DM_CTL ovrstats.
+// matched: hashes in the folder that a game texture had (upload, copy or readback); bound: of those, drawn by a fragment binding; albedo / normal / rough: bound ones with that file loaded
+static uint64_t g_nxr_ovf[3], g_nxr_ovf_tex;                          // the folder: files of each kind, and the textures they are for
+static _Atomic uint64_t g_nxr_ovs_matched[2], g_nxr_ovs_bound[2], g_nxr_ovs_alb[2], g_nxr_ovs_nrm[2], g_nxr_ovs_rgh[2];
+static uint64_t g_nxr_ovs_epoch = 1; static NSMutableArray *g_nxr_ovs_list;   // window number, and every bound NxrOv in the order bound (submit thread)
+static _Atomic int g_nxr_ovs_req; static char g_nxr_ovs_path[1024]; static pthread_mutex_t g_nxr_ovs_mu = PTHREAD_MUTEX_INITIALIZER;   // DM_CTL ovrstats asked, and its file
 
-@interface NxrOv : NSObject { @public id<MTLTexture> albedo, normal, rough; uint64_t n_rid, r_rid; id<MTLTexture> var_t[4]; uint64_t var_key[4]; int nvar; } @end
+@interface NxrOv : NSObject { @public id<MTLTexture> albedo, normal, rough; uint64_t n_rid, r_rid; id<MTLTexture> var_t[4]; uint64_t var_key[4]; int nvar;
+                              uint64_t hash, first_frame, epoch; uint8_t bound; } @end   // bound: a fragment binding drew it; first_frame: the frame of that; epoch: the ovrstats window it was last bound in
 @implementation NxrOv @end
 // What the hooks know of one host texture (the root, never a view). hashed: its level 0 has a hash, and with it whatever nxr_hashed tied to the texture. queued: in g_nxr_rbq.
 // skip: its content keeps changing, never hashed again. rt: a render pass attached it. norb: it cannot be read back in the game's format. ncopy, nrb: whole copies and readbacks hashed
@@ -98,9 +105,10 @@ static int nxr_ft_textures(void) {
         DIR *dir = opendir(e); struct dirent *de;
         while (dir && (de = readdir(dir))) {
             const char *nm = de->d_name; if (strlen(nm) < 17 || strspn(nm, "0123456789abcdef") != 16) continue;
-            for (int k = 0; k < 3; k++) if (!strcmp(nm + 16, kind[k])) { NSNumber *key = @(strtoull(nm, NULL, 16)); g_nxr_have[key] = @(g_nxr_have[key].intValue | 1 << k); nfile++; }
+            for (int k = 0; k < 3; k++) if (!strcmp(nm + 16, kind[k])) { NSNumber *key = @(strtoull(nm, NULL, 16)); g_nxr_have[key] = @(g_nxr_have[key].intValue | 1 << k); nfile++; g_nxr_ovf[k]++; }
         }
         if (dir) closedir(dir);
+        g_nxr_ovf_tex = g_nxr_have.count; g_nxr_ovs_list = [NSMutableArray array];
         MLOG("DM_TEX_OVERRIDE_DIR: %u override files for %lu textures in %s%s; normal and roughness maps in fragment texture slots %d and %d", nfile, (unsigned long)g_nxr_have.count, e, dir ? "" : " (cannot be read)", NXR_SLOT_NORMAL, NXR_SLOT_ROUGH);
     }
     g_nxr_tex_on = g_nxr_dump_dir || g_nxr_ovr_on; g_nxr_any = g_nxr_depth_on || g_nxr_tex_on; g_nxr_bind_on = nxr_bind_base();
@@ -204,13 +212,14 @@ static NxrOv *nxr_override(uint64_t hash) {
     NSNumber *key = @(hash); int have = g_nxr_have[key].intValue; if (!have) return nil;
     NxrOv *ov = g_nxr_ov[key]; if (ov) return ov;
     ov = [NxrOv new]; g_nxr_ov[key] = ov;   // kept even when a file fails to load: one log line, not one per upload
+    ov->hash = hash; atomic_fetch_add(&g_nxr_ovs_matched[0], 1); atomic_fetch_add(&g_nxr_ovs_matched[1], 1);
     static const char *kind[3] = {"albedo", "normal", "rough"}; char path[1100];
     for (int k = 0; k < 3; k++) { if (!(have >> k & 1)) continue;
         snprintf(path, sizeof path, "%s/%016llx_%s.ktx2", g_nxr_ovr_dir, (unsigned long long)hash, kind[k]);
         id<MTLTexture> t = nxr_ktx2_load(path, k != 0); if (!t) continue;   // the albedo as its file declares; the maps as linear data
         if (k == 0) ov->albedo = t; else if (k == 1) { ov->normal = t; ov->n_rid = t.gpuResourceID._impl; } else { ov->rough = t; ov->r_rid = t.gpuResourceID._impl; }
     }
-    static int nl; if (nl++ < 16) MLOG("texture override %016llx: albedo %lux%lu levels %lu%s%s", (unsigned long long)hash, (unsigned long)ov->albedo.width, (unsigned long)ov->albedo.height,
+    static int nl; if (nl++ < 16) MLOG("texture override %016llx%s: albedo %lux%lu levels %lu%s%s", (unsigned long long)hash, nl == 16 ? " (the last one listed: DM_CTL ovrstats and the exit count them all)" : "", (unsigned long)ov->albedo.width, (unsigned long)ov->albedo.height,
                                        (unsigned long)ov->albedo.mipmapLevelCount, ov->normal ? ", normal" : "", ov->rough ? ", roughness" : "");
     return ov;
 }
@@ -386,6 +395,52 @@ static void nxr_cap_step(uint64_t f) {   // at each game render pass open, befor
 // ---------- Draw: the override in place of the game's texture, and its maps ----------
 // *tp: the 2D texture a fragment binding resolved to (called with an override folder, or while texdump_scene collects a frame); tx: the game's description of it, NULL when unknown. With an albedo override for its content, *tp and *rid become the override, read through the game view's swizzle and
 // with its sRGB decoding. pbr[0] / pbr[1] take the normal / roughness map of the first binding that has one
+// ---------- Override coverage: DM_CTL ovrstats and the exit's summary ----------
+static void nxr_ovs_count(NxrOv *ov, int w) {
+    atomic_fetch_add(&g_nxr_ovs_bound[w], 1);
+    if (ov->albedo) atomic_fetch_add(&g_nxr_ovs_alb[w], 1);
+    if (ov->normal) atomic_fetch_add(&g_nxr_ovs_nrm[w], 1);
+    if (ov->rough) atomic_fetch_add(&g_nxr_ovs_rgh[w], 1);
+}
+static void nxr_ovs_note(NxrOv *ov) {   // submit thread
+    if (!ov->bound) { ov->bound = 1; ov->first_frame = atomic_load(&g_cur_frame); [g_nxr_ovs_list addObject:ov]; nxr_ovs_count(ov, 0); }
+    ov->epoch = g_nxr_ovs_epoch; nxr_ovs_count(ov, 1);
+}
+static void nxr_ovs_log(const char *who, int w) {
+    MLOG("%s: texture overrides %s: %llu of %llu override textures bound in fragment shaders (albedo %llu, normal map %llu, roughness map %llu), %llu matched a game texture; "
+         "the folder: %llu albedo, %llu normal, %llu roughness files", who, w ? "since the last ovrstats" : "in this run",
+         (unsigned long long)atomic_load(&g_nxr_ovs_bound[w]), (unsigned long long)g_nxr_ovf_tex, (unsigned long long)atomic_load(&g_nxr_ovs_alb[w]),
+         (unsigned long long)atomic_load(&g_nxr_ovs_nrm[w]), (unsigned long long)atomic_load(&g_nxr_ovs_rgh[w]), (unsigned long long)atomic_load(&g_nxr_ovs_matched[w]),
+         (unsigned long long)g_nxr_ovf[0], (unsigned long long)g_nxr_ovf[1], (unsigned long long)g_nxr_ovf[2]);
+}
+// Any thread (hle_hid.c ctl_main): "ovrstats [path]". Taken at the submit thread's next game render pass (nxr_ovs_step), so the list is read where it is written
+void dm_gfx_ovrstats(const char *path) {
+    if (!g_nxr_ovr_on) { MLOG("[RED] DM_CTL ovrstats: DM_TEX_OVERRIDE_DIR is not set"); return; }
+    pthread_mutex_lock(&g_nxr_ovs_mu); strlcpy(g_nxr_ovs_path, path ? path : "", sizeof g_nxr_ovs_path); pthread_mutex_unlock(&g_nxr_ovs_mu);
+    atomic_store(&g_nxr_ovs_req, 1);
+}
+// The window's and the run's counts, then a new window. With a path, one row per override bound in the run: hash, the files it has, the frame it was first bound in, and
+// whether it was bound in the window that just closed (a scene's coverage: ovrstats, go there, ovrstats <path>)
+static void nxr_ovs_step(void) {
+    if (!atomic_exchange(&g_nxr_ovs_req, 0)) return;
+    char path[1024]; pthread_mutex_lock(&g_nxr_ovs_mu); strlcpy(path, g_nxr_ovs_path, sizeof path); pthread_mutex_unlock(&g_nxr_ovs_mu);
+    nxr_ovs_log("DM_CTL ovrstats", 1); nxr_ovs_log("DM_CTL ovrstats", 0);
+    if (path[0]) {
+        char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.part", path); FILE *f = fopen(tmp, "w");
+        if (!f) MLOG("[RED] DM_CTL ovrstats: cannot write %s", path);
+        else {
+            fputs("hash\talbedo\tnormal\trough\tfirst_frame\tin_window\n", f);
+            for (NxrOv *ov in g_nxr_ovs_list) fprintf(f, "%016llx\t%d\t%d\t%d\t%llu\t%d\n", (unsigned long long)ov->hash, ov->albedo != nil, ov->normal != nil, ov->rough != nil,
+                                                    (unsigned long long)ov->first_frame, ov->epoch == g_nxr_ovs_epoch);
+            fclose(f); if (rename(tmp, path)) MLOG("[RED] DM_CTL ovrstats: cannot write %s", path); else MLOG("DM_CTL ovrstats: %lu bound overrides -> %s", (unsigned long)g_nxr_ovs_list.count, path);
+        }
+    }
+    g_nxr_ovs_epoch++;
+    atomic_store(&g_nxr_ovs_bound[1], 0); atomic_store(&g_nxr_ovs_alb[1], 0); atomic_store(&g_nxr_ovs_nrm[1], 0); atomic_store(&g_nxr_ovs_rgh[1], 0); atomic_store(&g_nxr_ovs_matched[1], 0);
+}
+// The graceful exit (hle_nvn.c dm_gfx_quit_begin): the run's counts only, which are atomics (the submit thread may still be drawing)
+void dm_gfx_ovrstats_exit(void) { if (g_nxr_ovr_on) nxr_ovs_log("exit", 0); }
+
 static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[2], const tex_t *tx) {
     __unsafe_unretained id<MTLTexture> t = *tp, root = t; NSUInteger lv = 0;
     while (root.parentTexture) { lv += root.parentRelativeLevel; root = root.parentTexture; }
@@ -393,6 +448,7 @@ static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint
     if (g_nxr_cap_on) nxr_cap_note(root);   // texdump_scene: the game's own texture, before any override
     if (!g_nxr_ovr_on) return;
     NxrOv *ov = objc_getAssociatedObject(root, &g_nxr_key); if (!ov) return;
+    if (__builtin_expect(ov->epoch != g_nxr_ovs_epoch, 0)) nxr_ovs_note(ov);   // the first binding of this override in this ovrstats window
     if (ov->n_rid && !pbr[0]) pbr[0] = ov->n_rid;
     if (ov->r_rid && !pbr[1]) pbr[1] = ov->r_rid;
     if (!ov->albedo || lv) return;   // a view that starts below level 0 names levels the override does not have one for one
@@ -464,6 +520,7 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
         if (g_nxr_rbq.count && f != g_nxr_rbq_frame) nxr_rb_flush();   // before a collected frame is closed, so that it has their hashes
     }
     if (g_nxr_dump_dir) nxr_cap_step(f);
+    if (g_nxr_ovr_on) nxr_ovs_step();
     if (g_nxr_pend.count && f != g_nxr_pend_frame) nxr_dump_flush();
     if (!g_nxr_depth_on) return;
     if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; }
