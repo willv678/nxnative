@@ -56,6 +56,29 @@ static int folder(id<MTLDevice> dev, NSString *dir) {
     return n;
 }
 
+// The three places the host takes a texture's hash must agree (nvn_remix.inc: nxr_uploaded and nxr_copied hash the game's rows, nxr_rb_flush hashes level 0 read back from the
+// host texture): rows copied into a private texture from a buffer whose rows lie `stride` bytes apart, as a game's staging buffer may hold them, then read back with
+// nxr_level0_to_buffer, give the hash of the source rows. Sizes that are not whole blocks included
+static void readback(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *name, MTLPixelFormat pf, uint32_t bw, uint32_t bh, uint32_t bpb, uint32_t w, uint32_t h, size_t pad) {
+    size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh, stride = pitch + pad;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+    id<MTLBuffer> src = [dev newBufferWithLength:stride * rows options:MTLResourceStorageModeShared], dst = [dev newBufferWithLength:pitch * rows options:MTLResourceStorageModeShared];
+    CHECK(t && src && dst, "%s %ux%u: texture or buffers not made", name, w, h); if (!t || !src || !dst) return;
+    uint8_t *sp = src.contents; uint32_t x = 0x9E3779B9u ^ (w * 31 + h);
+    for (size_t i = 0; i < stride * rows; i++) { x = x * 1664525u + 1013904223u; sp[i] = (uint8_t)(x >> 24); }
+    memset(dst.contents, 0, pitch * rows);
+    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:stride sourceBytesPerImage:stride * rows sourceSize:MTLSizeMake(w, h, 1) toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    nxr_level0_to_buffer(b, t, dst, 0, pitch, rows);
+    [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "%s %ux%u: the copies failed: %s", name, w, h, cb.error.localizedDescription.UTF8String);
+    uint64_t hs = 0, hr = nxr_xxh64(dst.contents, pitch * rows, 0);
+    CHECK(nxr_hash_rows(sp, stride, pitch, rows, &hs) == 0 && hs == hr, "%s %ux%u, rows %zu bytes apart: the copy's source hashes to %016llx, the texture read back to %016llx", name, w, h, stride,
+          (unsigned long long)hs, (unsigned long long)hr);
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) { printf("remix_ktx2_mtl: no Metal device: skipped\n"); return 0; }
@@ -63,7 +86,17 @@ int main(int argc, char **argv) { @autoreleasepool {
       if (n < 0 && argc > 1) { printf("FAIL %s: cannot be read\n", dir.UTF8String); fails++; }
       else if (n < 0) printf("remix_ktx2_mtl: no %s: generated fixtures only\n", dir.UTF8String);
       else printf("remix_ktx2_mtl: %d files of %s made into textures\n", n, dir.UTF8String); }
-    // the asset factory's three profiles: albedo as declared, the maps as linear data
+    // the formats and sizes Fire Emblem: Three Houses binds in a monastery frame (BC1 sRGB and BC3 2048x2048, 2048x1024, 4096x512, 512x512), and others the hooks take
+    { id<MTLCommandQueue> q = [dev newCommandQueue];
+      static const struct { const char *name; MTLPixelFormat pf; uint32_t bw, bh, bpb; } RB[] = {{"BC1 sRGB", MTLPixelFormatBC1_RGBA_sRGB, 4, 4, 8}, {"BC1", MTLPixelFormatBC1_RGBA, 4, 4, 8},
+          {"BC3", MTLPixelFormatBC3_RGBA, 4, 4, 16}, {"BC3 sRGB", MTLPixelFormatBC3_RGBA_sRGB, 4, 4, 16}, {"BC4", MTLPixelFormatBC4_RUnorm, 4, 4, 8}, {"BC5", MTLPixelFormatBC5_RGUnorm, 4, 4, 16},
+          {"BC7", MTLPixelFormatBC7_RGBAUnorm, 4, 4, 16}, {"RGBA8", MTLPixelFormatRGBA8Unorm, 1, 1, 4}, {"RGBA8 sRGB", MTLPixelFormatRGBA8Unorm_sRGB, 1, 1, 4}, {"R8", MTLPixelFormatR8Unorm, 1, 1, 1},
+          {"ASTC 4x4", MTLPixelFormatASTC_4x4_LDR, 4, 4, 16}};
+      static const uint32_t SZ[][2] = {{2048, 2048}, {2048, 1024}, {4096, 512}, {512, 512}, {100, 36}, {5, 3}};
+      if (!dev.supportsBCTextureCompression) printf("remix_ktx2_mtl: no BC formats on this device: their readbacks skipped\n");
+      for (size_t i = 0; i < sizeof RB / sizeof *RB; i++) { if (RB[i].pf >= MTLPixelFormatBC1_RGBA && RB[i].pf <= MTLPixelFormatBC7_RGBAUnorm_sRGB && !dev.supportsBCTextureCompression) continue;
+          for (size_t k = 0; k < sizeof SZ / sizeof *SZ; k++) { readback(dev, q, RB[i].name, RB[i].pf, RB[i].bw, RB[i].bh, RB[i].bpb, SZ[k][0], SZ[k][1], 0);
+              readback(dev, q, RB[i].name, RB[i].pf, RB[i].bw, RB[i].bh, RB[i].bpb, SZ[k][0], SZ[k][1], (size_t)RB[i].bpb * 3); } } }
     one(dev, "astc albedo", 158, 4, 4, 16, 1, 0, MTLPixelFormatASTC_4x4_sRGB, 256, 128);
     one(dev, "astc normal", 157, 4, 4, 16, 0, 1, MTLPixelFormatASTC_4x4_LDR, 256, 128);
     one(dev, "astc rough", 157, 4, 4, 16, 0, 1, MTLPixelFormatASTC_4x4_LDR, 100, 36);

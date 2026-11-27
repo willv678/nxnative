@@ -170,7 +170,9 @@ static id<MTL4ArgumentTable> g_present_args;
 static int g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on, g_nxr_bind_on;   // bind_on: nxr_bind is called (an override folder, or DM_CTL texdump_scene collecting a frame)
 static int nxr_ft_textures(void);
 static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count);
-static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[2]);
+static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[2], const tex_t *tx);
+static void nxr_copied(const tex_t *t, __unsafe_unretained id<MTLTexture> mt, unsigned level, unsigned layer, int nz, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img);
+static void nxr_gpu_wrote(__unsafe_unretained id<MTLTexture> mt);
 static inline void nxr_pbr_apply(const uint64_t pbr[2]);
 static void nxr_pass_open(MTL4RenderPassDescriptor *pd);
 static void nxr_pass_end(void);
@@ -6798,7 +6800,6 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
             id<MTLTexture> nt = pkg_upload(t, &st, reuse, pk->tex.usage, whole ? nil : pk->tex, pk->span, pk->stamp, &taken);
             reup_note(pk, t, taken, g_bp_up_bytes - b0, bp_now() - t0);
             if (nt) { id<MTLTexture> old = pk->tex; pk->tex = nt; pk->stored = 0; pk->movie_gen = 0; pk->part = taken != 0; if (!taken) pk->lost_gen = lg;
-                if (__builtin_expect(g_nxr_tex_on, 0)) nxr_uploaded(t, nt, &pk->nxr_n);
                 if (old.parentTexture) defer_obj_unref(old);
                 else {
                     if (pk->spare && pk->spare != nt) defer_obj_release(pk->spare);   // still in use, or of another shape: retired as before
@@ -6808,6 +6809,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
                 zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "re-upload");
                 own_note(t->serial); pk->stamp = st; pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = st; g_pkg_reuploads++; pkg_hash_take(pk, t); pkg_edges_take(pk, t); }
             if (nt && !pk->sparse) { bcp_up_follow(t, nt); ua_note_write(t, nt, 0, 0); }   // the CPU's bytes reach the other side of a compressed-alias pair too
+            if (nt && __builtin_expect(g_nxr_tex_on, 0)) nxr_uploaded(t, nt, &pk->nxr_n);   // nvn_remix.inc; after ua_note_write, which takes a texture's hash away
             return tex_mtl_result(pk->view ? pk->view : pk->tex, owned);
         }
         pk = [NvPkg new];
@@ -6816,7 +6818,6 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
         pk->sub = g_sub_serial; pk->own = nvn_dirty_own_writes();
         pk->tex = pkg_upload(t, &pk->stamp, nil, 0, nil, NULL, 0, NULL);
         if (!pk->tex) return NULL;
-        if (__builtin_expect(g_nxr_tex_on, 0)) nxr_uploaded(t, pk->tex, &pk->nxr_n);
         pk->span = nvn_dirty_span(t->mem, t->L.size);
         pk->seen = pk->stamp; g_pkg_uploads++; pkg_hash_take(pk, t);   // "nothing written since" starts at the stamp: a write that faulted during the upload moved "now" past it
         pkg_edges_take(pk, t);
@@ -6824,6 +6825,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
         zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "upload");
         tex_put(t->serial, pk);
         if (!pk->sparse) { pkg_share_put(t, pk); bcp_up_follow(t, pk->tex); ua_note_write(t, pk->tex, 0, 0); }   // the CPU's bytes reach the other side of a compressed-alias pair too
+        if (__builtin_expect(g_nxr_tex_on, 0)) nxr_uploaded(t, pk->tex, &pk->nxr_n);   // nvn_remix.inc; after ua_note_write, which takes a texture's hash away
         return tex_mtl_result(pk->view ? pk->view : pk->tex, owned);
     }
     if ([have isKindOfClass:[NvPkg class]]) have = nil;   // a movie texture dropped back to non-packaged (e.g. buffer-backed linear): rebuild as an MTLTexture below
@@ -16157,7 +16159,7 @@ static int encode_args_full(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stag
                 else if (vtt == MTLTextureTypeTextureBuffer || b->dtt == MTLTextureTypeTextureBuffer) { tex_mis_note(sh, nvn_stage, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "a buffer texture: the slot reads 0 (dummy)"); t = nil; }
                 else tex_mis_note(sh, nvn_stage, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "bound as is"); }
             if (t && b->dpf == NVN_DPF_FLOAT && mtl_pf_dpf((MTLPixelFormat)vpf) != NVN_DPF_FLOAT) { uint64_t r2 = 0; id<MTLTexture> v = tex_float_fit(tid, t, &r2); if (v) { t = v; trid = r2; } }   // see tex_float_fit
-            if (__builtin_expect(g_nxr_bind_on, 0) && t && nvn_stage == 1 && snap < 0 && b->dtt == (uint8_t)MTLTextureType2D && t.textureType == MTLTextureType2D) nxr_bind(&t, &trid, nxr_pbr);   // a texture override, or a binding texdump_scene collects (nvn_remix.inc)
+            if (__builtin_expect(g_nxr_bind_on, 0) && t && nvn_stage == 1 && snap < 0 && b->dtt == (uint8_t)MTLTextureType2D && t.textureType == MTLTextureType2D) nxr_bind(&t, &trid, nxr_pbr, tid >= 0 && tid < g_ntreg ? &g_treg[tid].t : NULL);   // a texture override, or a binding texdump_scene collects (nvn_remix.inc)
             if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; }
             else if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) t = tbuf_shadow(tid, t, &trid);   // see tbuf_shadow
             slots[aid] = trid;
@@ -19782,6 +19784,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
         sb = (__bridge id<MTLBuffer>)mb;
     }
     g_cut_copy = 1;
+    const uint8_t *nxr_src = sb.contents ? (const uint8_t *)sb.contents + mo : NULL; size_t nxr_row = row, nxr_img = img;   // the source in the game's layout, before rb_swap_gpu (nxr_copied)
     if (is3d && passdump()) { const char *dd = getenv("DM_NVN_CBDUMP"); if (dd) {   // the source bytes of a 3D upload, beside the uniform dumps (F<frame>_c3d_<serial>.bin)
         char p[1024]; snprintf(p, sizeof p, "%s/F%llu_c3d_%llu.bin", dd, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)c->tex->serial);
         FILE *f = fopen(p, "wb"); if (f) { fwrite((const uint8_t *)sb.contents + mo, 1, img * nz, f); fclose(f); } } }
@@ -19807,6 +19810,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     gsb_store_buf(c->tex, level, is3d ? (unsigned)c->r.zoffset : layer0 + (unsigned)c->r.zoffset, (unsigned)nz, &c->r, gsrc, grow, gimg);
     if (paired) bcp_after(c->tex, level, &c->r);
     if (level == 0) ua_note_write(c->tex, t, 0, 0);
+    if (__builtin_expect(g_nxr_tex_on, 0) && level == 0) nxr_copied(c->tex, t, level, layer0 + (unsigned)c->r.zoffset, is3d ? 0 : nz, &c->r, nxr_src, nxr_row, nxr_img);   // nvn_remix.inc: a copy of the whole of level 0 gives the texture its hash
 }
 
 // Texture copies a blit cannot do -- a format change, a scaled region or a mirrored one (MIRROR_X / MIRROR_Y) (Link's Awakening converts its 1408x792 RG11B10F scene to RGBA16F every frame; Super Mario 3D World scales 1920x1080 to 1280x720
@@ -20491,6 +20495,7 @@ static void ua_before_write_only(const tex_t *t, id<MTLTexture> mt) {
     ua_sync_tex(t, rm, &ws, UA_RSN_CLEAR);
 }
 static void ua_note_write(const tex_t *t, id<MTLTexture> mt0, int is_clear, int zero_clear) {
+    if (__builtin_expect(g_nxr_tex_on, 0) && mt0 && on_sub_thread()) nxr_gpu_wrote(mt0);   // nvn_remix.inc: a hash of the texture's earlier level 0 goes
     if (!bcp_on() || !t || !t->mem || !mt0) return;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;
     ua_drain_drops();

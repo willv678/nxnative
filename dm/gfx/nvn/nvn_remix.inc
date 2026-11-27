@@ -2,7 +2,8 @@
 // with none set the fragment argument table keeps its one texture slot and every call site below is one untaken branch.
 //
 //   DM_EXPOSE_SCENE_DEPTH=1    the frame's scene depth in fragment texture slot NXR_SLOT_SCENE_DEPTH of every game render pass (a copy in the passes that attach it)
-//   DM_TEX_DUMP_DIR=<dir>      each 2D texture uploaded from the game's storage, once per content hash, as <dir>/<hash>.png, with a row in <dir>/manifest.tsv
+//   DM_TEX_DUMP_DIR=<dir>      each 2D texture the game filled (from its storage, or by a buffer copy of the whole of level 0), once per content hash, as <dir>/<hash>.png,
+//                              with a row in <dir>/manifest.tsv
 //     DM_TEX_DUMP_MIN_DIM=<px> only textures whose width and height are both at least <px>; the others are not hashed either unless DM_TEX_OVERRIDE_DIR needs them
 //     DM_TEX_DUMP_SCENE=1      nothing is dumped at upload; the Mac's DM_CTL "texdump_scene" dumps the textures fragment shaders bind in the next frame (dm_gfx_texdump_scene)
 //   DM_TEX_OVERRIDE_DIR=<dir>  <dir>/<hash>_albedo.ktx2 drawn in place of the texture with that hash; <hash>_normal.ktx2 and <hash>_rough.ktx2 in fragment texture
@@ -13,12 +14,16 @@
 // point and samples them with a constexpr sampler. A slot always holds a texture once the first render pass has opened: a 1x1 stand-in when there is nothing to expose, so
 // get_width() > 1 tells a real one.
 //
-// <hash> is XXH64 (seed 0) of level 0, layer 0 of the texture in its own format and row order (deswizzled, blocks as stored, rows of whole blocks), as 16 lowercase hex digits.
+// <hash> is XXH64 (seed 0) of level 0, layer 0 of the texture in its own format and row order (deswizzled, blocks as stored, rows of whole blocks), as 16 lowercase hex digits
+// (nxr_xxh64 and nxr_hash_rows in nvn_remix_ktx2.h, which t_remix_ktx2 checks against the reference values). It is taken in three places, all of the same bytes:
+// nxr_uploaded (the texture's storage), nxr_copied (the source rows of a buffer copy that fills level 0) and nxr_rb_flush (level 0 read back from the host texture).
 #define NXR_SLOT_SCENE_DEPTH 1
 #define NXR_SLOT_NORMAL 2
 #define NXR_SLOT_ROUGH 3
 #define NXR_FT_TEXTURES 4          // the fragment argument table's texture slots with a hook on: slot 0 as before, then the three above
-#define NXR_REUP_MAX 8             // uploads of one texture's storage that are hashed: past them the CPU is rewriting it (a movie frame, a streamed atlas) and it is left alone
+#define NXR_REUP_MAX 8             // uploads of one texture's storage, or whole copies into it, that are hashed: past them it is being rewritten (a movie frame, a streamed atlas) and it is left alone
+#define NXR_RB_MAX 2               // readbacks of one texture (nxr_rb_flush): each is a wait on the GPU, so a texture the GPU keeps writing is given up on sooner
+#define NXR_RB_BATCH (64u << 20)   // bytes read back under one wait
 #include "nvn_remix_ktx2.h"       // the override files: formats, parser, texture (plain C but for the last, shared with dm/gfx/tests/t_remix_ktx2*)
 
 static int g_nxr_depth_on, g_nxr_ready;   // g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on: declared in nvn_mtl.m, before their first use
@@ -36,37 +41,17 @@ static uint32_t g_nxr_min_dim; static int g_nxr_scene;                // DM_TEX_
 static _Atomic int g_nxr_cap_req;                                     // DM_CTL texdump_scene asked (any thread); the submit thread takes it at the next pass open
 static uint64_t g_nxr_cap_frame = ~0ull; static int g_nxr_cap_on;     // the frame whose fragment textures are being collected, and whether that has begun
 static NSMutableDictionary<NSNumber *, NSArray *> *g_nxr_cap;         // hash -> @[texture, hash, NVN format, levels], bound in that frame
-static uint64_t g_nxr_cap_unhashed;                                   // its 2D bindings with no hash: render targets, textures under the size floor, those the dump skips
+static NSMutableSet *g_nxr_cap_miss;                                  // its 2D textures with no hash when bound: looked up again once the frame's readbacks have run
+static char g_nxr_skey;                                               // the association key: a host texture -> its NxrSt
+static NSMutableArray *g_nxr_rbq; static uint64_t g_nxr_rbq_frame;    // textures a fragment binding found unhashed, waiting for their readback: @[texture, NVN format, levels, pitch, rows, small]
+static uint64_t g_nxr_nhash[3];                                       // textures hashed from their storage, from a whole copy's source, by readback
 
 @interface NxrOv : NSObject { @public id<MTLTexture> albedo, normal, rough; uint64_t n_rid, r_rid; id<MTLTexture> var_t[4]; uint64_t var_key[4]; int nvar; } @end
 @implementation NxrOv @end
-
-// ---------- XXH64 (Yann Collet's xxHash, the 64-bit variant; this is the reference algorithm, unaligned little-endian reads) ----------
-#define NXR_P1 0x9E3779B185EBCA87ull
-#define NXR_P2 0xC2B2AE3D27D4EB4Full
-#define NXR_P3 0x165667B19E3779F9ull
-#define NXR_P4 0x85EBCA77C2B2AE63ull
-#define NXR_P5 0x27D4EB2F165667C5ull
-static inline uint64_t nxr_rotl(uint64_t x, int r) { return x << r | x >> (64 - r); }
-static inline uint64_t nxr_rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
-static inline uint32_t nxr_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static inline uint64_t nxr_round(uint64_t acc, uint64_t in) { return nxr_rotl(acc + in * NXR_P2, 31) * NXR_P1; }
-static inline uint64_t nxr_merge(uint64_t h, uint64_t v) { return (h ^ nxr_round(0, v)) * NXR_P1 + NXR_P4; }
-static uint64_t nxr_xxh64(const uint8_t *p, size_t len, uint64_t seed) {
-    const uint8_t *end = p + len; uint64_t h;
-    if (len >= 32) {
-        uint64_t v1 = seed + NXR_P1 + NXR_P2, v2 = seed + NXR_P2, v3 = seed, v4 = seed - NXR_P1;
-        do { v1 = nxr_round(v1, nxr_rd64(p)); v2 = nxr_round(v2, nxr_rd64(p + 8)); v3 = nxr_round(v3, nxr_rd64(p + 16)); v4 = nxr_round(v4, nxr_rd64(p + 24)); p += 32; } while (p + 32 <= end);
-        h = nxr_rotl(v1, 1) + nxr_rotl(v2, 7) + nxr_rotl(v3, 12) + nxr_rotl(v4, 18);
-        h = nxr_merge(h, v1); h = nxr_merge(h, v2); h = nxr_merge(h, v3); h = nxr_merge(h, v4);
-    } else h = seed + NXR_P5;
-    h += (uint64_t)len;
-    for (; p + 8 <= end; p += 8) h = nxr_rotl(h ^ nxr_round(0, nxr_rd64(p)), 27) * NXR_P1 + NXR_P4;
-    if (p + 4 <= end) { h = nxr_rotl(h ^ nxr_rd32(p) * NXR_P1, 23) * NXR_P2 + NXR_P3; p += 4; }
-    for (; p < end; p++) h = nxr_rotl(h ^ *p * NXR_P5, 11) * NXR_P1;
-    h ^= h >> 33; h *= NXR_P2; h ^= h >> 29; h *= NXR_P3; h ^= h >> 32;
-    return h;
-}
+// What the hooks know of one host texture (the root, never a view). hashed: its level 0 has a hash, and with it whatever nxr_hashed tied to the texture. queued: in g_nxr_rbq.
+// skip: its content keeps changing, never hashed again. rt: a render pass attached it. norb: it cannot be read back in the game's format. ncopy, nrb: whole copies and readbacks hashed
+@interface NxrSt : NSObject { @public uint8_t hashed, queued, skip, rt, norb, ncopy, nrb; } @end
+@implementation NxrSt @end
 
 // ---------- Formats ----------
 // nvn_remix_ktx2.h writes MTLPixelFormat values as numbers so its parser compiles without Metal: each one against Metal's own
@@ -97,10 +82,13 @@ static id<MTLTexture> nxr_ktx2_load(const char *path, int linear) {
 }
 
 // ---------- Start ----------
+// Whether fragment bindings are looked at outside a texdump_scene frame: for an override, and for a dump from boot, whose unhashed textures are read back (nxr_rb_want).
+// With DM_TEX_DUMP_SCENE a binding costs nothing until a frame is asked for
+static int nxr_bind_base(void) { return g_nxr_ovr_on || (g_nxr_dump_dir && !g_nxr_scene); }
 // Read once, when the device is made: the fragment argument table's texture slot count depends on it
 static int nxr_ft_textures(void) {
     const char *e = getenv("DM_EXPOSE_SCENE_DEPTH"); g_nxr_depth_on = e && atoi(e) != 0;
-    e = getenv("DM_TEX_DUMP_DIR"); if (e && *e) { g_nxr_dump_dir = strdup(e); mkdir(e, 0755); g_nxr_seen = [NSMutableSet set]; g_nxr_pend = [NSMutableArray array]; g_nxr_cap = [NSMutableDictionary dictionary]; }
+    e = getenv("DM_TEX_DUMP_DIR"); if (e && *e) { g_nxr_dump_dir = strdup(e); mkdir(e, 0755); g_nxr_seen = [NSMutableSet set]; g_nxr_pend = [NSMutableArray array]; g_nxr_cap = [NSMutableDictionary dictionary]; g_nxr_cap_miss = [NSMutableSet set]; }
     e = getenv("DM_TEX_DUMP_MIN_DIM"); if (e && *e) g_nxr_min_dim = (uint32_t)strtoul(e, NULL, 0);
     e = getenv("DM_TEX_DUMP_SCENE"); g_nxr_scene = e && atoi(e) != 0;
     e = getenv("DM_TEX_OVERRIDE_DIR");
@@ -115,11 +103,12 @@ static int nxr_ft_textures(void) {
         if (dir) closedir(dir);
         MLOG("DM_TEX_OVERRIDE_DIR: %u override files for %lu textures in %s%s; normal and roughness maps in fragment texture slots %d and %d", nfile, (unsigned long)g_nxr_have.count, e, dir ? "" : " (cannot be read)", NXR_SLOT_NORMAL, NXR_SLOT_ROUGH);
     }
-    g_nxr_tex_on = g_nxr_dump_dir || g_nxr_ovr_on; g_nxr_any = g_nxr_depth_on || g_nxr_tex_on; g_nxr_bind_on = g_nxr_ovr_on;
+    g_nxr_tex_on = g_nxr_dump_dir || g_nxr_ovr_on; g_nxr_any = g_nxr_depth_on || g_nxr_tex_on; g_nxr_bind_on = nxr_bind_base();
+    if (g_nxr_tex_on) g_nxr_rbq = [NSMutableArray array];
     if (g_nxr_dump_dir) {
         char floor_s[64] = ""; if (g_nxr_min_dim) snprintf(floor_s, sizeof floor_s, " at least %ux%u", g_nxr_min_dim, g_nxr_min_dim);
         MLOG("DM_TEX_DUMP_DIR: 2D textures%s %s are saved once per content hash as %s/<hash>.png", floor_s,
-             g_nxr_scene ? "that fragment shaders bind in the frame after each DM_CTL texdump_scene (DM_TEX_DUMP_SCENE: none at upload)" : "uploaded from the game's storage", g_nxr_dump_dir);
+             g_nxr_scene ? "that fragment shaders bind in the frame after each DM_CTL texdump_scene (DM_TEX_DUMP_SCENE: none at upload)" : "the game filled from its storage or by a whole buffer copy", g_nxr_dump_dir);
     }
     if (g_nxr_depth_on) MLOG("DM_EXPOSE_SCENE_DEPTH: the frame's scene depth in fragment texture slot %d of every render pass (a copy in the passes that attach it)", NXR_SLOT_SCENE_DEPTH);
     return g_nxr_any ? NXR_FT_TEXTURES : 1;
@@ -155,13 +144,14 @@ static int nxr_png(const char *path, const uint8_t *rgba, size_t w, size_t h) { 
     if (dst) CFRelease(dst); if (url) CFRelease(url); CGImageRelease(img); CGDataProviderRelease(dp); CGColorSpaceRelease(cs);
     return ok;
 }
+// Before the hooks' own command buffers: no encoder of the host's open, and everything encoded so far run. Only where a render pass may be ended (nxr_pass_open)
+static void nxr_gpu_settle(void) { rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } mtl_finish_gpu(); }
 // The queued textures, once their uploads have run: level 0 drawn into RGBA8 (an sRGB texture into RGBA8 sRGB, so the file holds its stored values) and read back
 static void nxr_dump_flush(void) {
     static id<MTLRenderPipelineState> ps[2]; static id<MTLSamplerState> sp; static int failed;
     NSArray *list = [g_nxr_pend copy]; [g_nxr_pend removeAllObjects];
     if (failed) return;
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    mtl_finish_gpu();
+    nxr_gpu_settle();
     if (!ps[0]) {
         static const char *src_msl =
             "#include <metal_stdlib>\nusing namespace metal;\n"
@@ -224,28 +214,52 @@ static NxrOv *nxr_override(uint64_t hash) {
                                        (unsigned long)ov->albedo.mipmapLevelCount, ov->normal ? ", normal" : "", ov->rough ? ", roughness" : "");
     return ov;
 }
-// A texture just uploaded from the game's storage (submit thread): mt holds, or will hold once the upload batch runs, the bytes at t->mem. *count: the uploads of this storage
-// so far. Three places in nvn_mtl.m call it, one for each way the storage's bytes reach a host texture:
-//   - tex_mtl_: the first upload of a texture the CPU wrote before its first use, and each re-upload after the CPU writes it again (NvPkg, which keeps the count);
-//   - tex_init_fill: a texture made on first use and filled once from its storage, in a pool the CPU cannot access or does not cache, or flushed by the CPU first. Most of a
-//     game's packaged assets come this way: Fire Emblem: Three Houses loads its models' textures (up to 2048x2048 BC1 / BC3) into CPU_NO_ACCESS pools, about 16,000 of them on
-//     the way into a monastery scene against about 950 of the first kind, and with only the first kind hooked a dump held 22 interface textures and no environment texture.
-// A buffer -> texture copy (copy_b2t) is not one: its bytes are a staging buffer's, in the copy's own layout, and may cover part of a level
-static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count) {
-    if (!mt) return;
-    if (g_nxr_ovr_on) objc_setAssociatedObject(mt, &g_nxr_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // a reused texture object: its earlier content's override goes
-    if (g_nxr_dump_dir) {   // and its hash, its dump not yet taken, and its place in a frame being collected
+static NxrSt *nxr_st(__unsafe_unretained id<MTLTexture> root) {
+    NxrSt *st = objc_getAssociatedObject(root, &g_nxr_skey);
+    if (!st) { st = [NxrSt new]; objc_setAssociatedObject(root, &g_nxr_skey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    return st;
+}
+// The texture's level 0 is about to hold, or holds, other bytes: its hash goes, and with it its override, its dump not yet taken and its place in a frame being collected
+static void nxr_forget(__unsafe_unretained id<MTLTexture> mt) {
+    NxrSt *st = objc_getAssociatedObject(mt, &g_nxr_skey); if (!st || !st->hashed) return;
+    st->hashed = 0;
+    if (g_nxr_ovr_on) objc_setAssociatedObject(mt, &g_nxr_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (g_nxr_dump_dir) {
         objc_setAssociatedObject(mt, &g_nxr_hkey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         for (NSUInteger i = 0; i < g_nxr_pend.count; i++) if (g_nxr_pend[i][0] == mt) { [g_nxr_seen removeObject:g_nxr_pend[i][1]]; [g_nxr_pend removeObjectAtIndex:i--]; }
         if (g_nxr_cap_on) for (NSNumber *k in g_nxr_cap.allKeys) if (g_nxr_cap[k][0] == mt) [g_nxr_cap removeObjectForKey:k];
     }
-    if (*count >= NXR_REUP_MAX) return;
+}
+// The texture's level 0 has this hash: the one place a hash is tied to a texture, whichever of the three ways found it. small: under DM_TEX_DUMP_MIN_DIM, hashed for an override only
+static void nxr_hashed(id<MTLTexture> mt, uint64_t hash, uint32_t fmt, int levels, int small) {
+    nxr_st(mt)->hashed = 1;
+    if (g_nxr_ovr_on) { NxrOv *ov = nxr_override(hash); if (ov) objc_setAssociatedObject(mt, &g_nxr_key, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    if (g_nxr_dump_dir && !small) {
+        objc_setAssociatedObject(mt, &g_nxr_hkey, @[@(hash), @(fmt), @(levels)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // for texdump_scene
+        if (!g_nxr_scene) nxr_dump_want(mt, hash, fmt, levels);
+    }
+}
+// The textures the hooks take: 2D, single-sampled, a float-class Metal format (normalized, float or block-compressed). *bpb: bytes of a block of *bw x *bh texels
+static int nxr_kind_ok(const tex_t *t, __unsafe_unretained id<MTLTexture> mt, int *bw, int *bh, int *bpb) {
+    MTLPixelFormat pf = mt.pixelFormat; *bpb = nvn_fmt_bpb(t->d.format, bw, bh);
+    return t->d.target == NVN_TEXTURE_TARGET_2D && t->d.samples <= 1 && *bpb && mt.textureType == MTLTextureType2D && !nxr_pf_ds(pf) && mtl_pf_dpf(pf) == NVN_DPF_FLOAT;
+}
+static inline int nxr_small(uint32_t w, uint32_t h) { return g_nxr_min_dim && (w < g_nxr_min_dim || h < g_nxr_min_dim); }   // DM_TEX_DUMP_MIN_DIM: no dump, and no hash unless an override may want it
+// A texture just uploaded from the game's storage (submit thread): mt holds, or will hold once the upload batch runs, the bytes at t->mem. *count: the uploads of this storage
+// so far. Three places in nvn_mtl.m call it, one for each way the storage's bytes reach a host texture:
+//   - tex_mtl_: the first upload of a texture the CPU wrote before its first use, and each re-upload after the CPU writes it again (NvPkg, which keeps the count);
+//   - tex_init_fill: a texture made on first use and filled once from its storage, in a pool the CPU cannot access or does not cache, or flushed by the CPU first. Only storage
+//     that holds something is taken: a new texture over zeroed storage is not filled from it, and what a copy then puts there is nxr_copied's.
+static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count) {
+    if (!mt) return;
+    nxr_forget(mt);   // a reused texture object: what its earlier content had goes
+    if (*count >= NXR_REUP_MAX) { nxr_st(mt)->skip = 1; return; }
     ++*count;
-    int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); MTLPixelFormat pf = mt.pixelFormat;
-    if (t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 || !bpb || mt.textureType != MTLTextureType2D || nxr_pf_ds(pf) || mtl_pf_dpf(pf) != NVN_DPF_FLOAT) return;
+    int bw, bh, bpb;
+    if (!nxr_kind_ok(t, mt, &bw, &bh, &bpb)) return;
     if ((t->pool && nvn_sparse_pool(t->pool)) || !t->mem || !nvn_host_readable((uint64_t)(uintptr_t)t->mem, t->L.size)) return;
     uint32_t w, h; tex_lsize(t, 0, &w, &h, NULL);
-    int small = g_nxr_min_dim && (w < g_nxr_min_dim || h < g_nxr_min_dim);   // DM_TEX_DUMP_MIN_DIM: no dump, and no hash unless an override may want it
+    int small = nxr_small(w, h);
     if (small && !g_nxr_ovr_on) return;
     size_t pitch = (size_t)((w + (uint32_t)bw - 1) / (uint32_t)bw) * (size_t)bpb, rows = (h + (uint32_t)bh - 1) / (uint32_t)bh, n = pitch * rows;
     uint8_t *px = malloc(n ? n : 1); if (!px) return;
@@ -256,45 +270,126 @@ static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count) {
     } else ok = !nvn_deswizzle(&t->d, 0, 0, t->mem, px, pitch);
     uint64_t hash = ok ? nxr_xxh64(px, n, 0) : 0; free(px);
     if (!ok) return;
-    if (g_nxr_ovr_on) { NxrOv *ov = nxr_override(hash); if (ov) objc_setAssociatedObject(mt, &g_nxr_key, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-    if (g_nxr_dump_dir && !small) {
-        objc_setAssociatedObject(mt, &g_nxr_hkey, @[@(hash), @(t->d.format), @(t->d.levels)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // for texdump_scene
-        if (!g_nxr_scene) nxr_dump_want(mt, hash, t->d.format, t->d.levels);
+    g_nxr_nhash[0]++; nxr_hashed(mt, hash, t->d.format, t->d.levels, small);
+}
+// A buffer -> texture copy into level `level` of mt, as copy_b2t encodes it (submit thread). src: the copy's source as the game laid it out, rows `row` bytes apart in an
+// image of `img` bytes, before any reordering for Metal: for a block-linear texture these are the rows its storage holds once deswizzled, so the hash is the one
+// nxr_uploaded would take of the same texture. Only a copy of the whole of level 0 of a 2D texture is hashed. Fire Emblem: Three Houses makes its model and environment
+// textures (up to 2048x2048 BC1 / BC3, 4096x512) in CPU_NO_ACCESS pools, whose storage the CPU cannot write, so it can only fill them on the GPU; their storage is zeros
+// when the host makes the texture, so tex_init_fill takes nothing from it, and with copies unhooked a monastery frame bound 1 hashed texture and 1485 bindings without
+// one. That its fill is one whole copy per level is inferred, not yet seen in a run (docs/nxremix_hooks_proposal.md, Texture dump). A copy of part of level 0 only takes
+// the hash away: such a texture is hashed when a fragment shader binds it (nxr_rb_want).
+// The bytes are read here, when the copy is encoded; the GPU reads them when it runs. A game that rewrites its staging buffer in between gets a hash of what was there now,
+// as the host's own store of the copy into the texture's storage does (gsb_store_buf)
+static void nxr_copied(const tex_t *t, __unsafe_unretained id<MTLTexture> mt, unsigned level, unsigned layer, int nz, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img) {
+    if (level || !mt) return;
+    while (mt.parentTexture) mt = mt.parentTexture;
+    nxr_forget(mt);
+    NxrSt *st = objc_getAssociatedObject(mt, &g_nxr_skey); if (st && st->skip) return;
+    int bw, bh, bpb; uint32_t w, h; tex_lsize(t, 0, &w, &h, NULL);
+    if (layer || nz != 1 || r->xoffset || r->yoffset || (uint32_t)r->width != w || (uint32_t)r->height != h || mt.width != w || mt.height != h || !src || !nxr_kind_ok(t, mt, &bw, &bh, &bpb)) return;
+    if (!st) st = nxr_st(mt);
+    if (st->ncopy >= NXR_REUP_MAX) { st->skip = 1; return; }
+    st->ncopy++;
+    int small = nxr_small(w, h);
+    if (small && !g_nxr_ovr_on) return;
+    size_t pitch = (size_t)((w + (uint32_t)bw - 1) / (uint32_t)bw) * (size_t)bpb, rows = (h + (uint32_t)bh - 1) / (uint32_t)bh;
+    uint64_t hash;
+    if (!rows || row < pitch || row * (rows - 1) + pitch > img || nxr_hash_rows(src, row, pitch, rows, &hash)) return;
+    if (!g_nxr_nhash[1]++) MLOG("texture hash: first one taken from a buffer copy's source: ser=%llu %ux%u format %#x, %016llx", (unsigned long long)t->serial, w, h, t->d.format, (unsigned long long)hash);
+    nxr_hashed(mt, hash, t->d.format, t->d.levels, small);
+}
+// Level 0 of mt was written on the GPU in some other way (a copy of part of it, a texture copy, a clear: ua_note_write's callers, submit thread)
+static void nxr_gpu_wrote(__unsafe_unretained id<MTLTexture> mt) { while (mt.parentTexture) mt = mt.parentTexture; nxr_forget(mt); }
+
+// ---------- Readback: the hash of a texture a fragment shader binds and nothing above hashed ----------
+// The fallback for whatever fills a texture in a way the two hooks above do not see whole: level 0 in pieces, a texture copy, a compute pass. A binding only queues the
+// texture (nxr_rb_want, inside a render pass: nothing is read there). At the first render pass open of the next frame, the pass before ended, the queue is read back
+// (nxr_rb_flush): everything encoded so far is run, then level 0 of each queued texture is copied into a buffer and hashed, NXR_RB_BATCH bytes per wait. So a texture
+// first bound in frame F has its hash, its override and its place in a texdump_scene frame from frame F + 1. This is a wait on the GPU in each frame that binds new
+// unhashed textures; a texture is read back NXR_RB_MAX times at most (a later GPU write takes the hash away again), and never when a render pass attached it.
+// Only where the host texture holds the game's own bytes: the Metal format's block is as large as the NVN format's and no channel order was changed on the way in
+// (rb_copy_shift). t: the game's description of the texture the binding names
+static void nxr_rb_want(__unsafe_unretained id<MTLTexture> root, const tex_t *t) {
+    NxrSt *st = nxr_st(root); if (st->hashed || st->queued || st->skip || st->rt || st->norb) return;
+    int bw, bh, bpb; uint32_t w, h;
+    if (!t || !nxr_kind_ok(t, root, &bw, &bh, &bpb) || root.sampleCount > 1 || root.arrayLength != 1 || root.buffer || rb_copy_shift(t, root) || mtl_pf_block_bytes(root.pixelFormat) != (size_t)bpb) { st->norb = 1; return; }
+    tex_lsize(t, 0, &w, &h, NULL);
+    if (root.width != w || root.height != h) { st->norb = 1; return; }   // a host texture of another shape than the game's (levels shared with a larger one)
+    int small = nxr_small(w, h);
+    if (small && !g_nxr_ovr_on) { st->norb = 1; return; }
+    if (st->nrb >= NXR_RB_MAX) { st->skip = 1; return; }
+    size_t pitch = (size_t)((w + (uint32_t)bw - 1) / (uint32_t)bw) * (size_t)bpb, rows = (h + (uint32_t)bh - 1) / (uint32_t)bh;
+    if (!g_nxr_rbq.count) g_nxr_rbq_frame = atomic_load(&g_cur_frame);
+    st->queued = 1; [g_nxr_rbq addObject:@[root, @(t->d.format), @(t->d.levels), @(pitch), @(rows), @(small)]];
+}
+static void nxr_rb_flush(void) {   // from nxr_pass_open only: no render encoder is open there
+    NSArray<NSArray *> *list = [g_nxr_rbq copy]; [g_nxr_rbq removeAllObjects];
+    nxr_gpu_settle();
+    unsigned nok = 0, nbad = 0; NSUInteger i = 0;
+    while (i < list.count) @autoreleasepool {
+        NSMutableArray *todo = [NSMutableArray array]; size_t bytes = 0;   // @[entry, buffer]
+        id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        for (; i < list.count && (!todo.count || bytes < NXR_RB_BATCH); i++) {
+            NSArray *e = list[i]; id<MTLTexture> t = e[0]; NxrSt *st = nxr_st(t); st->queued = 0;
+            if (st->hashed || st->skip || st->rt) continue;   // hashed since by a whole copy, or attached
+            size_t pitch = [e[3] unsignedLongValue], rows = [e[4] unsignedLongValue];
+            id<MTLBuffer> buf = [g_dev newBufferWithLength:pitch * rows options:MTLResourceStorageModeShared];
+            if (!buf) { st->norb = 1; nbad++; continue; }
+            nxr_level0_to_buffer(b, t, buf, 0, pitch, rows); bytes += pitch * rows; [todo addObject:@[e, buf]];
+        }
+        [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        int ok = cb.status == MTLCommandBufferStatusCompleted;
+        for (NSArray *p in todo) {
+            NSArray *e = p[0]; id<MTLTexture> t = e[0]; id<MTLBuffer> buf = p[1]; NxrSt *st = nxr_st(t);
+            if (!ok) { st->norb = 1; nbad++; continue; }
+            st->nrb++; g_nxr_nhash[2]++; nok++;
+            nxr_hashed(t, nxr_xxh64(buf.contents, buf.length, 0), [e[1] unsignedIntValue], [e[2] intValue], [e[5] intValue]);
+        }
     }
+    static int nl; if (nbad || nl++ < 8 || !(g_nxr_nhash[2] & (g_nxr_nhash[2] - 1)))
+        MLOG("%stexture hash: %u textures read back at frame %llu (%llu in this run), %u could not be", nbad ? "[RED] " : "", nok, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)g_nxr_nhash[2], nbad);
 }
 
 // ---------- DM_CTL texdump_scene: the textures of one frame ----------
 // Any thread (hle_hid.c ctl_main). The frame after the one going on when the submit thread next opens a game render pass is collected: every 2D texture a fragment shader's
 // argument block binds in it (encode_args_full re-encodes each block at least once per pass, so a pass's every binding is seen), once per hash, then dumped as the upload
-// path would, skipping hashes saved before. Textures under DM_TEX_DUMP_MIN_DIM were not hashed and are counted, not dumped. The dump is one wait on the GPU and one PNG per texture
+// path would, skipping hashes saved before. A texture with no hash when bound is queued for its readback (nxr_rb_want) and looked up again when the frame is closed, the
+// readbacks done. Textures under DM_TEX_DUMP_MIN_DIM, render targets and those that cannot be read back stay unhashed and are counted, not dumped. The dump is one wait on
+// the GPU and one PNG per texture
 void dm_gfx_texdump_scene(void) {
     if (!g_nxr_dump_dir) { MLOG("[RED] DM_CTL texdump_scene: DM_TEX_DUMP_DIR is not set"); return; }
     atomic_store(&g_nxr_cap_req, 1); MLOG("DM_CTL: the fragment textures of the next frame -> %s", g_nxr_dump_dir);
 }
 static void nxr_cap_note(__unsafe_unretained id<MTLTexture> root) {   // a 2D texture a fragment binding resolves to, during the frame being collected
     NSArray *h = objc_getAssociatedObject(root, &g_nxr_hkey);
-    if (!h) { g_nxr_cap_unhashed++; return; }
+    if (!h) { [g_nxr_cap_miss addObject:root]; return; }
     if (!g_nxr_cap[h[0]]) g_nxr_cap[h[0]] = @[root, h[0], h[1], h[2]];
 }
 static void nxr_cap_step(uint64_t f) {   // at each game render pass open, before pending dumps are flushed
     if (atomic_exchange(&g_nxr_cap_req, 0) && g_nxr_cap_frame == ~0ull) g_nxr_cap_frame = f + 1;
     if (g_nxr_cap_frame == ~0ull || f < g_nxr_cap_frame) return;
-    if (!g_nxr_cap_on) { g_nxr_cap_frame = f; g_nxr_cap_on = 1; g_nxr_bind_on = 1; [g_nxr_cap removeAllObjects]; g_nxr_cap_unhashed = 0; return; }   // the first pass of that frame or later
+    if (!g_nxr_cap_on) { g_nxr_cap_frame = f; g_nxr_cap_on = 1; g_nxr_bind_on = 1; [g_nxr_cap removeAllObjects]; [g_nxr_cap_miss removeAllObjects]; return; }   // the first pass of that frame or later
     if (f == g_nxr_cap_frame) return;
+    NSUInteger late = 0, miss = 0;   // bound with no hash: read back since (nxr_pass_open runs nxr_rb_flush before this), or still without one
+    for (id<MTLTexture> t in g_nxr_cap_miss) { NSArray *h = objc_getAssociatedObject(t, &g_nxr_hkey); if (!h) { miss++; continue; } late++; if (!g_nxr_cap[h[0]]) g_nxr_cap[h[0]] = @[t, h[0], h[1], h[2]]; }
     int was_empty = !g_nxr_pend.count; NSUInteger before = g_nxr_seen.count, nb = g_nxr_cap.count;
     for (NSArray *e in g_nxr_cap.allValues) nxr_dump_want(e[0], [e[1] unsignedLongLongValue], [e[2] unsignedIntValue], [e[3] intValue]);
     if (was_empty && g_nxr_pend.count) g_nxr_pend_frame = g_nxr_cap_frame;   // their uploads ran before that frame drew them: flushed at once
-    MLOG("DM_CTL texdump_scene: frame %llu bound %lu hashed 2D textures in fragment shaders, %lu not saved before; %llu bindings had no hash%s", (unsigned long long)g_nxr_cap_frame,
-         (unsigned long)nb, (unsigned long)(g_nxr_seen.count - before), (unsigned long long)g_nxr_cap_unhashed, g_nxr_min_dim ? " (DM_TEX_DUMP_MIN_DIM or not hashable)" : " (not hashable)");
-    [g_nxr_cap removeAllObjects]; g_nxr_cap_on = 0; g_nxr_bind_on = g_nxr_ovr_on; g_nxr_cap_frame = ~0ull;
+    MLOG("DM_CTL texdump_scene: frame %llu bound %lu hashed 2D textures in fragment shaders (%lu of them hashed by readback after the frame), %lu not saved before; %lu textures had no hash%s; "
+         "hashed in this run: %llu from storage, %llu from whole buffer copies, %llu by readback", (unsigned long long)g_nxr_cap_frame, (unsigned long)nb, (unsigned long)late,
+         (unsigned long)(g_nxr_seen.count - before), (unsigned long)miss, g_nxr_min_dim ? " (render targets, DM_TEX_DUMP_MIN_DIM or not hashable)" : " (render targets or not hashable)",
+         (unsigned long long)g_nxr_nhash[0], (unsigned long long)g_nxr_nhash[1], (unsigned long long)g_nxr_nhash[2]);
+    [g_nxr_cap removeAllObjects]; [g_nxr_cap_miss removeAllObjects]; g_nxr_cap_on = 0; g_nxr_bind_on = nxr_bind_base(); g_nxr_cap_frame = ~0ull;
 }
 
 // ---------- Draw: the override in place of the game's texture, and its maps ----------
-// *tp: the 2D texture a fragment binding resolved to (called with an override folder, or while texdump_scene collects a frame). With an albedo override for its content, *tp and *rid become the override, read through the game view's swizzle and
+// *tp: the 2D texture a fragment binding resolved to (called with an override folder, or while texdump_scene collects a frame); tx: the game's description of it, NULL when unknown. With an albedo override for its content, *tp and *rid become the override, read through the game view's swizzle and
 // with its sRGB decoding. pbr[0] / pbr[1] take the normal / roughness map of the first binding that has one
-static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[2]) {
+static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[2], const tex_t *tx) {
     __unsafe_unretained id<MTLTexture> t = *tp, root = t; NSUInteger lv = 0;
     while (root.parentTexture) { lv += root.parentRelativeLevel; root = root.parentTexture; }
+    nxr_rb_want(root, tx);   // no hash yet: queued for its readback after this pass (nothing is read here)
     if (g_nxr_cap_on) nxr_cap_note(root);   // texdump_scene: the game's own texture, before any override
     if (!g_nxr_ovr_on) return;
     NxrOv *ov = objc_getAssociatedObject(root, &g_nxr_key); if (!ov) return;
@@ -354,10 +449,20 @@ static uint64_t nxr_depth_copy(int going_on) {   // the copy's resource ID, 0 wh
     }
     return g_nxr_dsnap.gpuResourceID._impl;
 }
+static void nxr_rt_note(__unsafe_unretained id<MTLTexture> t) {
+    if (!t) return;
+    while (t.parentTexture) t = t.parentTexture;
+    NxrSt *st = nxr_st(t); st->rt = 1; if (st->hashed) nxr_forget(t);
+}
 // Called as a game render pass opens, the one before it ended
 static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (!g_nxr_ready) nxr_ready();
     uint64_t f = atomic_load(&g_cur_frame);
+    if (g_nxr_tex_on) {   // a texture a render pass attaches is a render target from here on: no hash, no readback
+        for (NSUInteger i = 0; i < 8; i++) nxr_rt_note(pd.colorAttachments[i].texture);
+        nxr_rt_note(pd.depthAttachment.texture); nxr_rt_note(pd.stencilAttachment.texture);
+        if (g_nxr_rbq.count && f != g_nxr_rbq_frame) nxr_rb_flush();   // before a collected frame is closed, so that it has their hashes
+    }
     if (g_nxr_dump_dir) nxr_cap_step(f);
     if (g_nxr_pend.count && f != g_nxr_pend_frame) nxr_dump_flush();
     if (!g_nxr_depth_on) return;

@@ -1,7 +1,8 @@
 // DM_TEX_OVERRIDE_DIR's KTX2 reader (nvn_remix_ktx2.h, the parser nvn_remix.inc calls): files in the NXRemix asset factory's layout parse to the right size, level count,
 // level ranges and MTLPixelFormat with no error; a normal or roughness map is linear whatever its file declares and an albedo follows the game view; damaged files are
 // refused without a read past their end (the test runs under the address sanitizer). With a folder as its argument, or /tmp/nxremix_ktx2_interop when that exists, every
-// .ktx2 file in it (the asset factory's own output) must parse too. No Metal, GPU or game files.
+// .ktx2 file in it (the asset factory's own output) must parse too. The content hash the dump and override hooks share with the asset factory gives the reference values
+// (hashing). No Metal, GPU or game files.
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,8 +122,34 @@ static int folder(const char *dir) {
     return n;
 }
 
+// The content hash (nxr_xxh64, nxr_hash_rows): the values the asset factory's xxhash (core/assets/common.py: xxhash.xxh64, seed 0) gives for bytes (i * 131 + 7) & 255, at
+// lengths on both sides of every branch of the algorithm; and rows a copy or a readback holds further apart than their own length hash as the packed rows do
+static void hashing(void) {
+    static const struct { size_t n; uint64_t h; } REF[] = {{0, 0xef46db3751d8e999ull}, {1, 0xa96c7f0ce858bbb7ull}, {3, 0xbed43740ee6332bbull}, {4, 0xfa212ae44b3bb23dull}, {7, 0x2744460dd675d2c0ull},
+        {8, 0x994b676b71ce94ddull}, {31, 0x6711d55e306b5d8full}, {32, 0x07f7b8e3bc5d6e25ull}, {33, 0x09f85eeb4e1cbe9full}, {63, 0xb7c9968c066cb6a5ull}, {64, 0x50d4159a0411632eull},
+        {1000, 0x0bf0bdbcc82eb373ull}, {4096, 0xcf05adf75aca30cfull}};
+    uint8_t *b = malloc(4096 + 1);
+    for (size_t i = 0; i < 4096; i++) b[1 + i] = (uint8_t)(i * 131 + 7);   // at an odd address: unaligned reads
+    for (size_t i = 0; i < sizeof REF / sizeof *REF; i++) { uint64_t h = nxr_xxh64(b + 1, REF[i].n, 0); CHECK(h == REF[i].h, "XXH64 of %zu bytes: %016llx, the reference gives %016llx", REF[i].n, (unsigned long long)h, (unsigned long long)REF[i].h); }
+    CHECK(nxr_xxh64((const uint8_t *)"abc", 3, 0) == 0x44bc2cf5ad770999ull, "XXH64 of \"abc\"");
+    // a 2048x2048 BC3 level in miniature: 12 rows of 40 bytes (10 blocks of 4 bytes here), packed, then 56 and 4096 bytes apart with other bytes between
+    enum { PITCH = 40, ROWS = 12 };
+    uint64_t packed = nxr_xxh64(b + 1, PITCH * ROWS, 0), h = 0;
+    CHECK(nxr_hash_rows(b + 1, PITCH, PITCH, ROWS, &h) == 0 && h == packed, "packed rows must hash as their bytes");
+    static const size_t STRIDE[] = {56, 4096};
+    for (size_t k = 0; k < 2; k++) {
+        size_t st = STRIDE[k]; uint8_t *wide = malloc(st * (ROWS - 1) + PITCH);   // no byte after the last row: the address sanitizer catches a read past it
+        memset(wide, 0xA5, st * (ROWS - 1) + PITCH);
+        for (size_t r = 0; r < ROWS; r++) memcpy(wide + r * st, b + 1 + r * PITCH, PITCH);
+        h = 0; CHECK(nxr_hash_rows(wide, st, PITCH, ROWS, &h) == 0 && h == packed, "rows %zu bytes apart: %016llx, packed %016llx", st, (unsigned long long)h, (unsigned long long)packed);
+        free(wide);
+    }
+    h = 0; CHECK(nxr_hash_rows(b + 1, 4096, PITCH, 1, &h) == 0 && h == nxr_xxh64(b + 1, PITCH, 0), "one row: its stride is not read");
+    free(b);
+}
+
 int main(int argc, char **argv) {
-    good(); decoding(); bad();
+    good(); decoding(); bad(); hashing();
     const char *dir = argc > 1 ? argv[1] : "/tmp/nxremix_ktx2_interop";
     int n = folder(dir);
     if (n < 0 && argc > 1) { printf("FAIL %s: cannot be read\n", dir); fails++; }

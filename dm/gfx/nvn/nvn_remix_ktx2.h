@@ -4,6 +4,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -89,6 +90,42 @@ static inline int nxr_ktx2_parse(const uint8_t *p, uint64_t n, nxr_ktx2 *k, char
     return 0;
 }
 
+// ---------- XXH64 (Yann Collet's xxHash, the 64-bit variant; this is the reference algorithm, unaligned little-endian reads) ----------
+#define NXR_P1 0x9E3779B185EBCA87ull
+#define NXR_P2 0xC2B2AE3D27D4EB4Full
+#define NXR_P3 0x165667B19E3779F9ull
+#define NXR_P4 0x85EBCA77C2B2AE63ull
+#define NXR_P5 0x27D4EB2F165667C5ull
+static inline uint64_t nxr_rotl(uint64_t x, int r) { return x << r | x >> (64 - r); }
+static inline uint64_t nxr_rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static inline uint32_t nxr_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t nxr_round(uint64_t acc, uint64_t in) { return nxr_rotl(acc + in * NXR_P2, 31) * NXR_P1; }
+static inline uint64_t nxr_merge(uint64_t h, uint64_t v) { return (h ^ nxr_round(0, v)) * NXR_P1 + NXR_P4; }
+static inline uint64_t nxr_xxh64(const uint8_t *p, size_t len, uint64_t seed) {
+    const uint8_t *end = p + len; uint64_t h;
+    if (len >= 32) {
+        uint64_t v1 = seed + NXR_P1 + NXR_P2, v2 = seed + NXR_P2, v3 = seed, v4 = seed - NXR_P1;
+        do { v1 = nxr_round(v1, nxr_rd64(p)); v2 = nxr_round(v2, nxr_rd64(p + 8)); v3 = nxr_round(v3, nxr_rd64(p + 16)); v4 = nxr_round(v4, nxr_rd64(p + 24)); p += 32; } while (p + 32 <= end);
+        h = nxr_rotl(v1, 1) + nxr_rotl(v2, 7) + nxr_rotl(v3, 12) + nxr_rotl(v4, 18);
+        h = nxr_merge(h, v1); h = nxr_merge(h, v2); h = nxr_merge(h, v3); h = nxr_merge(h, v4);
+    } else h = seed + NXR_P5;
+    h += (uint64_t)len;
+    for (; p + 8 <= end; p += 8) h = nxr_rotl(h ^ nxr_round(0, nxr_rd64(p)), 27) * NXR_P1 + NXR_P4;
+    if (p + 4 <= end) { h = nxr_rotl(h ^ nxr_rd32(p) * NXR_P1, 23) * NXR_P2 + NXR_P3; p += 4; }
+    for (; p < end; p++) h = nxr_rotl(h ^ *p * NXR_P5, 11) * NXR_P1;
+    h ^= h >> 33; h *= NXR_P2; h ^= h >> 29; h *= NXR_P3; h ^= h >> 32;
+    return h;
+}
+// The content hash of the dump and override hooks, the one the asset factory names its files by (core/assets: XXH64, seed 0, of level 0 in the texture's own format): over rows
+// of whole blocks, each `pitch` bytes (ceil(width / block width) x block bytes), packed. src holds them `stride` bytes apart (a copy's row stride, a readback's): the bytes
+// between rows are not part of the hash, so a texture gives one hash whichever way its bytes reached the host. 0 and *hash, or -1 with no memory for the packed rows
+static inline int nxr_hash_rows(const uint8_t *src, size_t stride, size_t pitch, size_t rows, uint64_t *hash) {
+    if (stride == pitch || rows <= 1) { *hash = nxr_xxh64(src, pitch * rows, 0); return 0; }
+    uint8_t *px = malloc(pitch * rows); if (!px) return -1;
+    for (size_t r = 0; r < rows; r++) memcpy(px + r * pitch, src + r * stride, pitch);
+    *hash = nxr_xxh64(px, pitch * rows, 0); free(px); return 0;
+}
+
 #ifdef __OBJC__
 // The texture of a parsed file (p: the file's bytes): shared storage, every level filled, readable through views of its format's sRGB twin. linear: made in the format without
 // sRGB decoding whatever vkFormat says, for data that is not colour (a normal or roughness map). nil when the device refuses the format or the size
@@ -100,5 +137,9 @@ static inline id<MTLTexture> nxr_ktx2_texture(id<MTLDevice> dev, const nxr_ktx2 
     for (uint32_t l = 0; t && l < k->levels; l++)
         [t replaceRegion:MTLRegionMake2D(0, 0, k->lv[l].w, k->lv[l].h) mipmapLevel:l withBytes:p + k->lv[l].off bytesPerRow:k->lv[l].row];
     return t;
+}
+// Level 0, layer 0 of a 2D texture into buf at off, in the texture's own format: rows of whole blocks, `pitch` bytes each (the layout nxr_hash_rows takes with stride == pitch)
+static inline void nxr_level0_to_buffer(id<MTLBlitCommandEncoder> b, id<MTLTexture> t, id<MTLBuffer> buf, NSUInteger off, NSUInteger pitch, NSUInteger rows) {
+    [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1) toBuffer:buf destinationOffset:off destinationBytesPerRow:pitch destinationBytesPerImage:pitch * rows];
 }
 #endif
