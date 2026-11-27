@@ -9,6 +9,9 @@
 //   DM_TEX_OVERRIDE_DIR=<dir>  <dir>/<hash>_albedo.ktx2 drawn in place of the texture with that hash; <hash>_normal.ktx2 and <hash>_rough.ktx2 in fragment texture
 //                              slots NXR_SLOT_NORMAL and NXR_SLOT_ROUGH of the draws that bind it
 //
+//   DM_SHELL_GRASS=1           with DM_TEX_OVERRIDE_DIR and its grass.tsv: a G-buffer draw that binds a texture the file names is drawn again DM_SHELL_GRASS_LAYERS times, each
+//                              a few pixels further up the screen, with the layer's constants in fragment buffer NXR_BUF_GRASS (Shell grass, below)
+//
 // The slots are direct texture bindings of the fragment stage's argument table (g_ft), which the translated shaders do not use: they read every texture through their argument
 // block. A shader edited outside the chain declares `depth2d<float> d [[texture(1)]]`, `texture2d<float> n [[texture(2)]]`, `texture2d<float> r [[texture(3)]]` on its entry
 // point and samples them with a constexpr sampler. A slot always holds a texture once the first render pass has opened: a 1x1 stand-in when there is nothing to expose, so
@@ -24,6 +27,7 @@
 #define NXR_REUP_MAX 8             // uploads of one texture's storage, or whole copies into it, that are hashed: past them it is being rewritten (a movie frame, a streamed atlas) and it is left alone
 #define NXR_RB_MAX 2               // readbacks of one texture (nxr_rb_flush): each is a wait on the GPU, so a texture the GPU keeps writing is given up on sooner
 #define NXR_RB_BATCH (64u << 20)   // bytes read back under one wait
+#include "nvn_remix_grass.h"      // DM_SHELL_GRASS: the constants and the shells' moves (plain C, shared with dm/gfx/tests/t_remix_grass.m)
 #include "nvn_remix_ktx2.h"       // the override files: formats, parser, texture (plain C but for the last, shared with dm/gfx/tests/t_remix_ktx2*)
 
 static int g_nxr_depth_on, g_nxr_ready;   // g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on: declared in nvn_mtl.m, before their first use
@@ -46,6 +50,11 @@ static char g_nxr_skey;                                               // the ass
 static NSMutableArray *g_nxr_rbq; static uint64_t g_nxr_rbq_frame;    // textures a fragment binding found unhashed, waiting for their readback: @[texture, NVN format, levels, pitch, rows, small]
 static uint64_t g_nxr_nhash[3];                                       // textures hashed from their storage, from a whole copy's source, by readback
 
+// DM_SHELL_GRASS: a grass.tsv row (its own height and density, 0 for the file's), and the association key: a host texture -> the NxrGrass of its content hash
+@interface NxrGrass : NSObject { @public float height, density; unsigned seen; } @end
+@implementation NxrGrass @end
+static NSMutableDictionary<NSNumber *, NxrGrass *> *g_nxr_grass; static char g_nxr_gkey;
+static void nxr_grass_start(void); static void nxr_grass_ready(void);
 @interface NxrOv : NSObject { @public id<MTLTexture> albedo, normal, rough; uint64_t n_rid, r_rid; id<MTLTexture> var_t[4]; uint64_t var_key[4]; int nvar; } @end
 @implementation NxrOv @end
 // What the hooks know of one host texture (the root, never a view). hashed: its level 0 has a hash, and with it whatever nxr_hashed tied to the texture. queued: in g_nxr_rbq.
@@ -103,6 +112,7 @@ static int nxr_ft_textures(void) {
         if (dir) closedir(dir);
         MLOG("DM_TEX_OVERRIDE_DIR: %u override files for %lu textures in %s%s; normal and roughness maps in fragment texture slots %d and %d", nfile, (unsigned long)g_nxr_have.count, e, dir ? "" : " (cannot be read)", NXR_SLOT_NORMAL, NXR_SLOT_ROUGH);
     }
+    nxr_grass_start();   // DM_SHELL_GRASS: needs the override folder, and makes no hook of its own count
     g_nxr_tex_on = g_nxr_dump_dir || g_nxr_ovr_on; g_nxr_any = g_nxr_depth_on || g_nxr_tex_on; g_nxr_bind_on = nxr_bind_base();
     if (g_nxr_tex_on) g_nxr_rbq = [NSMutableArray array];
     if (g_nxr_dump_dir) {
@@ -129,6 +139,7 @@ static void nxr_ready(void) {
     rp.depthAttachment.texture = g_nxr_fb[0]; rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.clearDepth = 1; rp.depthAttachment.storeAction = MTLStoreActionStore;
     [[cb renderCommandEncoderWithDescriptor:rp] endEncoding]; [cb commit]; [cb waitUntilCompleted];
     for (int i = 0; i < 3; i++) { res_add(g_nxr_fb[i]); g_nxr_fb_rid[i] = g_nxr_fb[i].gpuResourceID._impl; nxr_slot_set(i, g_nxr_fb_rid[i]); }
+    nxr_grass_ready();
 }
 
 // ---------- Texture dump ----------
@@ -224,6 +235,7 @@ static void nxr_forget(__unsafe_unretained id<MTLTexture> mt) {
     NxrSt *st = objc_getAssociatedObject(mt, &g_nxr_skey); if (!st || !st->hashed) return;
     st->hashed = 0;
     if (g_nxr_ovr_on) objc_setAssociatedObject(mt, &g_nxr_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (g_nxr_grass_on) objc_setAssociatedObject(mt, &g_nxr_gkey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (g_nxr_dump_dir) {
         objc_setAssociatedObject(mt, &g_nxr_hkey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         for (NSUInteger i = 0; i < g_nxr_pend.count; i++) if (g_nxr_pend[i][0] == mt) { [g_nxr_seen removeObject:g_nxr_pend[i][1]]; [g_nxr_pend removeObjectAtIndex:i--]; }
@@ -234,6 +246,7 @@ static void nxr_forget(__unsafe_unretained id<MTLTexture> mt) {
 static void nxr_hashed(id<MTLTexture> mt, uint64_t hash, uint32_t fmt, int levels, int small) {
     nxr_st(mt)->hashed = 1;
     if (g_nxr_ovr_on) { NxrOv *ov = nxr_override(hash); if (ov) objc_setAssociatedObject(mt, &g_nxr_key, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    if (g_nxr_grass_on) { NxrGrass *g = g_nxr_grass[@(hash)]; if (g) { objc_setAssociatedObject(mt, &g_nxr_gkey, g, OBJC_ASSOCIATION_RETAIN_NONATOMIC); if (!g->seen++) MLOG("DM_SHELL_GRASS: texture %016llx is in use (%ux%u)", (unsigned long long)hash, (unsigned)mt.width, (unsigned)mt.height); } }
     if (g_nxr_dump_dir && !small) {
         objc_setAssociatedObject(mt, &g_nxr_hkey, @[@(hash), @(fmt), @(levels)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // for texdump_scene
         if (!g_nxr_scene) nxr_dump_want(mt, hash, fmt, levels);
@@ -385,13 +398,14 @@ static void nxr_cap_step(uint64_t f) {   // at each game render pass open, befor
 
 // ---------- Draw: the override in place of the game's texture, and its maps ----------
 // *tp: the 2D texture a fragment binding resolved to (called with an override folder, or while texdump_scene collects a frame); tx: the game's description of it, NULL when unknown. With an albedo override for its content, *tp and *rid become the override, read through the game view's swizzle and
-// with its sRGB decoding. pbr[0] / pbr[1] take the normal / roughness map of the first binding that has one
-static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[2], const tex_t *tx) {
+// with its sRGB decoding. pbr[0] / pbr[1] take the normal / roughness map of the first binding that has one, pbr[2] the grass.tsv entry of the first that has one (DM_SHELL_GRASS)
+static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[3], const tex_t *tx) {
     __unsafe_unretained id<MTLTexture> t = *tp, root = t; NSUInteger lv = 0;
     while (root.parentTexture) { lv += root.parentRelativeLevel; root = root.parentTexture; }
     nxr_rb_want(root, tx);   // no hash yet: queued for its readback after this pass (nothing is read here)
     if (g_nxr_cap_on) nxr_cap_note(root);   // texdump_scene: the game's own texture, before any override
     if (!g_nxr_ovr_on) return;
+    if (g_nxr_grass_on && !pbr[2]) pbr[2] = (uint64_t)(uintptr_t)(__bridge void *)objc_getAssociatedObject(root, &g_nxr_gkey);   // unretained: g_nxr_grass keeps every entry for the run
     NxrOv *ov = objc_getAssociatedObject(root, &g_nxr_key); if (!ov) return;
     if (ov->n_rid && !pbr[0]) pbr[0] = ov->n_rid;
     if (ov->r_rid && !pbr[1]) pbr[1] = ov->r_rid;
@@ -485,4 +499,141 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (dt == g_nxr_depth) return;
     { static int nl; if (nl++ < 8) MLOG("scene depth: %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu (%llu colour targets)", (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)dt.pixelFormat, (__bridge void *)dt, g_stat_pass + 1, (unsigned long long)f, (unsigned long long)nc); }
     g_nxr_depth = dt; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale
+}
+
+// ---------- Shell grass (DM_SHELL_GRASS) ----------
+// What the host does: a draw that (a) is in a pass with a depth attachment and at least `targets` colour targets, (b) tests and writes depth with an ordering compare,
+// (c) is a plain triangle draw (not indirect, not a geometry, tessellation, mesh, wide-line, face-split or slice-merged one), and (d) has, among its fragment shader's 2D
+// textures, one whose content hash grass.tsv names, is encoded again `layers` times right after itself, in the same pass, by draw_ itself: the same program, pipeline,
+// depth-stencil state, argument blocks and vertex streams. Two things differ in a shell: the viewport is moved a whole number of pixels up the screen (nxr_grass_viewport),
+// and fragment buffer NXR_BUF_GRASS holds that layer's nxr_grass_params (nxr_grass_bind). Every other draw of the frame finds constants there whose mode is 0.
+//
+// What the host does not do: the blades. The vertex function is the game's, compiled offline, so a shell cannot be moved along the surface normal in the vertex stage, and a
+// fragment function of the host's own could not be linked to it: Three Houses' 119 G-buffer material shaders each have their own varyings (which one is the albedo's uv differs)
+// and their own packing of the four targets. So the game's fragment function draws the shell, and it is the edit made to it outside this repository that reads the constants,
+// calls nxr_grass (nvn_remix_grass.metal, the fragment side of this contract) at its albedo uv, discards where no blade is and darkens towards the root. A shader without that
+// edit would draw the ground again, moved: grass.tsv's `fs` rows name the fragment shaders that have it, and a draw of any other gets no shells.
+//
+// Why moving the viewport is enough: for a surface seen from its eye side, a point at height h above it appears h * sin(view angle) further up the screen than its root, in
+// units the fragment can measure (nvn_remix_grass.metal: the singular values of d(uv)/d(pixel) give the scale and the angle). So a shell s pixels up is, at each fragment, the
+// layer at height s / (the blade's length on screen there): near the camera a low layer, far away a high one or none. The fragment carries the root's uv, depth and every
+// other varying unchanged, because a whole-pixel viewport move rasterizes the same samples. Depth is the root's, which is nearer than what the shell covers, so the game's
+// own depth test orders it and its own depth write lets the lighting passes see it.
+//
+// grass.tsv, in DM_TEX_OVERRIDE_DIR, read once at start. One row a line, fields separated by blanks or tabs, `#` starts a comment:
+//   <16 hex digits> [height [density]]   a texture, by the content hash the dump names it by; its own height and density, or the file's
+//   height <uv>      a blade's length, in units of the texture's width (default 0.03)
+//   density <n>      blade cells across one texture width (default 160)
+//   reach <f>        the furthest a shell moves, as a fraction of the target's height (default 0.03): the longest a blade gets on screen
+//   wind <f>         sway of the tip, as a fraction of the blade's length (default 0.12; 0 for none)
+//   ao <f>           how much darker the root is than the tip, 0 to 1 (default 0.45)
+//   targets <n>      the fewest colour targets a pass has for its draws to get shells (default 3)
+//   flip 1           move the shells down the target instead (a game whose scene is drawn upside down)
+//   fs <key prefix>  a fragment shader that calls nxr_grass. With no such row every fragment shader is taken to
+static struct { int layers, targets, flip, nfs; float height, density, reach, wind, ao; char fs[64][20]; } g_nxr_gc = {10, 3, 0, 0, 0.03f, 160, 0.03f, 0.12f, 0.45f, {{0}}};
+static uint64_t g_nxr_goff, g_nxr_gblk, g_nxr_gblk_pass;   // the GPU address of the constants that say none, and of the block of the draw whose shells are being drawn ([0] the draw's own, [j] shell j's), in the frame arena of the pass it was made in
+static nxr_grass_params g_nxr_gpar[NXR_GRASS_MAX_LAYERS + 1];   // that block's content
+static int g_nxr_gok;                                   // the shell draw_ was asked for got as far as its constants
+static __unsafe_unretained NxrGrass *g_nxr_ghit;        // the draw draw_ just encoded gets shells: its texture's entry (set by nxr_grass_bind, taken by nxr_grass_draw)
+static int g_nxr_gshell, g_nxr_gshift[NXR_GRASS_MAX_LAYERS + 1], g_nxr_gn;   // the shell being drawn (0: none), each shell's move in pixels ([0] is 0), and how many this draw has
+static float g_nxr_gup = -1;                            // which way along the target's y the screen's up is, for the draw being encoded
+static uint64_t g_nxr_gdraws, g_nxr_gshells;
+
+static void nxr_grass_start(void) {
+    const char *e = getenv("DM_SHELL_GRASS"); if (!e || !atoi(e)) return;
+    if (!g_nxr_ovr_on) { MLOG("[RED] DM_SHELL_GRASS: DM_TEX_OVERRIDE_DIR is not set, so there is no grass.tsv to read; no shells"); return; }
+    char path[1100]; snprintf(path, sizeof path, "%s/grass.tsv", g_nxr_ovr_dir);
+    FILE *f = fopen(path, "r"); if (!f) { MLOG("[RED] DM_SHELL_GRASS: %s cannot be read; no shells", path); return; }
+    g_nxr_grass = [NSMutableDictionary dictionary];
+    char line[512]; int ln = 0, bad = 0;
+    while (fgets(line, sizeof line, f)) {
+        ln++; char *c = strchr(line, '#'); if (c) *c = 0;
+        char k[64] = "", a[64] = "", b[64] = ""; int n = sscanf(line, "%63s %63s %63s", k, a, b); if (n < 1) continue;
+        float v = n > 1 ? strtof(a, NULL) : 0;
+        if (strlen(k) == 16 && strspn(k, "0123456789abcdefABCDEF") == 16) { NxrGrass *g = [NxrGrass new]; g->height = n > 1 ? v : 0; g->density = n > 2 ? strtof(b, NULL) : 0; g_nxr_grass[@(strtoull(k, NULL, 16))] = g; }
+        else if (n > 1 && !strcmp(k, "height")) g_nxr_gc.height = v;
+        else if (n > 1 && !strcmp(k, "density")) g_nxr_gc.density = v;
+        else if (n > 1 && !strcmp(k, "reach")) g_nxr_gc.reach = v;
+        else if (n > 1 && !strcmp(k, "wind")) g_nxr_gc.wind = v;
+        else if (n > 1 && !strcmp(k, "ao")) g_nxr_gc.ao = v < 0 ? 0 : v > 1 ? 1 : v;
+        else if (n > 1 && !strcmp(k, "targets")) g_nxr_gc.targets = atoi(a);
+        else if (n > 1 && !strcmp(k, "flip")) g_nxr_gc.flip = atoi(a) != 0;
+        else if (n > 1 && !strcmp(k, "fs") && g_nxr_gc.nfs < 64) strlcpy(g_nxr_gc.fs[g_nxr_gc.nfs++], a, sizeof g_nxr_gc.fs[0]);
+        else if (bad++ < 4) MLOG("[RED] DM_SHELL_GRASS: %s line %d is not a row this host knows (%s)", path, ln, k);
+    }
+    fclose(f);
+    e = getenv("DM_SHELL_GRASS_LAYERS"); if (e && *e) g_nxr_gc.layers = atoi(e);
+    if (g_nxr_gc.layers < 1) g_nxr_gc.layers = 1; if (g_nxr_gc.layers > NXR_GRASS_MAX_LAYERS) g_nxr_gc.layers = NXR_GRASS_MAX_LAYERS;
+    if (!g_nxr_grass.count || !(g_nxr_gc.height > 0) || !(g_nxr_gc.density > 0) || !(g_nxr_gc.reach > 0)) { MLOG("[RED] DM_SHELL_GRASS: %s names %lu textures, height %g, density %g, reach %g; no shells", path, (unsigned long)g_nxr_grass.count, g_nxr_gc.height, g_nxr_gc.density, g_nxr_gc.reach); g_nxr_grass = nil; return; }
+    g_nxr_grass_on = 1;
+    MLOG("DM_SHELL_GRASS: %d shells for the G-buffer draws (%d colour targets or more) that bind one of %lu textures of %s; height %g, density %g, reach %g, wind %g, ao %g%s; %d fragment shaders named%s; constants in fragment buffer %d",
+         g_nxr_gc.layers, g_nxr_gc.targets, (unsigned long)g_nxr_grass.count, path, g_nxr_gc.height, g_nxr_gc.density, g_nxr_gc.reach, g_nxr_gc.wind, g_nxr_gc.ao, g_nxr_gc.flip ? ", flipped" : "", g_nxr_gc.nfs, g_nxr_gc.nfs ? "" : " (every one is taken to call nxr_grass)", NXR_BUF_GRASS);
+}
+static inline void nxr_grass_set(uint64_t gpu) { if ((g_ft_valid >> NXR_BUF_GRASS & 1) && g_ft_addr[NXR_BUF_GRASS] == gpu) return; enc_r_args(nil, MTLRenderStageFragment, gpu, NXR_BUF_GRASS); }
+// With any hook on (nxr_ready): the constants that say none, bound for good, so a fragment shader that reads buffer NXR_BUF_GRASS runs as stock on a host started without DM_SHELL_GRASS
+static void nxr_grass_ready(void) {
+    id<MTLBuffer> b = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];   // zeros: mode 0
+    if (!b) MDIE("cannot create the grass constants that say none");
+    res_add(b); g_nxr_goff = b.gpuAddress; nxr_grass_set(g_nxr_goff);
+}
+// The entry of the draw being encoded, if it gets shells
+static NxrGrass *nxr_grass_of(NvShader *fs, const p_draw *dw, const p_draw_idx *di) {
+    __unsafe_unretained NxrGrass *g = (__bridge NxrGrass *)(void *)(uintptr_t)fs->nxr_pbr[2]; if (!g) return nil;
+    int prim = dw ? dw->prim : di->prim;
+    if ((prim != 4 && prim != 5) || (dw ? dw->ind || dw->mdi_cnt : di->ind || di->mdi_cnt) || g_geo_program || g_wl.on || g_mtk.on || g_geo_mesh.on || g_fsp_pass || g_sm_pass || S.rast_discard || S.tf_on) return nil;
+    if (!g_pass.hd || !S.ds.dt || !S.ds.dw || (S.ds.df != NVN_DEPTH_FUNC_LESS && S.ds.df != NVN_DEPTH_FUNC_LEQUAL && S.ds.df != NVN_DEPTH_FUNC_GREATER && S.ds.df != NVN_DEPTH_FUNC_GEQUAL)) return nil;
+    int nc = 0; for (int i = 0; i < 8; i++) nc += g_pass.cfmt[i] != 0;
+    if (nc < g_nxr_gc.targets) return nil;
+    if (g_nxr_gc.nfs) { int ok = 0; for (int i = 0; i < g_nxr_gc.nfs && !ok; i++) ok = !strncmp(fs->key, g_nxr_gc.fs[i], strlen(g_nxr_gc.fs[i])); if (!ok) return nil; }
+    return g;
+}
+// From draw_, where it has the draw's viewport: a shell's is moved up the screen by its whole pixels. Up is where clip-space +y goes: towards y 0 of the target under a
+// viewport of positive height, away from it under a flipped one
+static void nxr_grass_viewport(MTLViewport *v) {
+    g_nxr_gup = (v->height < 0) != (g_nxr_gc.flip != 0) ? 1 : -1;
+    if (g_nxr_gshell) v->originY += (double)g_nxr_gup * g_nxr_gshift[g_nxr_gshell];
+}
+static void nxr_grass_block(void) {
+    __strong id<MTLBuffer> ab; arena_at at = arena_take((size_t)(g_nxr_gn + 1) * sizeof(nxr_grass_params), &ab);
+    memcpy(at.cpu, g_nxr_gpar, (size_t)(g_nxr_gn + 1) * sizeof(nxr_grass_params)); g_nxr_gblk = at.gpu; g_nxr_gblk_pass = g_pass.serial;
+}
+// From draw_, after the fragment shader's arguments: the constants of this draw. A draw that gets shells has a block in the frame arena, its own constants (mode 1) and
+// then each shell's (mode 2), which the shells that follow bind in turn
+static void nxr_grass_bind(id<MTLCommandEncoder> en, NvShader *fs, const p_draw *dw, const p_draw_idx *di) {
+    (void)en;
+    if (g_nxr_gshell) {
+        if (g_nxr_gblk_pass != g_pass.serial) nxr_grass_block();   // the shell opened another pass (a pass split): the block again, in an arena that pass's submission keeps
+        nxr_grass_set(g_nxr_gblk + (uint64_t)g_nxr_gshell * sizeof(nxr_grass_params)); g_nxr_gok = 1; return;
+    }
+    __unsafe_unretained NxrGrass *g = nxr_grass_of(fs, dw, di);
+    if (!g) { nxr_grass_set(g_nxr_goff); return; }
+    float reach = g_nxr_gc.reach * (float)g_pass.th; if (reach < 1) reach = 1;
+    int n = g_nxr_gn = nxr_grass_shifts(g_nxr_gc.layers, reach, g_nxr_gshift);
+    for (int j = 0; j <= n; j++) g_nxr_gpar[j] = (nxr_grass_params){.mode = j ? 2 : 1, .shift_hi = (float)g_nxr_gshift[j], .shift_lo = j ? (float)g_nxr_gshift[j - 1] : 0, .up_y = g_nxr_gup,
+        .height = g->height > 0 ? g->height : g_nxr_gc.height, .density = g->density > 0 ? g->density : g_nxr_gc.density, .reach = reach,
+        .frame = (float)(atomic_load(&g_cur_frame) & 0xfffff), .wind = g_nxr_gc.wind, .ao = g_nxr_gc.ao, .layer = (float)j / (float)(n ? n : 1)};
+    nxr_grass_block(); g_nxr_ghit = g;
+    nxr_grass_set(g_nxr_gblk);
+}
+// A draw, and its shells if it turned out to be one that gets them (draw, in place of draw_). The shells go through draw_ whole, so each binds what the draw bound and
+// finds the pass, the pipeline and the argument blocks the draw left; a shell that draw_ gives up on before its constants are bound ends the run
+static void nxr_grass_draw(const p_draw *dw, const p_draw_idx *di) {
+    if (g_nxr_gshell) { draw_(dw, di); return; }   // a shell that draw_ encodes again (a texture upgrade ended its pass)
+    g_nxr_ghit = nil;
+    draw_(dw, di);
+    __unsafe_unretained NxrGrass *g = g_nxr_ghit; g_nxr_ghit = nil;
+    if (!g || !g_enc || !g_nxr_gn) { if (g) nxr_grass_set(g_nxr_goff); return; }
+    int n = g_nxr_gn; uint64_t pass0 = g_stat_pass;
+    for (int j = 1; j <= n; j++) {
+        g_nxr_gshell = j; g_nxr_gok = 0;
+        draw_(dw, di);
+        if (!g_nxr_gok) break;
+        g_nxr_gshells++;
+    }
+    g_nxr_gshell = 0; g_nxr_ghit = nil;
+    nxr_grass_set(g_nxr_goff);   // nothing drawn after this, by whatever path, reads a shell's constants
+    g_nxr_gdraws++;
+    if (!(g_nxr_gdraws & (g_nxr_gdraws - 1)))   // the 1st, 2nd, 4th, 8th ...
+        MLOG("DM_SHELL_GRASS: draw #%llu with shells (frame %llu, pass %llu%s, fragment shader %s): %d shells up to %d pixels, target %lux%lu; %llu shells in this run", (unsigned long long)g_nxr_gdraws, (unsigned long long)atomic_load(&g_cur_frame),
+             (unsigned long long)pass0, pass0 != g_stat_pass ? " and the next" : "", S.prog && prog_get(S.prog)->sh[1] ? prog_get(S.prog)->sh[1]->key : "-", n, g_nxr_gshift[n], (unsigned long)g_pass.tw, (unsigned long)g_pass.th, (unsigned long long)g_nxr_gshells);
 }
