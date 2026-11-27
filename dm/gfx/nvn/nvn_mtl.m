@@ -11190,7 +11190,7 @@ static uint32_t rop_class(MTLPixelFormat f) {
         case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm: return DMSH_ROUND_8;
         case MTLPixelFormatR16Unorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRGBA16Unorm: return DMSH_ROUND_16;
         case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: return DMSH_ROUND_10_2;
-        case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: return rop_f16_need() ? DMSH_ROUND_F16 : 0;
+        case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: return (DMSH_ROUND_F16 >> DMSH_BLEND_ROUND_BITS) ? 0 : rop_f16_need() ? DMSH_ROUND_F16 : 0;   // a class wider than the field is not sent (NXRemix pin: dmsh_abi.h)
         default: return 0;
     }
 }

@@ -163,7 +163,7 @@ Memory: overrides stay loaded until the host exits. Each is a shared-storage tex
 | `dm/gfx/tests` | `t_remix_ktx2.c`, `t_remix_ktx2_mtl.m`, `t_remix_ktx2_fixture.h`, two build rules | Tests only |
 | `docs/env_switches.tsv` | Three rows | Documentation |
 
-Nothing in the shader translation chain changed (`dmsh_chain.h` is untouched), so no shader library needs rebuilding.
+The hooks change nothing in the shader translation chain. The branch does pin the chain by hand, for testing against the installed Fire Emblem: Three Houses app only (not for upstream): `dmsh_chain.h` names `ac039319bdb1`, the chain of that app's libraries, and `dmsh_abi.h` sets `DMSH_BLEND_ROUND_BITS` back to 2, the layout those libraries were built with (`main` has 3 since PR #3348; `DMSH_ROUND_F16` does not fit and is never sent, which changes nothing on a Mac whose GPU converts 16-bit float targets toward zero). The other ABI difference, `DMSH_MWA_FC`, needs nothing: the host sets it only on a library that declares it. On this branch `test_nsp_chain.py`'s four header tests and `t_rop_round`'s five forced-F16 checks fail because of the pin.
 
 ## Build and test path
 
