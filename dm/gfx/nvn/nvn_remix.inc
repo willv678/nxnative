@@ -2,6 +2,8 @@
 // with none set the fragment argument table keeps its one texture slot and every call site below is one untaken branch.
 //
 //   DM_EXPOSE_SCENE_DEPTH=1    the frame's scene depth in fragment texture slot NXR_SLOT_SCENE_DEPTH of every game render pass (a copy in the passes that attach it)
+//     DM_EXPOSE_SCENE_GBUF=<n> with it: colour attachment <n> (1 to 7) of the pass the scene depth was taken from in fragment texture slot NXR_SLOT_SCENE_GBUF of every game render
+//                              pass that does not attach it (never a copy: the stand-in in those that do). The table is one slot wider with it, and only with it
 //   DM_TEX_DUMP_DIR=<dir>      each 2D texture the game filled (from its storage, or by a buffer copy of the whole of level 0), once per content hash, as <dir>/<hash>.png,
 //                              with a row in <dir>/manifest.tsv
 //     DM_TEX_DUMP_MIN_DIM=<px> only textures whose width and height are both at least <px>; the others are not hashed either unless DM_TEX_OVERRIDE_DIR needs them
@@ -15,7 +17,7 @@
 // The slots are direct texture bindings of the fragment stage's argument table (g_ft), which the translated shaders do not use: they read every texture through their argument
 // block. A shader edited outside the chain declares `depth2d<float> d [[texture(1)]]`, `texture2d<float> n [[texture(2)]]`, `texture2d<float> r [[texture(3)]]` on its entry
 // point and samples them with a constexpr sampler. A slot always holds a texture once the first render pass has opened: a 1x1 stand-in when there is nothing to expose, so
-// get_width() > 1 tells a real one.
+// get_width() > 1 tells a real one. With DM_EXPOSE_SCENE_GBUF a fourth, `texture2d<float> g [[texture(4)]]`, follows the same rule (its stand-in is 1x1 RGBA8, all 0).
 //
 // <hash> is XXH64 (seed 0) of level 0, layer 0 of the texture in its own format and row order (deswizzled, blocks as stored, rows of whole blocks), as 16 lowercase hex digits
 // (nxr_xxh64 and nxr_hash_rows in nvn_remix_ktx2.h, which t_remix_ktx2 checks against the reference values). It is taken in three places, all of the same bytes:
@@ -24,6 +26,7 @@
 #define NXR_SLOT_NORMAL 2
 #define NXR_SLOT_ROUGH 3
 #define NXR_FT_TEXTURES 4          // the fragment argument table's texture slots with a hook on: slot 0 as before, then the three above
+#define NXR_SLOT_SCENE_GBUF 4      // DM_EXPOSE_SCENE_GBUF: a fifth slot, in the table only when that switch is on
 #define NXR_REUP_MAX 8             // uploads of one texture's storage, or whole copies into it, that are hashed: past them it is being rewritten (a movie frame, a streamed atlas) and it is left alone
 #define NXR_RB_MAX 2               // readbacks of one texture (nxr_rb_flush): each is a wait on the GPU, so a texture the GPU keeps writing is given up on sooner
 #define NXR_RB_BATCH (64u << 20)   // bytes read back under one wait
@@ -32,8 +35,9 @@
 
 static int g_nxr_depth_on, g_nxr_ready;   // g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on: declared in nvn_mtl.m, before their first use
 static const char *g_nxr_dump_dir, *g_nxr_ovr_dir;
-static uint64_t g_nxr_fb_rid[3], g_nxr_cur[3];                       // the stand-ins' resource IDs and what each slot holds now, by slot - 1
-static id<MTLTexture> g_nxr_fb[3];
+static uint64_t g_nxr_fb_rid[4], g_nxr_cur[4];                       // the stand-ins' resource IDs and what each slot holds now, by slot - 1 ([3]: only with DM_EXPOSE_SCENE_GBUF)
+static id<MTLTexture> g_nxr_fb[4];
+static int g_nxr_gbuf_n; static id<MTLTexture> g_nxr_gbuf;           // DM_EXPOSE_SCENE_GBUF: the colour attachment's index (0 off), and that attachment (its root) of this frame's scene depth pass so far
 static id<MTLTexture> g_nxr_depth; static uint64_t g_nxr_depth_frame = ~0ull;   // this frame's scene depth so far
 static NSMutableDictionary<NSNumber *, NSNumber *> *g_nxr_have;      // hash -> the kinds the override folder holds (bit 0 albedo, 1 normal, 2 rough), read once at start
 static NSMutableDictionary<NSNumber *, id> *g_nxr_ov;                 // hash -> its loaded NxrOv, kept for the run
@@ -129,7 +133,13 @@ static int nxr_ft_textures(void) {
              g_nxr_scene ? "that fragment shaders bind in the frame after each DM_CTL texdump_scene (DM_TEX_DUMP_SCENE: none at upload)" : "the game filled from its storage or by a whole buffer copy", g_nxr_dump_dir);
     }
     if (g_nxr_depth_on) MLOG("DM_EXPOSE_SCENE_DEPTH: the frame's scene depth in fragment texture slot %d of every render pass (a copy in the passes that attach it)", NXR_SLOT_SCENE_DEPTH);
-    return g_nxr_any ? NXR_FT_TEXTURES : 1;
+    e = getenv("DM_EXPOSE_SCENE_GBUF");
+    if (e && atoi(e) != 0) {
+        int n = atoi(e);
+        if (!g_nxr_depth_on || n < 1 || n > 7) MLOG("DM_EXPOSE_SCENE_GBUF=%s: ignored (it needs DM_EXPOSE_SCENE_DEPTH=1 and a colour attachment index from 1 to 7)", e);
+        else { g_nxr_gbuf_n = n; MLOG("DM_EXPOSE_SCENE_GBUF: colour attachment %d of the scene depth's pass in fragment texture slot %d of every render pass that does not attach it (a 1x1 stand-in in the others)", n, NXR_SLOT_SCENE_GBUF); }
+    }
+    return g_nxr_any ? NXR_FT_TEXTURES + (g_nxr_gbuf_n != 0) : 1;
 }
 static void nxr_slot_set(int i, uint64_t rid) { if (g_nxr_cur[i] == rid) return; g_nxr_cur[i] = rid; [g_ft setTexture:(MTLResourceID){rid} atIndex:(NSUInteger)(NXR_SLOT_SCENE_DEPTH + i)]; }
 // The stand-ins, made at the first render pass: depth 1 (the far plane after the vertex shaders' depth rewrite), a flat normal and roughness 1, the colour ones with alpha 0
@@ -147,6 +157,12 @@ static void nxr_ready(void) {
     rp.depthAttachment.texture = g_nxr_fb[0]; rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.clearDepth = 1; rp.depthAttachment.storeAction = MTLStoreActionStore;
     [[cb renderCommandEncoderWithDescriptor:rp] endEncoding]; [cb commit]; [cb waitUntilCompleted];
     for (int i = 0; i < 3; i++) { res_add(g_nxr_fb[i]); g_nxr_fb_rid[i] = g_nxr_fb[i].gpuResourceID._impl; nxr_slot_set(i, g_nxr_fb_rid[i]); }
+    if (g_nxr_gbuf_n) {   // DM_EXPOSE_SCENE_GBUF's stand-in: all 0
+        static const uint8_t zero[4];
+        g_nxr_fb[3] = [g_dev newTextureWithDescriptor:cd]; if (!g_nxr_fb[3]) MDIE("cannot create the stand-in texture of the scene G-buffer slot");
+        [g_nxr_fb[3] replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:zero bytesPerRow:4];
+        res_add(g_nxr_fb[3]); g_nxr_fb_rid[3] = g_nxr_fb[3].gpuResourceID._impl; nxr_slot_set(3, g_nxr_fb_rid[3]);
+    }
     nxr_grass_ready();
 }
 
@@ -526,6 +542,26 @@ static void nxr_rt_note(__unsafe_unretained id<MTLTexture> t) {
     while (t.parentTexture) t = t.parentTexture;
     NxrSt *st = nxr_st(t); st->rt = 1; if (st->hashed) nxr_forget(t);
 }
+// DM_EXPOSE_SCENE_GBUF: colour attachment g_nxr_gbuf_n of the pass the scene depth is taken from, as the texture itself in the passes that do not attach it. No copy is made:
+// a pass that attaches it (the G-buffer pass itself, a decal pass that blends into it) reads the stand-in. The root of a single-sampled 2D texture with shader-read usage only;
+// a pass whose attachment is anything else, or that has none at that index, exposes nothing while it is the scene depth's pass
+static void nxr_gbuf_bind(MTL4RenderPassDescriptor *pd) {   // as a game pass opens: slot NXR_SLOT_SCENE_GBUF for its draws
+    __unsafe_unretained id<MTLTexture> g = g_nxr_gbuf;
+    for (NSUInteger i = 0; g && i < 8; i++) {
+        __unsafe_unretained id<MTLTexture> c = pd.colorAttachments[i].texture;
+        while (c.parentTexture) c = c.parentTexture;
+        if (c == g) g = nil;
+    }
+    nxr_slot_set(3, g ? g.gpuResourceID._impl : g_nxr_fb_rid[3]);
+}
+static void nxr_gbuf_adopt(MTL4RenderPassDescriptor *pd, uint64_t f) {   // pd is the scene depth's pass from here on
+    id<MTLTexture> g = pd.colorAttachments[(NSUInteger)g_nxr_gbuf_n].texture;
+    while (g.parentTexture) g = g.parentTexture;
+    if (g && (g.textureType != MTLTextureType2D || g.sampleCount > 1 || !(g.usage & MTLTextureUsageShaderRead))) g = nil;
+    if (g == g_nxr_gbuf) return;
+    g_nxr_gbuf = g;
+    static int nl; if (g && nl++ < 8) MLOG("scene G-buffer: colour attachment %d, %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu", g_nxr_gbuf_n, (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.pixelFormat, (__bridge void *)g, g_stat_pass + 1, (unsigned long long)f);
+}
 // Called as a game render pass opens, the one before it ended
 static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (!g_nxr_ready) nxr_ready();
@@ -539,7 +575,7 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (g_nxr_ovr_on) nxr_ovs_step();
     if (g_nxr_pend.count && f != g_nxr_pend_frame) nxr_dump_flush();
     if (!g_nxr_depth_on) return;
-    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; }
+    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_gbuf = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; }
     id<MTLTexture> dt = pd.depthAttachment.texture ?: pd.stencilAttachment.texture, droot = dt, sroot = g_nxr_depth;
     while (droot.parentTexture) droot = droot.parentTexture;
     while (sroot.parentTexture) sroot = sroot.parentTexture;
@@ -550,11 +586,13 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     g_nxr_depth_att = g_nxr_depth && sroot == droot;
     uint64_t rid = !g_nxr_depth ? 0 : g_nxr_depth_att ? nxr_depth_copy(going_on) : g_nxr_depth.gpuResourceID._impl;
     nxr_slot_set(0, rid ? rid : g_nxr_fb_rid[0]);
+    if (g_nxr_gbuf_n) nxr_gbuf_bind(pd);
     dt = pd.depthAttachment.texture;
     if (!dt || pd.depthAttachment.level || dt.textureType != MTLTextureType2D || dt.sampleCount > 1 || !nxr_pf_depth(dt.pixelFormat) || !(dt.usage & MTLTextureUsageShaderRead)) return;
     uint64_t rank = nc << 48 | (uint64_t)dt.width * dt.height;
     if (!nc || rank < g_nxr_depth_rank) return;
     g_nxr_depth_rank = rank;
+    if (g_nxr_gbuf_n) nxr_gbuf_adopt(pd, f);   // before the test below: a later pass of the same rank on the same depth is the latest, and its target the one exposed
     if (dt == g_nxr_depth) return;
     { static int nl; if (nl++ < 8) MLOG("scene depth: %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu (%llu colour targets)", (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)dt.pixelFormat, (__bridge void *)dt, g_stat_pass + 1, (unsigned long long)f, (unsigned long long)nc); }
     g_nxr_depth = dt; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale

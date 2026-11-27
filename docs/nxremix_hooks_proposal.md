@@ -23,6 +23,7 @@ So: anisotropy is not rebuilt, and the two hooks below are new.
 | Switch | Effect |
 |---|---|
 | `DM_EXPOSE_SCENE_DEPTH=1` | The frame's scene depth in fragment texture slot 1 of every game render pass: the texture itself, or a copy in the passes that attach it |
+| `DM_EXPOSE_SCENE_GBUF=<n>` | With `DM_EXPOSE_SCENE_DEPTH=1`: colour attachment `<n>` (1 to 7) of the scene depth's pass in fragment texture slot 4 of every game render pass that does not attach it ([below](#scene-g-buffer-target-dm_expose_scene_gbuf); branch `nxremix-gbuf`) |
 | `DM_TEX_DUMP_DIR=<dir>` | Each 2D texture uploaded from the game's storage, once per content hash, as `<dir>/<hash>.png`, with a row in `<dir>/manifest.tsv`. The host makes the folder |
 | `DM_TEX_DUMP_MIN_DIM=<px>` | With `DM_TEX_DUMP_DIR`: only textures whose width and height are both at least `<px>` (512 leaves out interface pieces and icons). The others are not hashed either, unless `DM_TEX_OVERRIDE_DIR` is set |
 | `DM_TEX_DUMP_SCENE=1` | With `DM_TEX_DUMP_DIR`: nothing is dumped at upload. Each `DM_CTL` `texdump_scene` line (Mac) dumps the 2D textures fragment shaders bind in the next frame ([below](#one-frames-textures-texdump_scene)) |
@@ -44,10 +45,11 @@ The translated shaders read every texture through their argument block (a buffer
 | 1 | `NXR_SLOT_SCENE_DEPTH` | The scene depth or its copy, or a 1x1 `Depth32Float` of 1.0 | `depth2d<float> nxr_scene_depth [[texture(1)]]` |
 | 2 | `NXR_SLOT_NORMAL` | The normal map of the draw's override, or 1x1 RGBA8 (128, 128, 255, 0) | `texture2d<float> nxr_normal [[texture(2)]]` |
 | 3 | `NXR_SLOT_ROUGH` | The roughness map of the draw's override, or 1x1 RGBA8 (255, 255, 255, 0) | `texture2d<float> nxr_rough [[texture(3)]]` |
+| 4 | `NXR_SLOT_SCENE_GBUF` | Only with `DM_EXPOSE_SCENE_GBUF`: that colour attachment of the scene depth's pass, or 1x1 RGBA8 (0, 0, 0, 0) | `texture2d<float> nxr_scene_gbuf [[texture(4)]]` |
 
 Rules for a shader that uses them:
 
-- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on.
+- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on. Index 4 exists only on a host started with `DM_EXPOSE_SCENE_GBUF` (and `DM_EXPOSE_SCENE_DEPTH=1`): a shader that declares `[[texture(4)]]` must run only there.
 - No sampler slot is reserved. Declare the sampler in the shader: `constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);`.
 - A slot always holds a texture. `get_width() > 1` tells a real one from the stand-in; the two colour stand-ins also have alpha 0.
 - Vertex, compute and mesh stages get nothing.
@@ -88,6 +90,14 @@ Open:
 - "Wrote depth" is read from the record the host keeps for its own same-pass depth reads (`g_fb_dwrote`, set by `fb_prepare` from each draw's depth state and by depth clears). It is the game's depth state, not the attachment's store action: the host stores a written depth attachment anyway. A write that reaches the texture another way (a texture copy into it, an image store) does not mark the copy stale until the next frame. With `DM_NVN_FB_SNAP=0` the host keeps no such record, and every pass that attached the scene depth then counts as having written it (more copies, never a stale one).
 - With `DM_NVN_BARRIER=game` the host orders a pass only after the previous pass's fragment stage. The default (`full`) orders every pass after all earlier work, which is what the hook relies on.
 - The hook keeps the chosen texture alive for the frame but does not stop the host's render-target recycling (`DM_NVN_RT_RECYCLE`) from giving its heap to another texture if the game releases the target in the same frame. Not seen, not excluded.
+
+## Scene G-buffer target: DM_EXPOSE_SCENE_GBUF
+
+`DM_EXPOSE_SCENE_GBUF=<n>` (1 to 7), together with `DM_EXPOSE_SCENE_DEPTH=1`, exposes one colour target of the pass the scene depth comes from: whenever a pass passes the scene depth's rank test (most colour targets, then largest, then latest), its `colorAttachments[n]` is remembered beside the depth, as the root texture, and forgotten with it at the next frame. It must be a single-sampled 2D texture with shader-read usage; otherwise, or when the pass has no attachment `n`, nothing is exposed while that pass is the scene depth's. For Fire Emblem: Three Houses `n` is 1, the G-buffer target that holds the normal's xy and the gloss in z ([its note](../dm/games/010055D009F78000/README.md)).
+
+Every game render pass that opens afterwards in the frame and does not attach that texture (any of its eight colour attachments, compared by root) has it in fragment texture slot 4, `texture2d<float> nxr_scene_gbuf [[texture(4)]]`. No copy is made, unlike the depth: a pass that attaches it, the G-buffer pass itself and any decal pass that blends into it, reads the stand-in, a 1x1 `RGBA8Unorm` of 0, as do the passes before the frame's first qualifying pass. `get_width() > 1` tells the real one. The values are the game's own encoding in the target's own format; the host does not decode them.
+
+With the switch on, the fragment argument table has five texture slots; unset or 0, it keeps four (or one with no hook) and nothing else changes. Without `DM_EXPOSE_SCENE_DEPTH=1`, or with `<n>` outside 1 to 7, the switch is ignored with one log line. The log names the switch at start and each newly exposed texture (the first eight): `scene G-buffer: colour attachment 1, 1920x1080 Metal format 70 mtl=0x… from pass N of frame F`. The same limits as the depth hold for barriers and render-target recycling (above). Not run in a game yet: the host builds with it.
 
 ## Application pool for a higher render resolution
 
