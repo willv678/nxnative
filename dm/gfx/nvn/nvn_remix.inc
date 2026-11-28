@@ -742,7 +742,23 @@ static uint64_t nxr_ao_run(void) {   // the result's resource ID, 0 when it cann
     }
     nxr_ao_args plan[NXR_AO_PASSES];
     nxr_ao_plan(&g_nxr_aoc, fw, fh, w, h, d.gpuResourceID._impl, g_nxr_ao_t[0].gpuResourceID._impl, g_nxr_ao_t[1].gpuResourceID._impl, g_nxr_ao_t[2].gpuResourceID._impl, plan);
-    if (temporal) plan[NXR_AO_GTAO].noise = nxr_ao_noise(f);
+    int cam = g_nxr_cam_at == f && g_nxr_cam_cur.flags[0] != 0, usable = g_nxr_ao_prev_ok && cam && g_nxr_cam_cur.flags[1] != 0;
+    int still = usable && g_nxr_cam_cur.flags[2] != 0;
+    int near_still = still;
+    if (usable && !near_still) {
+        float mr = 0; for (int i = 0; i < 16; i++) { float x = fabsf(g_nxr_cam_cur.reproj[i] - (i % 5 == 0 ? 1.0f : 0.0f)); if (x > mr) mr = x; }
+        if (mr < 1e-4f) near_still = 1;
+    }
+    static uint64_t g_nxr_ao_noise_f; static uint32_t g_nxr_ao_still_n; static uint64_t g_nxr_ao_nf_at = ~0ull;
+    if (temporal) {
+        if (g_nxr_ao_nf_at != f) {
+            g_nxr_ao_nf_at = f;
+            if (near_still) {
+                if (g_nxr_ao_still_n < (uint32_t)g_nxr_aoc.frames) { g_nxr_ao_still_n++; g_nxr_ao_noise_f = f; }
+            } else { g_nxr_ao_still_n = 0; g_nxr_ao_noise_f = f; }
+        }
+        plan[NXR_AO_GTAO].noise = nxr_ao_noise(g_nxr_ao_noise_f);
+    }
     for (int i = 0; i < NXR_AO_PASSES; i++) {
         __strong id<MTLBuffer> ab; arena_at at = arena_take(sizeof plan[i], &ab); memcpy(at.cpu, &plan[i], sizeof plan[i]);
         id<MTL4ComputeCommandEncoder> e = dispatch_enc();   // behind a barrier: each dispatch reads what the one before wrote
@@ -751,8 +767,7 @@ static uint64_t nxr_ao_run(void) {   // the result's resource ID, 0 when it cann
     }
     g_nxr_ao_rid = g_nxr_ao_t[1].gpuResourceID._impl;
     if (temporal) {   // this frame's result into the history: with last frame's where the camera block says where each texel was
-        int cam = g_nxr_cam_at == f && g_nxr_cam_cur.flags[0] != 0, usable = g_nxr_ao_prev_ok && cam && g_nxr_cam_cur.flags[1] != 0;
-        nxr_ao_targs ta; nxr_ao_tplan(&g_nxr_aoc, w, h, g_nxr_ao_t[1].gpuResourceID._impl, g_nxr_ao_h[g_nxr_ao_hi ^ 1].gpuResourceID._impl, g_nxr_ao_h[g_nxr_ao_hi].gpuResourceID._impl, g_nxr_cam_cur.reproj, usable, usable && g_nxr_cam_cur.flags[2] != 0, &ta);
+        nxr_ao_targs ta; nxr_ao_tplan(&g_nxr_aoc, w, h, g_nxr_ao_t[1].gpuResourceID._impl, g_nxr_ao_h[g_nxr_ao_hi ^ 1].gpuResourceID._impl, g_nxr_ao_h[g_nxr_ao_hi].gpuResourceID._impl, g_nxr_cam_cur.reproj, usable, still, &ta);
         __strong id<MTLBuffer> ab; arena_at at = arena_take(sizeof ta, &ab); memcpy(at.cpu, &ta, sizeof ta);
         id<MTL4ComputeCommandEncoder> e = dispatch_enc();
         at_addr(g_ct, at.gpu, 0, "half-resolution history table slot", 0); enc_c_pso(e, pst);
@@ -838,10 +853,23 @@ static uint64_t nxr_gi_run(void) {   // the result's resource ID, 0 when it cann
     uint64_t f = atomic_load(&g_cur_frame);
     if (g_nxr_gi_frame != f) { g_nxr_gi_prev_ok = g_nxr_gi_frame != ~0ull && g_nxr_gi_frame + 1 == f; g_nxr_gi_cur ^= 1; g_nxr_gi_frame = f; }   // the frame's first run: the other of each pair is written
     int cam = g_nxr_cam_at == f && g_nxr_cam_cur.flags[0] != 0, usable = g_nxr_gi_prev_ok && cam && g_nxr_cam_cur.flags[1] != 0;
+    int still = usable && g_nxr_cam_cur.flags[2] != 0;
+    int near_still = still;
+    if (usable && !near_still) {
+        float mr = 0; for (int i = 0; i < 16; i++) { float x = fabsf(g_nxr_cam_cur.reproj[i] - (i % 5 == 0 ? 1.0f : 0.0f)); if (x > mr) mr = x; }
+        if (mr < 1e-4f) near_still = 1;
+    }
+    static uint64_t g_nxr_gi_noise_f; static uint32_t g_nxr_gi_still_n; static uint64_t g_nxr_gi_nf_at = ~0ull;
+    if (g_nxr_gi_nf_at != f) {
+        g_nxr_gi_nf_at = f;
+        if (near_still) {
+            if (g_nxr_gi_still_n < (uint32_t)g_nxr_gic.frames) { g_nxr_gi_still_n++; g_nxr_gi_noise_f = f; }
+        } else { g_nxr_gi_still_n = 0; g_nxr_gi_noise_f = f; }
+    }
     uint64_t t[NXR_GI_TARGETS]; for (int i = 0; i < NXR_GI_TARGETS; i++) t[i] = g_nxr_gi_t[i].gpuResourceID._impl;
     nxr_gi_plan_t plan;
     nxr_gi_plan(&g_nxr_gic, &g_nxr_aoc, fw, fh, w, h, g_nxr_ao_t[0].gpuResourceID._impl, sc.gpuResourceID._impl, gb ? gb.gpuResourceID._impl : 0, t, g_nxr_gi_cur, cam ? (const float (*)[4])g_nxr_cam_cur.wv : NULL, g_nxr_cam_cur.reproj, usable,
-                usable && g_nxr_cam_cur.flags[2] != 0, f, &plan);
+                still, g_nxr_gi_noise_f, &plan);
     for (int i = 0; i < NXR_GI_PASSES; i++) {
         size_t n; const void *args = nxr_gi_plan_at(&plan, i, &n);
         __strong id<MTLBuffer> ab; arena_at at = arena_take(n, &ab); memcpy(at.cpu, args, n);

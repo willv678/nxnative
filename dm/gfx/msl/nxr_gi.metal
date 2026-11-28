@@ -144,6 +144,7 @@ kernel void nxr_gi_temporal(constant T &a [[buffer(0)]], uint2 g [[thread_positi
     ok = q.w > 1e-12; float3 nd = q.xyz / max(q.w, 1e-12);
     p = float3(0.5 + 0.5 * nd.x, 0.5 - 0.5 * nd.y, 0.5 + 0.5 * nd.z); }
   ok = ok && all(p.xy >= 0.0) && all(p.xy <= 1.0) && p.z > 0.0 && p.z <= 1.0;
+  bool zero_vel = a.still != 0u || (ok && length((p.xy - uv) * size) < 0.25);
   // How far the surface's distance changes from one texel to the next, as a fraction of it, the smaller side on each axis so that a silhouette beside the texel does not
   // count: history a texel away from where the point was may differ by that much and still be the same surface (a floor seen at a low angle). From the four beside the
   // texel, or, where only the diagonal ones were read, from those: on a plane the larger of the two diagonals' changes is the sum of the two axes'
@@ -164,11 +165,13 @@ kernel void nxr_gi_temporal(constant T &a [[buffer(0)]], uint2 g [[thread_positi
       float3 acc = float3(0.0); float cnt = 0.0, hs = 0.0;
       for (int i = 0; i < 4; i++) { if (!good[i]) continue; float4 t = a.hist.read(uint2(clamp(int2(b) + off[i], int2(0), hi)), 0); if (!(t.w > 0.0)) continue; acc += t.xyz * wq[i]; cnt += t.w * wq[i]; hs += wq[i]; }
       if (hs > 0.0) { h = acc / hs; n = min(cnt / hs, a.frames); } } }
+  float far = 0.0;
   if (n > 0.0 && kk > 1.5) {
     float3 mean = m1 / kk, dev = sqrt(max(m2 / kk - mean * mean, float3(0.0))), box = max(max(dev * a.gamma, a.floor_k * max(h, mean)), float3(1e-4)), d = h - mean, far3 = abs(d) / box;
-    float far = max(far3.x, max(far3.y, far3.z));
+    far = max(far3.x, max(far3.y, far3.z));
     if (far > 1.0) { h = mean + d / far; n *= 1.0 - a.forget * saturate(far - 1.0); } }
-  float3 o = n > 0.0 ? (have ? mix(h, blur, 1.0 / (n + 1.0)) : h) : blur;   // no rays near this texel this frame: last frame's value as it is
+  float w_new = (zero_vel && n >= a.frames - 0.5 && far <= 1.0) ? min(1.0 / (n + 1.0), 0.025) : 1.0 / (n + 1.0);
+  float3 o = n > 0.0 ? (have ? mix(h, blur, w_new) : h) : blur;   // no rays near this texel this frame: last frame's value as it is
   float cnt = have ? min(n + 1.0, a.frames) : n;
   if (any(isnan(o)) || any(isinf(o))) { o = float3(0.0); cnt = 0.0; }
   a.out.write(float4(o, cnt), g); }

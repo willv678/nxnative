@@ -92,6 +92,7 @@ kernel void nxr_ao_temporal(constant T &a [[buffer(0)]], uint2 g [[thread_positi
     ok = q.w > 1e-12; float3 n = q.xyz / max(q.w, 1e-12);
     p = float3(0.5 + 0.5 * n.x, 0.5 - 0.5 * n.y, 0.5 + 0.5 * n.z); }
   ok = ok && all(p.xy >= 0.0) && all(p.xy <= 1.0) && p.z > 0.0 && p.z <= 1.0;
+  bool zero_vel = a.still != 0u || (ok && length((p.xy - uv) * size) < 0.25);
   float h = c.x, n = 0.0; int2 hi = int2(int(a.w) - 1, int(a.h) - 1);
   // How far the surface's distance changes from one texel to the next here, as a fraction of it: the smaller of the two sides on each axis, so that a silhouette beside the
   // texel does not count. History a texel away from where the point was may differ by that much and still be the same surface (a floor seen at a low angle)
@@ -112,8 +113,9 @@ kernel void nxr_ao_temporal(constant T &a [[buffer(0)]], uint2 g [[thread_positi
   if (n > 0.0) {
     float m1 = 0.0, m2 = 0.0, k = 0.0;
     for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { float2 t = a.cur.read(uint2(clamp(int2(g) + int2(i, j), int2(0), hi)), 0).xy; if (t.y <= 0.0) continue; m1 += t.x; m2 += t.x * t.x; k += 1.0; }
-    float mean = m1 / k, dev = sqrt(max(m2 / k - mean * mean, 0.0)), box = max(dev * a.gamma, 1e-4), d = h - mean, far = abs(d) / box;
-    if (far > 1.0) { h = mean + d / far; n *= 1.0 - a.forget * saturate(far - 1.0); } }
-  float o = n > 0.0 ? mix(h, c.x, 1.0 / (n + 1.0)) : c.x;
+    float mean = m1 / k, dev = sqrt(max(m2 / k - mean * mean, 0.0)), gamma = zero_vel ? max(a.gamma, 2.5) : a.gamma, box = max(dev * gamma, 1e-4), d = h - mean, far = abs(d) / box;
+    if (far > 1.0) { h = mean + d / far; if (!zero_vel) n *= 1.0 - a.forget * saturate(far - 1.0); } }
+  float w_new = (zero_vel && n >= a.frames - 0.5) ? min(1.0 / (n + 1.0), 0.03) : 1.0 / (n + 1.0);
+  float o = n > 0.0 ? mix(h, c.x, w_new) : c.x;
   if (isnan(o) || isinf(o)) { o = c.x; n = 0.0; }
   a.out.write(float4(o, c.y, min(n + 1.0, a.frames), 0), g); }
