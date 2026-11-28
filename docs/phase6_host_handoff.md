@@ -73,9 +73,11 @@ A~p1
 
 `<keys>~p<n>` holds the press for exactly n updates of the game (n rounds of its input reads), lets go, and returns when the game has read it let go. Each `Down~p1` is one trigger and no repeat, whatever the frame rate, `DM_DETCLOCK` or a stall does. Keep n under 12. The log line `DM_CTL: press 0x8000 read in 1 polls (...)` confirms each one; `frame` now also logs the polls so far.
 
-Not explained, and not verified live: why one 0.08 s tap moved three rows (that takes a hold of 17 updates in the game's counters). If `Down~p1` still moves more than one row, the cause is in the menu, not in how long the press is held; please record the log lines of two presses and the shots.
+Why one 0.08 s tap moved three rows there, and not on the fast-travel map: `DM_DETCLOCK`. The guest clock stands still between two presents, and the game's limiter lets an update through at once when no time has passed, so the main thread runs updates back to back through every other present's interval. A 3D scene's update fills the interval (about one update); the Save List's does not (tens). 0.08 s is then a hold of 17 updates or more: a trigger and two repeats. This is read from the game's limiter and the host's clock; the run evidence is the Phase 5 Save List log (main thread 455 ms of CPU a second at 57 presents a second). `~p<n>` is exact under it: one poll is one update however fast they come.
 
-One more thing read from the code and worth a look in a run: the game's limiter wants 16.683 ms per update, and `DM_DETCLOCK=16666667` moves the clock 16.667 ms per present, so the game would run one update per two presents, at half speed. Two `frame` lines a few seconds apart give polls per frame. If it is 0.5, `DM_DETCLOCK=16683400` should give 1.
+To measure it: `frame` twice, a few seconds apart, on the Save List and in a 3D scene; polls per frame is the game's updates per present. Game speed in menus under `DM_DETCLOCK` follows from the same thing (menu animations run fast), which does not matter to a capture but does to anything timed in frames there.
+
+Not explained: frame-counted presses that "did nothing". If `Down~p1` still misbehaves, please keep the log lines of two presses and the shots.
 
 ## Tests
 
@@ -88,17 +90,17 @@ python3 dm/tools/tests/test_docs.py
 | Check | Result |
 |---|---|
 | `dmhost` for `010055D009F78000` | Builds and links, `--check-tables` passes |
-| Compiler warnings | None in the files and lines of this branch or the `nxremix` branches under it. The full build prints 60, all in upstream code (`nvn_mtl.m` 45, `nvn_geometry.inc` 9, `nvn_tess.inc` 3, `nvn_feedback.inc` 2, `hle_sdk16.c` 1), as before |
+| Compiler warnings | None: a full rebuild prints no warning. The 60 it printed before, all in code these branches did not write, are fixed by declarations alone (`nvn_mtl.m`, `nvn_geometry.inc`, `nvn_wline.inc`, `nvn_remix.inc`'s `nxr_grass_bind`, `hle_sdk16.c`) |
 | `t_remix_halfres_ao`, Metal validation on | 51 checks pass |
 | `t_remix_ktx2`, `t_remix_ktx2_mtl`, `t_remix_grass` | 3,831, 682 and 18 checks pass |
 | `dm/host/tests` (`make run`) | All pass; `t_hid` 677 checks (602 before), also under the thread sanitizer |
 | `test_docs`, `test_env_switches`, `test_gfx_tests_makefile`, `test_lint_c`, `test_architecture`, `test_dmsh_abi`, `test_host_msl`, `test_player_env`, `test_nsp_env_checks` | Pass |
-| `test_nsp_chain` | 4 header tests fail, as on `nxremix-gbuf`: the chain pin |
+| `test_nsp_chain` | 4 header tests fail, as on `nxremix-gbuf`, and are left failing on purpose: they check that `dmsh_chain.h` is the chain of this tree, and the branch pins it to the installed app's (`ac039319bdb1`) so that this host loads that app's shader libraries. Unpinning passes them and breaks the host for the installed app |
 | A run of the game; `scripts/regress.py check --games` | Not done: this track launches nothing |
 
 ## Before any of this goes upstream
 
-Reviewed: the diff from `6c3f27a1` (the upstream commit the `nxremix` branches start from; the local `main` branch is 129 commits older) to this branch's head, 29 files.
+Reviewed: the diff from `6c3f27a1` (the upstream commit the `nxremix` branches start from; the local `main` branch is 129 commits older) to this branch's head.
 
 - **Drop the chain pin** (`dm/gfx/nvn/dmsh_chain.h`, `dmsh_abi.h`): it is for the installed app only, and it is what fails `test_nsp_chain` and `t_rop_round`.
 - **Run `scripts/regress.py check --games`.** The input change is the one piece that is not behind a switch: every game's `GetNpadState` goes through it. With one reading place per update it reads as before (the existing 602 `t_hid` checks are unchanged); games that read from several call sites per update now see a latched tap at each of them.
