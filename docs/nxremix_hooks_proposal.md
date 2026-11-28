@@ -28,6 +28,8 @@ So: anisotropy is not rebuilt, and the two hooks below are new.
 | `DM_HALF_RES_AO_FS=<key>[,<key>...]` | With `DM_HALF_RES_AO`: the fragment shaders that read slot 5; the occlusion is computed only before the passes they draw in |
 | `DM_HALF_RES_AO_TUNE=<name>=<value>[,...]` | With `DM_HALF_RES_AO`: the field of view, radius, steps and blur ([Settings](#settings-dm_half_res_ao_tune)) |
 | `DM_HALF_RES_TEMPORAL=1` | With `DM_HALF_RES_AO=1` and `DM_CAMERA_BLOCK=1`: that occlusion accumulated over frames; slot 5 holds the accumulated result, slot 6 last frame's ([below](#history-for-the-half-size-pass-dm_half_res_temporal)) |
+| `DM_HALF_RES_SSGI=1` | With `DM_HALF_RES_AO=1` and `DM_CAMERA_BLOCK=1`: one bounce of indirect light gathered from the frame's lit scene at the same half size, accumulated over frames, in fragment texture slot 7 ([below](#half-resolution-bounce-dm_half_res_ssgi)) |
+| `DM_HALF_RES_SSGI_TUNE=<name>=<value>[,...]` | With `DM_HALF_RES_SSGI`: the rays, the sources and the history ([Settings](#settings-dm_half_res_ssgi_tune)) |
 | `DM_CAMERA_BLOCK=1` | With `DM_EXPOSE_SCENE_DEPTH=1` and a table: a 160-byte camera block (reprojection to last frame, view rows, eye) in fragment buffer 26 ([below](#the-camera-block-dm_camera_block)) |
 | `DM_CAMERA_BLOCK_TABLE=<file>` | With `DM_CAMERA_BLOCK`: where the game keeps its world-to-clip matrix. Default `camera_uniforms.tsv` in `DM_TEX_OVERRIDE_DIR` |
 | `DM_CAMERA_BLOCK_CUT=<units>[,<degrees>]` | With `DM_CAMERA_BLOCK`: the move in one frame past which history is not usable (300, 25) |
@@ -38,6 +40,7 @@ So: anisotropy is not rebuilt, and the two hooks below are new.
 
 | `DM_SHELL_GRASS=1` | With `DM_TEX_OVERRIDE_DIR` and its `grass.tsv`: a G-buffer draw that binds a texture the file names is drawn again as shells, each a few pixels further up the screen, with the layer's constants in fragment buffer 27 ([Shell grass](#shell-grass); branch `nxremix-grass`) |
 | `DM_SHELL_GRASS_LAYERS=<n>` | With `DM_SHELL_GRASS`: the shells after each grass draw, 1 to 32 (default 10) |
+| `DM_SHELL_GRASS_CULL=1` | With `DM_SHELL_GRASS`, `DM_CAMERA_BLOCK` and a `lod` row in `grass.tsv`: fewer shells for a grass draw that is far away, none past the far distance ([below](#fewer-shells-far-away-dm_shell_grass_cull)) |
 | `DM_APP_POOL_MB=<MB>` | An application pool of that size instead of the profile's `app_pool`, for a run patched to render above the console's resolution ([below](#application-pool-for-a-higher-render-resolution)). Not a graphics hook: `hle_svc.c` |
 
 All of them are read once at start (the graphics ones when the Metal device is made). Setting them later through `DM_CTL`'s `env` does nothing.
@@ -54,7 +57,8 @@ The translated shaders read every texture through their argument block (a buffer
 | 3 | `NXR_SLOT_ROUGH` | The roughness map of the draw's override, or 1x1 RGBA8 (255, 255, 255, 0) | `texture2d<float> nxr_rough [[texture(3)]]` |
 | 4 | `NXR_SLOT_SCENE_GBUF` | Only with `DM_EXPOSE_SCENE_GBUF`: that colour attachment of the scene depth's pass, or 1x1 RGBA8 (0, 0, 0, 0). With `DM_HALF_RES_AO` alone the slot exists and holds that stand-in | `texture2d<float> nxr_scene_gbuf [[texture(4)]]` |
 | 5 | `NXR_SLOT_HALF_AO` | Only with `DM_HALF_RES_AO`: the half-size occlusion, `RG16Float` (R visibility, 1 open; G the texel's depth key), or 1x1 `RG16Float` (1, 0) | `texture2d<float> nxr_half_ao [[texture(5)]]` |
-| 6 | `NXR_SLOT_HALF_PREV` | Only with `DM_HALF_RES_TEMPORAL`: last frame's accumulated occlusion, `RGBA16Float` (R visibility, G last frame's depth key, B frames accumulated), or 1x1 `RGBA16Float` (1, 0, 0, 0). With it slot 5 is `RGBA16Float` too, with the frames accumulated in B | `texture2d<float> nxr_half_prev [[texture(6)]]` |
+| 6 | `NXR_SLOT_HALF_PREV` | Only with `DM_HALF_RES_TEMPORAL`: last frame's accumulated occlusion, `RGBA16Float` (R visibility, G last frame's depth key, B frames accumulated), or 1x1 `RGBA16Float` (1, 0, 0, 0). With it slot 5 is `RGBA16Float` too, with the frames accumulated in B. With `DM_HALF_RES_SSGI` alone the slot exists and holds that stand-in | `texture2d<float> nxr_half_prev [[texture(6)]]` |
+| 7 | `NXR_SLOT_HALF_GI` | Only with `DM_HALF_RES_SSGI`: the half-size bounce, `RGBA16Float` (RGB the gathered radiance, A the frames accumulated, 0 on the far plane), or 1x1 `RGBA16Float` (0, 0, 0, 0) | `texture2d<float> nxr_half_gi [[texture(7)]]` |
 
 One fragment buffer beside the textures (27 is the grass block, below):
 
@@ -64,7 +68,7 @@ One fragment buffer beside the textures (27 is the grass block, below):
 
 Rules for a shader that uses them:
 
-- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on. Index 4 exists only on a host started with `DM_EXPOSE_SCENE_GBUF` (and `DM_EXPOSE_SCENE_DEPTH=1`): a shader that declares `[[texture(4)]]` must run only there, or on a host started with `DM_HALF_RES_AO`. Index 5 exists only on a host started with `DM_HALF_RES_AO=1` (and `DM_EXPOSE_SCENE_DEPTH=1`), which makes the table six slots wide: a shader that declares `[[texture(5)]]` must run only there. Index 6 exists only with `DM_HALF_RES_TEMPORAL=1` (seven slots), and fragment buffer 26 is bound only with `DM_CAMERA_BLOCK=1`: a shader that declares either must run only on a host started with that switch.
+- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on. Index 4 exists only on a host started with `DM_EXPOSE_SCENE_GBUF` (and `DM_EXPOSE_SCENE_DEPTH=1`): a shader that declares `[[texture(4)]]` must run only there, or on a host started with `DM_HALF_RES_AO`. Index 5 exists only on a host started with `DM_HALF_RES_AO=1` (and `DM_EXPOSE_SCENE_DEPTH=1`), which makes the table six slots wide: a shader that declares `[[texture(5)]]` must run only there. Index 6 exists only with `DM_HALF_RES_TEMPORAL=1` (seven slots) or `DM_HALF_RES_SSGI=1`, index 7 only with `DM_HALF_RES_SSGI=1` (eight slots), and fragment buffer 26 is bound only with `DM_CAMERA_BLOCK=1`: a shader that declares one of them must run only on a host started with that switch.
 - No sampler slot is reserved. Declare the sampler in the shader: `constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);`.
 - A slot always holds a texture. `get_width() > 1` tells a real one from the stand-in; the two colour stand-ins also have alpha 0.
 - Vertex, compute and mesh stages get nothing.
@@ -232,6 +236,15 @@ f54830a75e07e14a    ps     0              96           vEye
 
 `mW2P` rows of vertex shaders are what the block is made of. `mP2W` (the game's own inverse) and `vEye` rows of fragment shaders are not used for it: the shaders that have them draw after the half-size pass has run, and the inverse the host forms in double is the better one. Where such a shader draws later in the frame the host reads them and logs, for the first six, how far the game's eye is from the derived one and how far `mW2P * mP2W` is from the identity (`DM_CAMERA_BLOCK check ...`): a wrong offset in the table shows there at once. A line that is not a row gets one red line with its number; with no `mW2P` row the switch is off.
 
+Three more kinds of row, of vertex shaders, are read only by [`DM_SHELL_GRASS_CULL`](#fewer-shells-far-away-dm_shell_grass_cull):
+
+```
+# shader key        stage  location or block  byte offset  what
+00a49b8c9ac64535    vs     1                  0            aPos     # vertex attribute 1 is the position, in local space
+00a49b8c9ac64535    vs     0                  128          mL2W     # its local-to-world matrix: 48 bytes, three rows of a 3x4
+015a0f937d383bd3    vs     3                  0            aPosW    # vertex attribute 3 is the position, in world space already
+```
+
 The game's values stay in the recipe's file, not in the host: the host knows the form of the table and of a perspective matrix, nothing of Three Houses.
 
 ### What was checked
@@ -261,6 +274,95 @@ Slot 5 then holds this frame's accumulated result: R the visibility and G this f
 Checked, all with Metal validation on ([the table below](#what-is-and-is-not-checked)): the kernel alone on a ground under a drifting camera with a noisy signal fixed to the ground, where 14 frames leave 12% of one frame's noise and the same frames with no reprojection are six times further off; depth changes and cuts restart it; and in the host itself, on frames with draws.
 
 Not done: the general kernel hook of the spec (`DM_NXR_HALF_KERNEL`, a kernel of the recipe's own with the G-buffer normal and the lit scene as inputs). The history here is the host's own occlusion's. Last frame's full-size depth is not kept either: slot 6's G channel is last frame's depth at the half size, which is what a half-size history is tested against.
+
+## Half-resolution bounce: DM_HALF_RES_SSGI
+
+`DM_HALF_RES_SSGI=1`, with `DM_HALF_RES_AO=1` and `DM_CAMERA_BLOCK=1` (without either it is ignored with one log line; `DM_HALF_RES_TEMPORAL` need not be on). Off by default: nothing is allocated, the kernels are not loaded, the fragment argument table keeps its slots.
+
+Why: one bounce of indirect light gathered in the composite (nx-remix's `ssgi_bounce.metal`) was estimated there at 4 to 6 ms at 3840x2160, a whole tier of the frame budget; the same rays for every pixel measure 4.5 to 4.9 ms here. The half-size pass, the history and the camera block it needs already exist in the host.
+
+### The two dispatches
+
+Right after the occlusion's dispatches, over the same half-size grid and the occlusion's key target, two more (`dm/gfx/msl/nxr_gi.metal`, constants and targets in `dm/gfx/nvn/nvn_remix_gi.h`):
+
+| Dispatch | Reads | Writes |
+|---|---|---|
+| `nxr_gi_trace` | The key, the lit scene, the G-buffer normal | The rays' mean radiance, `RGBA16Float` (A the key); the key again, `R16Float`, kept for the next frame |
+| `nxr_gi_temporal` | The rays' 3x3, last frame's key, last frame's result | The result, `RGBA16Float`: RGB accumulated, A the frames accumulated |
+
+- **The rays.** As `ssgi_bounce.metal`: for each ray a direction drawn with density cos / pi about the normal, marched in view space over the key in `steps` (4) quadratic steps up to `reach` (0.6) of the pixel's own distance, one bisection of the step that crosses; the scene point there is a hit if it lies within `cone` (0.9) of the ray, and brings the lit scene's colour there times `exposure`, gated by a source threshold on luminance (`src` 0.30 to `srcfull` 0.75), the end of the reach, the picture's edge and, with G-buffer normals, by facing the receiver. A miss counts as 0 in the mean. View space is the occlusion's: distance 1 / (key + `zoff`) up to a constant, so only `DM_HALF_RES_AO_TUNE`'s `fov` is needed.
+- **Half the texels a frame.** With `checker` (the default) the `rays` (2) rays are marched for the texels with (x + y + frame) even, the other half the next frame; the dispatch's grid is half as wide, so no thread idles. `checker=0` marches them for every texel, at about twice the rays' cost.
+- **The blur is in the history's dispatch.** This frame's value for a texel is the mean of the rays in its 3x3 (itself and its four diagonal neighbours, or the four beside it for a texel with none of its own), each counting by how close its distance is to the texel's and not at all past 1 / `sharp` (33) of it. That goes into the history; the history itself is never blurred again.
+- **The history.** As `DM_HALF_RES_TEMPORAL`'s: the texel's surface point is taken to last frame's screen by the camera block's `reproj`, last frame's result is read there where last frame's key says it was that surface (`depthtol` 3%, widened by the surface's slope), pulled into mean +- `gamma` (1.5) deviations of this frame's 3x3, and averaged in over up to `frames` (16). One difference: the box is never narrower than `floor` (0.9) of the larger of the two values. A few texels' rays that all missed say little about a bounce that one ray in ten finds, and without the floor they pull a good history towards 0 each time (measured under the drifting camera of the test: a mean error of 0.117 with `floor=0` against 0.053). With it only a history several times off is pulled, which is what a source that is gone looks like: half of such a bounce is left after 4 frames (0.78 by averaging alone), under 2% after 24.
+
+Five private targets of the half size: the rays, and the result and the kept key twice each, written in turn. The frame's first run swaps them; a frame restarts at one frame, everywhere, on the first frame, after a frame with no run, at another size, with no camera, or on a cut.
+
+### What it reads
+
+| Input | Where the host takes it | With none |
+|---|---|---|
+| The lit scene | Colour attachment 0 of the latest pass of the frame that has ended, was opened after the scene depth was known, has fewer colour targets than the scene depth's pass, is as large as the scene depth and has a float format (`RGBA16Float`, `RG11B10Float`, `RGB9E5Float`, `RGBA32Float`). The pass that is opening is never taken | No run: slot 7 keeps its stand-in |
+| The normal | Slot 4's target (`DM_EXPOSE_SCENE_GBUF`), a world normal in the encoding `normal` names (`1` octahedral in xy, Three Houses'; `2` xyz * 2 - 1), taken to view space by the camera block's rows | Rebuilt from the key, as the occlusion's (also in a frame with no camera, and with `normal=0`) |
+| Where a point was | The camera block's `reproj` | No history that frame |
+
+**The lit scene's rule is inferred, not seen.** The host does not know which texture the composite reads as its scene (`smplScene` in Three Houses), so it takes the frame's last full-size float target that is not a G-buffer. A bloom chain is smaller, an 8-bit target is not lit colour before tone mapping; a full-size float target drawn after the lit scene and before the composite would be taken in its place. The log names the texture the first times one is taken (`DM_HALF_RES_SSGI: the lit scene is 3840x2160 Metal format 115 ...`): its size, format and pass number against a `DM_NVN_PASSDUMP` of the frame say whether it is the right one. A game whose lit scene is 8-bit gets none.
+
+It runs where the occlusion runs. With `DM_HALF_RES_AO_FS` naming the composite's fragment shader that is once a frame, right before the composite's pass: the lit scene is then complete. Without it the bounce is gathered before every pass that may read it, again each time the lit scene was drawn into since, which in a frame with several lighting passes is several times: set `DM_HALF_RES_AO_FS`.
+
+### Adding it in a fragment shader
+
+`dm/gfx/nvn/nvn_remix_gi.metal`, taken in as the other modules:
+
+```
+// on the entry point
+texture2d<float> nxr_half_gi [[texture(7)]]
+// where the lit colour is known, before tone mapping
+hdr += albedo * nxr_half_gi_read(nxr_half_gi, gl_FragCoord.xy);
+```
+
+One bilinear tap (`gl_FragCoord` is the `[[position]]` input of a pass as large as the scene depth). RGB is the mean radiance the rays found, in the lit scene's units times `exposure`: the mean over that density is the Lambert integral over pi, so `albedo * RGB` is what a surface of that albedo reflects of it, per channel never more than `albedo` times the brightest radiance a ray found. Whatever else the recipe's module does on the receiver's side (its albedo guess from the pixel's hue, the fade on bright receivers, the sky gate, the cap, the debug view) stays in the shader: `nxr_ssgi_apply(hdr, nxr_half_gi_read(...), z, sky)` of `ssgi_bounce.metal` takes the gathered value as it is. The stand-in reads as no bounce (`nxr_half_gi_has`).
+
+The host reads the scene's own values. The recipe's module multiplies the scene by the composite's adapted exposure before the source threshold; the host does not know that number, so `exposure` is a constant of the run and the thresholds are in the lit scene's units times it. Unknown in the game: the first run shows whether the defaults find the sunlit ground.
+
+### Settings: DM_HALF_RES_SSGI_TUNE
+
+`DM_HALF_RES_SSGI_TUNE=rays=3,exposure=0.5,...`: names and values separated by commas or blanks. A name the host does not know, or a value out of range, gets one red line and is left out.
+
+| Name | Default | What |
+|---|---|---|
+| `rays`, `steps` | 2, 4 | Rays a texel (1 to 8) and steps a ray (1 to 16) |
+| `checker` | 1 | Rays for half the texels a frame; 0: for every texel |
+| `reach`, `cone`, `bias` | 0.6, 0.9, 0.004 | A ray's length as a fraction of the pixel's distance; the cosine a hit lies within of its ray; how far off the surface a ray starts |
+| `exposure` | 1 | What the lit scene is multiplied by |
+| `src`, `srcfull`, `clamp` | 0.30, 0.75, 3 | The luminance at which a surface begins to be a source and is one fully; the most one ray brings |
+| `edge` | 0.04 | The uv margin a hit fades over at the picture's edge |
+| `zoff`, `kmin` | 0, 0 | Added to the key before 1 / key (Three Houses: 0.0001667, its projection's far plane); no bounce at keys at or under `kmin` |
+| `normal` | 1 | The G-buffer normal's encoding: 1 octahedral in xy, 2 xyz * 2 - 1, 0 not used |
+| `sharp` | 33 | A neighbour counts in the 3x3 within 1 / 33 of the distance |
+| `frames`, `gamma`, `depthtol`, `forget`, `floor` | 16, 1.5, 0.03, 0.5, 0.9 | The history: its length, the box's half-width in deviations, the depth tolerance, the share of a history's frames dropped when the box moved it a whole width, the least half-width as a fraction of the value |
+
+### The bounce: what was checked, and what a run has to show
+
+Checked with Metal validation on ([the table below](#what-is-and-is-not-checked)): the kernels with the host's constants and targets (`t_remix_halfres_ssgi`), and the host itself on synthetic frames (`t_remix_ao_host ssgi`).
+
+GPU time on this M2 Pro, median of 11, four repeats a command buffer, in a run where `DM_HALF_RES_AO`'s four dispatches measured their known idle time beside it:
+
+| Render size | Rays | Blur and history | The composite's read | In all | The same rays for every pixel at full size | `DM_HALF_RES_AO`'s four dispatches |
+|---|---|---|---|---|---|---|
+| 2560x1440 | 0.22 to 0.25 ms | 0.21 ms | 0.06 ms | 0.49 to 0.52 ms | 1.6 to 1.8 ms | 0.64 to 0.66 ms |
+| 3200x1800 | 0.36 to 0.42 ms | 0.34 ms | 0.10 ms | 0.80 to 0.86 ms | 2.8 to 3.2 ms | 1.02 to 1.09 ms |
+| 3840x2160 | 0.59 to 0.67 ms | 0.48 ms | 0.17 to 0.19 ms | 1.26 to 1.33 ms | 4.5 to 4.9 ms | 1.56 to 1.59 ms |
+
+The lower figure is a floor and a wall with a sunlit floor, the higher one a frame in which every ray that stays in the picture ends in a hit. Synthetic depth and colour; the game's frame has not been timed. With another process drawing the same test reads two to three times these (the occlusion's four dispatches then read 3 ms and more), which is why it prints them beside each other and holds the 1.5 ms budget only when they read under 1.75 ms.
+
+What a run has to show first:
+
+- The `DM_HALF_RES_SSGI: the lit scene is ...` line names the composite's scene texture.
+- `run #10` and `run #100` are 9 and 90 frames after `run #1` (one run a frame, with `DM_HALF_RES_AO_FS` set).
+- With the recipe's `NXR_SSGI_DEBUG`-style view of slot 7 alone: a warm band at the foot of shaded walls beside sunlit ground and nothing on the ground itself. A frame that glows all over: raise `src`. Nothing at all: lower `src`, or raise `exposure`.
+- Grain that does not settle, or trails behind a character: `checker=0`, then `floor` and `gamma`.
+
+Not done: the bounce reads this frame's lit scene, not last frame's reprojected, so it has no second bounce; the receiver's albedo is still the shader's guess; nothing moves on its own in the history (characters rely on the depth test and the clamp, as in `DM_HALF_RES_TEMPORAL`).
 
 ## DM_CTL presses held in polls
 
@@ -507,6 +609,7 @@ stand    0.1        # how much of a shell's move its depth stays in front of its
 targets  3          # the fewest colour targets of a pass whose draws get shells
 flip     0          # 1: shells move down the target (a scene drawn upside down)
 fs       00d7aca292898f19    # a fragment shader that calls nxr_grass (a key or its beginning); up to 512 rows
+lod      1200 2500 0.55 0.60 # DM_SHELL_GRASS_CULL: where the fragment shader's blades fade and end (no default: no row, no cut)
 ```
 
 The values shown are the defaults; only the hash rows are needed. `height` and `density` are in the texture's own units because that is all the fragment shader can measure: a texture that tiles every 4 m with `height 0.03` has 12 cm blades. A row the host does not know gets a red line. With `DM_SHELL_GRASS=1` and no `DM_TEX_OVERRIDE_DIR`, no readable `grass.tsv`, or no hash row in it, one red line says so and nothing is drawn twice.
@@ -531,6 +634,30 @@ The weight (0 to 1, branch `nxremix-grass2`) is how much of the surface is grass
 
 The same rule as for the texture slots: such a shader must run only on a host started with at least one of `DM_EXPOSE_SCENE_DEPTH`, `DM_TEX_DUMP_DIR`, `DM_TEX_OVERRIDE_DIR`. Any of them makes the host bind the `mode` 0 constants at buffer 27 from the first render pass on, `DM_SHELL_GRASS` or not. With none, buffer 27 is not bound.
 
+### Fewer shells far away: DM_SHELL_GRASS_CULL
+
+`DM_SHELL_GRASS_CULL=1`, with `DM_SHELL_GRASS=1`, `DM_CAMERA_BLOCK=1` (for its table) and a `lod` row in `grass.tsv`. Off by default: one untaken branch in a grass draw, nothing read.
+
+A fragment module that fades its blades with distance (nx-remix's `foliage_v2.metal`: shorter from 12 m, none from 25 m, by `1 / gl_FragCoord.w`) discards every fragment of a far draw's upper shells, and of all its shells past the far distance, after the host has rasterized them. With the switch the host skips those shells:
+
+```
+lod  1200 2500 0.55 0.60     # grass.tsv: <near> <far> [<keep> [<slope>]], view depths in the game's world units
+```
+
+- A draw whose nearest view depth is `<far>` or more gets no shells (the draw itself is drawn as before, with its constants).
+- Nearer, it gets the shells whose lower move is under `reach * (keep + slope * nk)` pixels, `nk = 1 - smoothstep(near, far, depth)` at the draw's nearest depth. `keep 1`, `slope 0` (the default) is no such rule: every shell up to `<far>`.
+- The shells kept are the first ones, with the constants they had (`layer` is still their number over the whole count): only the loop is shorter.
+
+The rule is the module's own, applied at the draw's nearest point, where it keeps the most: `foliage_v2.metal` discards a shell fragment where `shift_lo >= len * (tall + 0.15)`, with `len <= reach` and `tall <= 0.40 + 0.60 * nk`, which is the row above in centimetres. A shell that is empty there is empty at every fragment of the draw, so what is skipped is what the module would have discarded, as long as the row says what the module does; the host rounds towards drawing. `t_remix_grass` draws both and compares the pictures byte for byte.
+
+**The draw's nearest view depth** is the least clip w of the box around the vertices it reads, under its own matrices (clip w is the view depth of a perspective camera, the distance the module tests). The host takes them through [the camera table](#the-table): the `aPos` (or `aPosW`) row of the draw's vertex shader says which attribute is the position, its `mL2W` row where the local-to-world matrix is, its `mW2P` row where the camera's is. The box is taken once per mesh and kept, with three of its vertices hashed each draw to notice another mesh in the same place.
+
+Every doubt keeps all the shells, and the log says why the first time each is met (`DM_SHELL_GRASS_CULL: a grass draw is not measured and keeps every shell: ...`): no position row for the vertex shader, an instanced or indirect draw, a position that is not three 32-bit or 16-bit floats in a per-vertex stream, vertices or indices with a write pending.
+
+What this means for Three Houses, from the recipe's reflection of its 67 world G-buffer vertex shaders (read offline): the position attribute is at location 1 or 3; 25 shaders have one `mL2W` at byte 128, and rows for those can be written as they are. 21 have an `mL2W` array of 128 matrices picked per vertex (`ktglBlendindices0`): they have no single matrix, must get no `aPos` row, and their draws keep every shell. The other 21 have no `mL2W`: whether their positions are in world space (`aPosW`) is for a constant-buffer dump to say. Which of the three the lawns draw with is not known.
+
+Not seen in a run. A lawn that is one mesh from the camera's feet to the horizon has its nearest point at the feet and loses nothing: the switch pays where the grass is in several draws. The log's `draw #N with fewer shells (...): nearest view depth 1985.2, 9 of 10 shells drawn; ... shells not drawn in this run, ... draws measured` lines give the share.
+
 ### What to look for in a run
 
 - **The log.** `DM_SHELL_GRASS: N shells for the G-buffer draws … that bind one of 4 textures of …/grass.tsv` at start; `DM_SHELL_GRASS: texture <hash> is in use` once per tagged texture the game fills; `DM_SHELL_GRASS: draw #1 with shells (frame, pass, fragment shader <key>): 10 shells up to 65 pixels` at the 1st, 2nd, 4th, 8th such draw and so on, which also gives the fragment shader keys for the `fs` rows. `DM_NVN_PASSDUMP` shows the shells as further draws of the pass.
@@ -552,6 +679,7 @@ Open:
 - Not run in a game. The up direction (`flip`), the default `height` and `density`, and whether the edited shaders' `_bx` / `_bf` variants keep the `buffer(27)` argument are for the first run to show.
 - A draw whose shell opens a new pass (the host splits a pass after 256 draws) gets its constants copied again for that pass; a shell in a new submission was not considered further.
 - Occlusion queries count a shell's samples as the draw's.
+- `DM_SHELL_GRASS_CULL` has not met a game's vertex data: [above](#fewer-shells-far-away-dm_shell_grass_cull).
 
 ## Boundaries touched
 
@@ -570,7 +698,11 @@ Open:
 | `nvn_remix.inc` `nxr_bind`, `nxr_override`, `nxr_pass_open`; `hle_nvn.c` `dm_gfx_quit_begin` | Override coverage counts, the `ovrstats` request and the exit line | Not reached without `DM_TEX_OVERRIDE_DIR` |
 | `nvn_mtl.m` `rp_end_at` | `nxr_pass_end()`: whether the ending pass wrote the scene depth | One untaken branch on `g_nxr_any` |
 | `NvPkg`, `NvShader` | One `uint8_t` upload count; two `uint64_t` map resource IDs | Unused fields |
-| `g_red_once` | 179 to 181 (two new red lines) | Unused entries |
+| `g_red_once` | 179 to 181 (two new red lines); 185 to 190 on `worktree-nxremix-p6-host` (one new red line, key 185) | Unused entries |
+| `nvn_remix.inc` `nxr_pass_open`, `nxr_ao_pass`, `nxr_ao_draw` | `DM_HALF_RES_SSGI`: the pass's colour target noted as a lit scene to be, the bounce gathered after the occlusion (`nxr_gi_run`), slot 7 set; a named shader's draw also asks for a run while the lit scene changed | Not reached without `DM_HALF_RES_AO`; one untaken branch on `g_nxr_gi_on` each with it |
+| `nvn_remix.inc` `nxr_grass_bind`, `nxr_grass_draw` | `DM_SHELL_GRASS_CULL`: the draw's nearest view depth measured (`nxr_grass_cull`), the shell loop cut to the shells kept | Not reached without `DM_SHELL_GRASS`; one untaken branch on `g_nxr_gcull` with it |
+| `NvShader` | The camera table's rows of a shader: six kinds instead of three | Unused fields |
+| `dm/gfx/msl/nxr_gi.metal`, `dm/gfx/nvn/nvn_remix_gi.h`, `nvn_remix_gi.metal` | New: the bounce's kernels (compiled into the host's shader library as the others), its settings and constants, the fragment side | Not loaded |
 | `dm/host/hle_svc.c` `APP_POOL`, `RESERVE` | Functions of `DM_APP_POOL_MB` instead of the profile's constants | The profile's values: `app_pool()` returns `DM_GAME_APP_POOL`, and `RESERVE` adds 0 |
 | `dm/host/tests/t_heap_size.c` | The switch's rule, and a larger pool applied in a child process | Tests only |
 | `dm/gfx/nvn/nvn_remix_ktx2.h` | New: formats, parser, texture, and the content hash (`nxr_xxh64`, `nxr_hash_rows`, `nxr_level0_to_buffer`) | Not called |
@@ -663,7 +795,7 @@ Suggested first checks, in order:
 The override reader's tests need no game and can be run against any folder of the asset factory's output:
 
 ```
-make -C dm/gfx/tests GAME=010055D009F78000 check_t_remix_ktx2 check_t_remix_ktx2_mtl check_t_remix_halfres_ao check_t_remix_ao_host
+make -C dm/gfx/tests GAME=010055D009F78000 check_t_remix_ktx2 check_t_remix_ktx2_mtl check_t_remix_halfres_ao check_t_remix_halfres_ssgi check_t_remix_ao_host
 dm/gfx/tests/t_remix_ktx2 <folder of .ktx2 files>
 ```
 
@@ -699,6 +831,11 @@ cd dm/gfx/tests && ./t_remix_grass /tmp/grass.png
 | Camera block and history: `t_remix_halfres_ao` (85 checks in all, Metal validation on) | `t_camera` and `t_temporal`, as the two sections above give them: reprojection within 0.0004 pixel at 3840x2160 of the held matrix and 0.086 of the exact camera, 0.46 in single precision; the 160 bytes as Metal lays them out; history targets exactly half at five sizes, none made when unset; 14 frames of a drifting camera leave 0.0088 mean error against 0.0749 for one frame and 0.0534 with no reprojection; counts go up one a frame to 16 up to the horizon; a depth change or a cut restarts them |
 | Camera block and history in the host: `t_remix_ao_host temporal` (Metal validation on, Apple M2 Pro) | Passes, 20 checks. `nvn_mtl.m` itself with the four switches on, on eleven synthetic frames with draws: the matrix is read at byte 16 of the scene draw's uniform block; fragment buffer 26 holds, byte for byte, the block `nxr_cam_block` makes of each frame's matrix and the last, in another ring slot each frame; a draw's fragment shader reads its flags and the two textures; the history targets are written in turn and the frames accumulated go 1 to 6 while the camera drifts and stands still; a cut, another scene depth size (targets made again at 161x91) and a frame with no camera each restart it; a frame with no named draw has zeros in buffer 26; the table's `vEye` and `mP2W` rows are read and logged |
 | Half-resolution occlusion: GPU time, `t_remix_halfres_ao`, 3840x2160, median of 9, four repeats a command buffer | Occlusion at full size 5.1 ms (6.4 ms with the blur); at half size the key, occlusion and blur 1.6 ms, the full-size read 0.4 ms: 2.0 ms in all, 2.6 times faster than the full-size occlusion alone, on an idle GPU; with another process drawing, 8.4 ms against 4.3 ms (2.0 times). A synthetic depth (a floor, a wall, relief); the game's frame has not been timed |
+| Half-resolution bounce: `t_remix_halfres_ssgi` (Metal validation on, Apple M2 Pro) | Passes, 63 checks. Unset is off, reads nothing else, allocates nothing and leaves the slot count; five targets exactly half at 1920x1080, 2560x1440, 3200x1800, 3840x2160 and 1281x721, made one after the other and run for two frames each, every texel finite, the sky's 0, the kept key the depth's. Energy: no texel gathers more than the brightest radiance in the scene, a channel at a time, through the history and the full-size read as well; the mean gathered is under the scene's mean; half the light gives half the bounce in every texel; a scene under the source threshold bounces exactly nothing; the wall's foot beside a sunlit floor takes the floor's colour and the floor none. The checkerboard marches rays for exactly the frame's half, leaves no texel of a surface without a result and gives the same mean as rays for every texel. A scene with NaN, infinity, negative and 60000 patches, a depth with 0, 1, 1e-30 and NaN texels, a G-buffer with zeros and NaN, a reprojection with NaN: no texel of any target or of the read is NaN, infinite or negative. Under a camera drifting 6 half-size texels a frame, against 64 frames' rays: mean error 0.309 for one frame's rays, 0.144 for one frame of the checkerboard blurred, 0.053 accumulated over 16 frames (0.029 with `checker=0`); with no reprojection at 30 texels a frame 0.066 against 0.048. G-buffer normals through the camera block's rows gather what depth-rebuilt normals do. The sun gone: 0.50 of the bounce left after 4 frames, 0.78 with the clamp off, 0.017 after 24. One bilinear tap reads texel (i, j) exactly at pixel (2i, 2j); the stand-in reads as none |
+| Half-resolution bounce in the host: `t_remix_ao_host ssgi` (Metal validation on, Apple M2 Pro) | Passes, 24 checks. `nvn_mtl.m` itself with the switches on, on twelve synthetic frames with draws: the lit scene taken is the `RGBA16Float` target of the pass between the scene's and the reader's, not a quarter-size float target or an 8-bit one drawn after it; one run a frame, after the occlusion's, when the reader's pass opens; five targets of half the depth's size; slot 7 holds the result and a draw's fragment shader samples it there; the result and the kept key are written in turn and the frames accumulated go 1 to 6 under a drifting camera; a frame with no lit pass has no run and the stand-in; a missed frame, another size and a frame with no camera restart the history; with `DM_HALF_RES_AO_FS` a named shader's draw asks for a run only while the lit scene changed. The scene is a flat wall, so the bounce itself is 0: its arithmetic is the row above's |
+| Half-resolution bounce: GPU time, `t_remix_halfres_ssgi` | [The table above](#the-bounce-what-was-checked-and-what-a-run-has-to-show): 1.26 to 1.33 ms at 3840x2160 with the composite's read, on an idle GPU; not timed in the game |
+| Fewer grass shells: `t_remix_grass` (35 checks, Metal validation on) | The 17 new ones. The rule: all shells up to the near distance and for a draw that reaches behind the camera, a count that only falls with the distance, none from the far distance, all with no rule or an unknown distance. The box around a draw's vertices from 32-bit and 16-bit float positions, with 16-bit and 32-bit indices, a base vertex and a restart index, and none for a vertex outside the stream or a position that is not finite; its least clip w is its nearest corner's and no more than any vertex's, the same through a local-to-world matrix. The pictures: under a fragment shader that fades its blades by the same rule, seven strips of ground from 2 to 10.6 units away get 10, 10, 10, 10, 8, 7 and 0 shells, and each is byte for byte the picture with all 10; half the shells the rule keeps is another picture at all six distances that keep any |
+| Fewer grass shells in the host: `t_remix_ao_host grass` (Metal validation on, Apple M2 Pro) | Passes, 15 checks. `nvn_mtl.m` itself with `DM_SHELL_GRASS` and `DM_SHELL_GRASS_CULL`, on draws with a position stream, a uniform block and a tagged fragment shader, through `draw_`: 10 shells drawn for a triangle 6 m away, 9 at 20 m, 7 at 23 m, none at 26 m, 10 again back at 6 m; the same from world-space positions, with 16-bit indices and from 16-bit float positions; an instanced draw, a vertex shader with no position row and a two-float position are not measured and keep all 10; with the switch off the draw 26 m away gets all 10 and nothing is measured. The fragment shader is not a grass module (the tag is set by hand): what is counted is the host's loop, not blades |
 | Rounds of reads and `~p<n>`: `t_hid` | Passes, 682 checks (602 before), also under the thread sanitizer (`t_hid_tsan`). `t_detclock_model`: the game's limiter and `DM_DETCLOCK`'s clock as a model, a light menu making three moves or more of a 0.08 s press, a 3D scene one, `~p1` one in both. A tap between two updates is read by both reading places of the next update and by neither after; one between an update's two reads is one press of two updates; one reading place reads as before; `~p1` forty times is forty triggers and no repeat in KTGL's counters over 80 updates with no frame presented; `~p3` is one press, `~p20` a trigger and two repeats; a frame-counted press whose frame no update read in reaches the buttons |
 | The Save List with this host | Not run. This track does not launch the game |
 | Shell grass: the host (`nxremix-grass`) | Builds and links, `--check-tables` passes, no warning on its lines. Not run in a game: no draw has been repeated by this code outside the test below, which draws with the same constants and moves but through the plain Metal API, not through `draw_` |

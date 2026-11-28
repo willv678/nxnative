@@ -11,7 +11,7 @@ make -C dm/host GAME=010055D009F78000 CHAIN_PIN=ac039319bdb1:2 dmhost
 
 **The path has a new last part.** The chain pin for the installed Fire Emblem: Three Houses app (`ac039319bdb1`, with that chain's 2-bit rounding word) used to be written into `dmsh_chain.h` and `dmsh_abi.h` by hand on the `nxremix` branches; it is a build option now (`CHAIN_PIN`, `dm/gfx/nvn/dmsh_pin.h`), so the committed tree has upstream's chain and its tests pass. The pinned host is built and is at the path above. `make -C dm/host GAME=010055D009F78000 dmhost` without `CHAIN_PIN` builds `gen/010055D009F78000/dmhost`, the tree's own chain (`3ed4ea8baaaa`), which does **not** load the installed app's libraries (it says so in one red line): do not point the runner at that one.
 
-Built from this branch's head, on top of `nxremix-gbuf` (`5ec33c0e`). It is a drop-in for the `nxremix-gbuf` host: with none of the new switches set, the only change a run sees is the input fix below.
+Built from this branch's head, on top of `nxremix-gbuf` (`5ec33c0e`). It is a drop-in for the `nxremix-gbuf` host: with none of the new switches set, the only change a run sees is the input fix below. Sections 4 and 5 (Phase 7) are the newest: the half-size bounce in slot 7 and fewer grass shells far away, both opt-in and both rebuilt into the two hosts above.
 
 ```
 ~/dev/nx-remix/tools/nxr.py start --host /Users/willvarner/dev/nxnative/.claude/worktrees/nxremix-p6-host/dm/host/gen/010055D009F78000/dmhost-ac039319bdb1
@@ -35,9 +35,10 @@ DM_HALF_RES_AO_FS=<key of the composite fragment shader the recipe edits>
 | 3 | `texture2d<float> nxr_rough [[texture(3)]]` | The draw's override roughness map | 1x1 RGBA8 (255, 255, 255, 0) | any hook switch |
 | 4 | `texture2d<float> nxr_scene_gbuf [[texture(4)]]` | Colour attachment `<n>` of the scene depth's pass | 1x1 RGBA8, 0 | `DM_EXPOSE_SCENE_GBUF=<n>`; with `DM_HALF_RES_AO` alone the slot holds the stand-in |
 | 6 | `texture2d<float> nxr_half_prev [[texture(6)]]` | Last frame's accumulated occlusion: `RGBA16Float`, R visibility, G last frame's depth key at the half size, B frames accumulated | 1x1 `RGBA16Float` (1, 0, 0, 0) | `DM_HALF_RES_TEMPORAL=1`; slot 5 is then `RGBA16Float` too, B the frames accumulated |
+| 7 | `texture2d<float> nxr_half_gi [[texture(7)]]` | The half-size bounce (section 4): `RGBA16Float`, RGB the gathered radiance, A the frames accumulated | 1x1 `RGBA16Float` (0, 0, 0, 0) | `DM_HALF_RES_SSGI=1`; slot 6 then exists too and holds its stand-in unless `DM_HALF_RES_TEMPORAL=1` |
 | **5** | `texture2d<float> nxr_half_ao [[texture(5)]]` | **The half-size occlusion: `RG16Float`, `ceil(W/2) x ceil(H/2)`. R: visibility (1 open, 0 closed), blurred. G: the texel's depth key (the raw depth of depth texel (2i, 2j) for a reversed depth buffer)** | 1x1 `RG16Float` (1, 0) | `DM_HALF_RES_AO=1` |
 
-Fragment buffer 26 is the camera block with `DM_CAMERA_BLOCK=1` (section 3). Fragment buffer 27 (`nxr_grass_params`) is unchanged. No sampler slot is reserved. `get_width() > 1` tells a real texture from a stand-in in every slot. A shader that declares `[[texture(5)]]` must run only on a host started with `DM_HALF_RES_AO=1`: the argument table has six texture slots only then.
+Fragment buffer 26 is the camera block with `DM_CAMERA_BLOCK=1` (section 3). Fragment buffer 27 (`nxr_grass_params`) is unchanged. No sampler slot is reserved. `get_width() > 1` tells a real texture from a stand-in in every slot. A shader that declares `[[texture(5)]]` must run only on a host started with `DM_HALF_RES_AO=1`: the argument table has six texture slots only then (eight with `DM_HALF_RES_SSGI=1`, which a shader that declares `[[texture(7)]]` needs).
 
 ### The edit to the composite
 
@@ -122,10 +123,94 @@ What it is not: the spec's general kernel hook (a kernel of the recipe's own wit
 - A cut that is not caught shows as one frame of smeared occlusion after a scene change: `DM_CAMERA_BLOCK_CUT=<units>,<degrees>` tightens the rule (300, 25 now, the spec's guess).
 - Battle maps and cutscenes may use other shaders or offsets (the spec's open question 4): the log's block lines stop there if they do, and buffer 26 holds zeros (`flags.x` 0), which every reader has to handle anyway.
 
+## 4. The half-size bounce (Phase 7)
+
+The FX Lab's `ssgi_bounce` gather, moved into the host's half-size pass with the history it was waiting for. Add to the run's environment, on top of sections 1 and 3 (`DM_HALF_RES_TEMPORAL` is not needed for it):
+
+```
+DM_HALF_RES_SSGI=1
+DM_HALF_RES_SSGI_TUNE=zoff=0.0001667
+DM_HALF_RES_AO_TUNE=fov=0.36397
+DM_EXPOSE_SCENE_GBUF=1
+```
+
+`zoff` is the offset of this game's depth (`d = 25.004 / (raw + 0.0001667)`), which keeps the rays' geometry right at distance; `fov` is the exploration camera's `tan` (it also shapes the occlusion's normals: section 1's default is 0.4142). `DM_EXPOSE_SCENE_GBUF=1` gives the rays the G-buffer's normals; without it they are rebuilt from the depth.
+
+### Slot contract
+
+| Fragment texture index | Declaration on the entry point | Holds | Stand-in | Needs |
+|---|---|---|---|---|
+| **7** | `texture2d<float> nxr_half_gi [[texture(7)]]` | **The half-size bounce: `RGBA16Float`, `ceil(W/2) x ceil(H/2)`, texel (i, j) for depth texel (2i, 2j). RGB: the mean radiance the texel's rays gathered, in the lit scene's own units (times `exposure` of `DM_HALF_RES_SSGI_TUNE`, 1), blurred over 3x3 within depth edges and accumulated over up to 16 frames. A: frames accumulated, 0 on the far plane** | 1x1 `RGBA16Float` (0, 0, 0, 0) | `DM_HALF_RES_SSGI=1`, with `DM_HALF_RES_AO=1` and `DM_CAMERA_BLOCK=1` |
+
+Slots 1 to 6 and buffers 26 and 27 are as above. `get_width() > 1` tells the real texture.
+
+### The edit to the composite
+
+Take in `dm/gfx/nvn/nvn_remix_gi.metal` (copy it into the recipe's `core/shaders`) and replace `ssgi_bounce`'s gather with one tap:
+
+```
+// on the entry point
+texture2d<float> nxr_half_gi [[texture(7)]]
+// in place of nxr_ssgi_gather(...): the receiver's side stays as it is
+float3 gathered = nxr_half_gi_read(nxr_half_gi, gl_FragCoord.xy);
+hdr += nxr_ssgi_apply(hdr, gathered, nxr_gi_z(nxr_scene_depth.sample(nxr_gi_pt, uv, level(0))), sky);
+```
+
+or, with no module of the recipe's at all, `hdr += albedo * nxr_half_gi_read(nxr_half_gi, gl_FragCoord.xy);`. `gl_FragCoord` is the `[[position]]` input; the read is one bilinear tap. `albedo * RGB` is what a Lambert surface of that albedo reflects of what was gathered, per channel never more than `albedo` times the brightest radiance a ray found, so `NXR_SSGI_STRENGTH <= 1` keeps its meaning. The quad sharing and its top-level placement are not needed any more.
+
+One difference from the composite version: the host reads the lit scene's own values, not `smplScene * exposure` (it does not know the adapted exposure). The source thresholds (`src` 0.30 to `srcfull` 0.75) are therefore in the scene texture's units times the constant `exposure`; if the composite multiplies by an exposure far from 1, set `exposure` to a typical value of it, and multiply the gathered value by `adapted / exposure` in the shader if the bounce should follow the adaptation.
+
+### What to expect, and what to check first
+
+- Measured in the test on this M2 Pro, idle (the occlusion's four dispatches at their known 1.6 ms beside it), on synthetic frames: **1.26 to 1.33 ms at 3840x2160** for the two dispatches (rays 0.59 to 0.67 ms, blur and history 0.48 ms) and the composite's full-size read (0.17 to 0.19 ms); 0.80 to 0.86 ms at 3200x1800; 0.49 to 0.52 ms at 2560x1440. The same rays for every pixel at full size, which is what the composite pays today: 4.5 to 4.9 ms at 3840x2160. Not measured in the game.
+- **Keep `DM_HALF_RES_AO_FS` set** to the composite's fragment shader. The bounce then runs once a frame, right before the composite, when the lit scene is complete. Without it, it runs before every pass that may read it, again whenever the lit scene was drawn into.
+- **The first log line to read:** `DM_HALF_RES_SSGI: the lit scene is 3840x2160 Metal format 115 mtl=... (frame F, taken before pass P); normals from the G-buffer target`. The host does not know which texture is `smplScene`: it takes the frame's latest float colour target of the scene depth's size that is not a G-buffer. Check the pass number against a `DM_NVN_PASSDUMP`. If it names another texture, or no line appears (slot 7 then keeps its stand-in), that rule is what has to change: say what the frame's passes are.
+- `DM_HALF_RES_SSGI: run #10` and `run #100` should be 9 and 90 frames after `run #1`.
+- With stock shaders and the switch on, the picture must not change.
+- Expect, in a debug view of slot 7 alone: a warm band at the foot of shaded walls beside sunlit ground, nothing on the ground itself. All of the frame glowing: raise `src`. Nothing: lower `src` or raise `exposure`. Grain or trails: `checker=0` (rays for every texel: twice the rays' time, so about 0.6 ms more at 4K by the figures above; not timed on its own), then `floor` and `gamma` ([the settings](nxremix_hooks_proposal.md#settings-dm_half_res_ssgi_tune)).
+- Executed offline: the kernels' arithmetic (`t_remix_halfres_ssgi`, 63 checks), and the host's side on synthetic frames with draws (`t_remix_ao_host ssgi`, 24 checks: which texture is taken, when it runs, the targets, slot 7 read by a draw). Not executed anywhere: the pick of the lit scene in a real frame, and a real composite reading slot 7.
+
+## 5. Fewer grass shells far away (Phase 7)
+
+Foliage V2 discards every shell fragment past 25 m and shortens its blades from 12 m; the host still drew all the shells. Add to the run's environment:
+
+```
+DM_SHELL_GRASS_CULL=1
+```
+
+and to the set's `grass.tsv` (`game.json`'s `grass.params`), in centimetres:
+
+```
+lod  1200 2500 0.55 0.60
+```
+
+which is Foliage V2's own rule (`NXR_FOL_LOD_NEAR` 12, `NXR_FOL_LOD_FAR` 25, `tall *= 0.40 + 0.60 * near_k`, the `+ 0.15` of its shell test): if those defines change, the row changes with them (`<near> <far> <0.40 + 0.15> <0.60>`). For Phase 3's `shell_grass.metal`, which has no distance fade, leave the switch off.
+
+It also needs three kinds of row in `camera_uniforms.tsv`, for the vertex shaders of the grass draws, which `camera_layout.py`'s reflection already has:
+
+```
+<vs key>  vs  <location of ktglPosition0>  0             aPos     # only for a shader with ONE mL2W (the 25 with it at byte 128)
+<vs key>  vs  0                            <its offset>  mL2W
+<vs key>  vs  <location of ktglPosition0>  0             aPosW    # instead of both, for a shader whose positions are in world space
+```
+
+Do **not** write an `aPos` row for the 21 shaders whose `mL2W` is an array picked by `ktglBlendindices0`: the host would take the first matrix for all of the mesh. With no row a draw keeps every shell. Whether the 21 shaders with no `mL2W` at all hold world positions is for one of the constant-buffer dumps to say.
+
+What the host does with them: before a grass draw's shells, it takes the box around the vertices the draw reads (once per mesh), the least clip w of that box under `mW2P * mL2W` (the nearest view depth any fragment of the draw can have), and draws only the shells Foliage V2 would not discard everywhere at that depth: all of them under 12 m, fewer up to 25 m, none past it. `t_remix_grass` shows the picture is the same byte for byte under such a shader.
+
+What to check first:
+
+- The start line `DM_SHELL_GRASS_CULL: a grass draw whose nearest view depth is 2500 world units or more gets no shells, ... measured for the N vertex shaders with an aPos row ...`.
+- `DM_SHELL_GRASS_CULL: a grass draw is not measured and keeps every shell: <why>` lines: each reason once. "no aPos or aPosW row" names the vertex shader key to add.
+- `DM_SHELL_GRASS_CULL: draw #N with fewer shells (...): nearest view depth 1985.2, 9 of 10 shells drawn; S shells not drawn in this run, M draws measured`: the depth should be plausible in centimetres for that lawn.
+- **No lawn near the camera may lose blades.** If one does, a table row is wrong (a palette shader given an `aPos` row, a wrong location): the box is then somewhere else.
+- It only pays where the grass is in several draws: a lawn that is one mesh from the camera's feet to the horizon has its nearest point at the feet. `DM_NVN_GPUPROF=every:300` with and without the switch gives the gain.
+- Executed offline: the rule, the box and the pictures (`t_remix_grass`, 35 checks), and the host's own shell loop on draws with vertex streams (`t_remix_ao_host grass`, 15 checks: 10 shells at 6 m, 9 at 20 m, 7 at 23 m, none at 26 m). Not executed anywhere: a game's vertex data and matrices.
+
 ## Tests
 
 ```
-make -C dm/gfx/tests GAME=010055D009F78000 check_t_remix_halfres_ao check_t_remix_ao_host check_t_remix_ktx2 check_t_remix_ktx2_mtl check_t_remix_grass
+make -C dm/gfx/tests GAME=010055D009F78000 check_t_remix_halfres_ao check_t_remix_halfres_ssgi check_t_remix_ao_host check_t_remix_ktx2 check_t_remix_ktx2_mtl check_t_remix_grass
 make -C dm/host/tests GAME=010055D009F78000
 python3 dm/tools/tests/test_docs.py
 ```
@@ -137,7 +222,10 @@ python3 dm/tools/tests/test_docs.py
 | `t_remix_halfres_ao`, Metal validation on | 85 checks pass: the 51 of the occlusion, and the camera block's arithmetic (reprojection within 0.0004 pixel at 3840x2160 of the game's own matrices, 0.086 of the exact camera; 0.46 in single precision) and the history kernel under a drifting camera |
 | `t_remix_ao_host`, Metal validation on: the host's own pass hook and dispatches on synthetic frames | 17 checks pass |
 | `t_remix_ao_host temporal`, Metal validation on: the host with the camera block and the history on, eleven frames with draws (capture from a draw's uniform block, buffer 26 byte for byte, a shader reading it, the targets written in turn, a still camera, a cut, another size, no camera) | 20 checks pass |
-| `t_remix_ktx2`, `t_remix_ktx2_mtl`, `t_remix_grass` | 3,831, 682 and 18 checks pass |
+| `t_remix_halfres_ssgi`, Metal validation on (Phase 7) | 63 checks pass: energy (no texel over the brightest radiance in the scene, half the light half the bounce, no source no bounce), no NaN or infinity from inputs that hold them, the history under a drifting camera (0.053 mean error after 16 frames against 0.309 for one frame's rays), five sizes one after the other, and the times of section 4 |
+| `t_remix_ao_host ssgi`, Metal validation on: the host with `DM_HALF_RES_SSGI`, twelve frames with draws | 24 checks pass |
+| `t_remix_ao_host grass`, Metal validation on: the host with `DM_SHELL_GRASS_CULL`, draws with vertex streams through `draw_` | 15 checks pass: 10, 9, 7 and 0 shells at 6, 20, 23 and 26 m; all 10 for what cannot be measured and with the switch off |
+| `t_remix_ktx2`, `t_remix_ktx2_mtl`, `t_remix_grass` | 3,831, 682 and 35 checks pass (`t_remix_grass`: 18 before, 17 for the shell rule, the vertex box and the byte-for-byte pictures) |
 | `dm/host/tests` (`make run`) | All pass; `t_hid` 682 checks (602 before), also under the thread sanitizer |
 | `test_docs`, `test_env_switches`, `test_gfx_tests_makefile`, `test_lint_c`, `test_architecture`, `test_dmsh_abi`, `test_host_msl`, `test_player_env`, `test_nsp_env_checks` | Pass |
 | `test_nsp_chain`, `t_rop_round` | Pass (they failed on the branches below this one: the hand-written pin) |
@@ -150,6 +238,6 @@ Reviewed: the diff from `6c3f27a1` (the upstream commit the `nxremix` branches s
 
 - The chain pin is out of the tree's headers (a build option now). Whether `CHAIN_PIN` itself belongs upstream is a question for the PR: it is small, off by default, and only useful to someone running a checkout against an older install.
 - **Run `scripts/regress.py check --games`.** The input change is the one piece that is not behind a switch: every game's `GetNpadState` goes through it. With one reading place per update it reads as before (the existing 602 `t_hid` checks are unchanged); games that read from several call sites per update now see a latched tap at each of them.
-- The hooks have been run in a game only up to `DM_EXPOSE_SCENE_GBUF`; `DM_HALF_RES_AO` and `~p<n>` have not.
+- The hooks have been run in a game only up to `DM_EXPOSE_SCENE_GBUF`; `DM_HALF_RES_AO`, `~p<n>`, `DM_HALF_RES_SSGI` and `DM_SHELL_GRASS_CULL` have not. Two things in the last two are rules about a game's frame that only a run can confirm: which texture is the lit scene, and the vertex layouts the grass cull reads.
 - iOS is not built for any of it.
 - As the proposal says: if the hooks are adopted, the mechanism belongs in `docs/reference/rendering.md` and the switches in `04-graphics.md`'s table; this page and the proposal would then go.
