@@ -2109,8 +2109,8 @@ void dm_gfx_suspend(int on) {
     if (timed_out) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), (void *)timed_out, gfx_suspend_timeout);
 }
 void dm_gfx_quit(int wait_ms) { mtl_arch_save(wait_ms, 1); }
-__attribute__((weak)) void dm_gfx_ovrstats_exit(void);   // nvn_remix.inc: DM_TEX_OVERRIDE_DIR's coverage over the run (weak: unit tests link this file without nvn_mtl.m)
-void dm_gfx_quit_begin(void) { mtl_warm_stop(); mtl_arch_save(0, 0); if (dm_gfx_ovrstats_exit) dm_gfx_ovrstats_exit(); }   // the end's first step: no more prewarm compiles, and what the archive holds starts writing beside the drain (which can wait on a draw that compiles)
+void (*dm_gfx_quit_hook)(void);   // nvn_remix.inc sets it with DM_TEX_OVERRIDE_DIR: the override coverage over the run (a pointer: unit tests link this file without nvn_mtl.m, others compile both as one unit)
+void dm_gfx_quit_begin(void) { mtl_warm_stop(); mtl_arch_save(0, 0); if (dm_gfx_quit_hook) dm_gfx_quit_hook(); }   // the end's first step: no more prewarm compiles, and what the archive holds starts writing beside the drain (which can wait on a draw that compiles)
 _Static_assert(DM_QUIT_ARCH_MS == MTL_QUIT_ARCH_MS, "a graceful exit gives the pipeline archive the time a quit does");
 // One submission at a time: the Metal replay keeps one command buffer and one upload batch for the submission in progress (nvn_mtl.m g_cb). Fire Emblem: Three Houses initializes two queues and
 // submits on both from two threads; the second submission arrived while the first was replaying and the host stopped with "submit re-entered" at the ninth frame. NVN orders work on different queues only

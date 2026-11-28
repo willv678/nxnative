@@ -70,6 +70,7 @@ static _Atomic int g_nxr_ovs_req; static char g_nxr_ovs_path[1024]; static pthre
 @implementation NxrGrass @end
 static NSMutableDictionary<NSNumber *, NxrGrass *> *g_nxr_grass; static char g_nxr_gkey;
 static void nxr_grass_start(void); static void nxr_grass_ready(void);
+static void nxr_ovrstats_exit(void);
 @interface NxrOv : NSObject { @public id<MTLTexture> albedo, normal, rough; uint64_t n_rid, r_rid; id<MTLTexture> var_t[4]; uint64_t var_key[4]; int nvar;
                               uint64_t hash, first_frame, epoch; uint8_t bound; } @end   // bound: a fragment binding drew it; first_frame: the frame of that; epoch: the ovrstats window it was last bound in
 @implementation NxrOv @end
@@ -127,6 +128,7 @@ static int nxr_ft_textures(void) {
         }
         if (dir) closedir(dir);
         g_nxr_ovf_tex = g_nxr_have.count; g_nxr_ovs_list = [NSMutableArray array];
+        { extern void (*dm_gfx_quit_hook)(void); dm_gfx_quit_hook = nxr_ovrstats_exit; }   // hle_nvn.c dm_gfx_quit_begin: the run's coverage at the graceful exit
         MLOG("DM_TEX_OVERRIDE_DIR: %u override files for %lu textures in %s%s; normal and roughness maps in fragment texture slots %d and %d", nfile, (unsigned long)g_nxr_have.count, e, dir ? "" : " (cannot be read)", NXR_SLOT_NORMAL, NXR_SLOT_ROUGH);
     }
     nxr_grass_start();   // DM_SHELL_GRASS: needs the override folder, and makes no hook of its own count
@@ -492,7 +494,7 @@ static void nxr_ovs_step(void) {
     atomic_store(&g_nxr_ovs_bound[1], 0); atomic_store(&g_nxr_ovs_alb[1], 0); atomic_store(&g_nxr_ovs_nrm[1], 0); atomic_store(&g_nxr_ovs_rgh[1], 0); atomic_store(&g_nxr_ovs_matched[1], 0);
 }
 // The graceful exit (hle_nvn.c dm_gfx_quit_begin): the run's counts only, which are atomics (the submit thread may still be drawing)
-void dm_gfx_ovrstats_exit(void) { if (g_nxr_ovr_on) nxr_ovs_log("exit", 0); }
+static void nxr_ovrstats_exit(void) { if (g_nxr_ovr_on) nxr_ovs_log("exit", 0); }
 
 // ---------- Draw: the override in place of the game's texture, and its maps ----------
 // *tp: the 2D texture a fragment binding resolved to (called with an override folder, or while texdump_scene collects a frame); tx: the game's description of it, NULL when unknown. With an albedo override for its content, *tp and *rid become the override, read through the game view's swizzle and
