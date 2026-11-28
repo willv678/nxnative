@@ -44,6 +44,7 @@ static uint64_t g_nxr_fb_rid[5], g_nxr_cur[5];                       // the stan
 static id<MTLTexture> g_nxr_fb[5];
 static id<MTLComputePipelineState> g_nxr_half_ps; static id<MTL4ArgumentTable> g_nxr_half_at; static MTLSize g_nxr_half_tg;   // DM_NXR_HALF_KERNEL: the kernel (nil: off), its table (textures 0 and 1) and threadgroup size
 static id<MTLTexture> g_nxr_half; static uint64_t g_nxr_half_frame = ~0ull; static const void *g_nxr_half_src;                   // its output, the frame it last ran in, and the scene depth it read then
+static int g_nxr_half_wrote; static uint64_t g_nxr_half_dpass, g_nxr_half_prev_rank;   // a pass of this frame wrote depth with the scene depth attached, the last such pass, and the rank the frame before ended with
 static void nxr_half_start(void);
 static int g_nxr_gbuf_n; static id<MTLTexture> g_nxr_gbuf;           // DM_EXPOSE_SCENE_GBUF: the colour attachment's index (0 off), and that attachment (its root) of this frame's scene depth pass so far
 static id<MTLTexture> g_nxr_depth; static uint64_t g_nxr_depth_frame = ~0ull;   // this frame's scene depth so far
@@ -531,7 +532,7 @@ static inline void nxr_pbr_apply(const uint64_t pbr[2]) {
 //     dispatch), and NVN has no passes, only the targets the game set, so those draws keep the copy the first part opened with, as they would unsplit
 static id<MTLTexture> g_nxr_dsnap; static int g_nxr_dsnap_stale = 1, g_nxr_dsnap_valid, g_nxr_depth_att; static uint64_t g_nxr_depth_rank, g_nxr_dsnaps, g_nxr_dsnap_kept; static const void *g_nxr_last_c0, *g_nxr_last_d; static uint64_t g_nxr_last_nc;   // last_*: the targets of the game pass opened before this one
 static void nxr_pass_end(void) {   // a game render pass ends (rp_end_at), its write record still in place
-    if (g_nxr_depth_att && (!fb_mode() || (g_fb_pass == g_stat_pass && (g_fb_dwrote & FB_DS_DEPTH)))) g_nxr_dsnap_stale = 1;
+    if (g_nxr_depth_att && (!fb_mode() || (g_fb_pass == g_stat_pass && (g_fb_dwrote & FB_DS_DEPTH)))) { g_nxr_dsnap_stale = 1; g_nxr_half_wrote = 1; g_nxr_half_dpass = g_stat_pass; }
     g_nxr_depth_att = 0;
 }
 static uint64_t nxr_depth_copy(int going_on) {   // the copy's resource ID, 0 when it cannot be made. going_on: the pass before, reopened: a copy that exists is kept
@@ -585,9 +586,13 @@ static void nxr_gbuf_adopt(MTL4RenderPassDescriptor *pd, uint64_t f) {   // pd i
 // depth is the scene depth itself (level 0, the game's values: nxr_pass_open), out a host texture of ceil(w/2) x ceil(h/2), RGBA16Float, made again when the depth's size changes.
 // The grid is exactly out's size (dispatchThreads), so every gid is a texel of out; what a texel means is the kernel's business. Nothing else is bound: no buffer, no sampler
 // (a constexpr sampler in the file works), no constants.
-// It runs at most once a frame, in a compute encoder of its own, before the first game render pass that opens while a scene depth is held and that neither attaches it nor is
-// about to take its place (a pass that passes the rank test is one of the scene depth's passes, not the pass after them): for a deferred renderer, the lighting pass after the
-// G-buffer. From that pass to the frame's end slot NXR_SLOT_HALF holds out; before it, and in a frame where the kernel did not run, a 1x1 RGBA16Float of (1, 1, 1, 1), so
+// It runs at most once a frame, in a compute encoder of its own, before the first game render pass that opens when all of these hold:
+//   - a pass of this frame that had the frame's scene depth attached has ended having written depth (nxr_pass_end's write record, the one the copy's staleness uses);
+//   - the opening pass does not attach the scene depth (a split pass going on does, so the kernel waits for its last part) and does not pass the rank test itself;
+//   - the scene depth's rank is at least the rank the frame before ended with: a shadow map adopted before the G-buffer (Three Houses draws its shadow depth first, beside one
+//     colour target) is not the frame's scene depth yet, and nothing at that point says so but the frame before. The first frame, and one whose rank fell, have no such bar
+//     to clear or do not clear it: the kernel then runs on what is held, or not at all in that frame.
+// For a deferred renderer that is the lighting pass after the G-buffer. From that pass to the frame's end slot NXR_SLOT_HALF holds out; before it, and in a frame where the kernel did not run, a 1x1 RGBA16Float of (1, 1, 1, 1), so
 // get_width() > 1 tells a result. A higher-ranked depth adopted later in the frame is not run on: the result stays the first one's (one log line)
 static void nxr_half_start(void) {
     const char *path = getenv("DM_NXR_HALF_KERNEL"); if (!path || !*path) return;
@@ -626,9 +631,9 @@ static void nxr_half_run(uint64_t f) {   // from nxr_pass_open: no render encode
     [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:g_nxr_half_tg];
     enc_c_end(ce); args_dirty_all();
     g_nxr_half_src = (__bridge const void *)d; nxr_slot_set(4, g_nxr_half.gpuResourceID._impl);
-    static int nl; if (nl++ < 8) MLOG("half-size kernel: frame %llu, before pass %llu, scene depth %lux%lu mtl=%p -> %lux%lu RGBA16Float in fragment texture slot %d", (unsigned long long)f, g_stat_pass + 1, (unsigned long)d.width, (unsigned long)d.height, (__bridge void *)d, (unsigned long)w, (unsigned long)h, NXR_SLOT_HALF);
+    static int nl; if (nl++ < 8) MLOG("half-size kernel: frame %llu, before pass %llu, scene depth %lux%lu mtl=%p (written last by pass %llu) -> %lux%lu RGBA16Float in fragment texture slot %d", (unsigned long long)f, g_stat_pass + 1, (unsigned long)d.width, (unsigned long)d.height, (__bridge void *)d, (unsigned long long)g_nxr_half_dpass, (unsigned long)w, (unsigned long)h, NXR_SLOT_HALF);
 }
-static inline void nxr_half_step(uint64_t f) { if (g_nxr_half_ps && g_nxr_depth && !g_nxr_depth_att && g_nxr_half_frame != f) nxr_half_run(f); }
+static inline void nxr_half_step(uint64_t f) { if (g_nxr_half_ps && g_nxr_depth && !g_nxr_depth_att && g_nxr_half_wrote && g_nxr_depth_rank >= g_nxr_half_prev_rank && g_nxr_half_frame != f) nxr_half_run(f); }
 // Called as a game render pass opens, the one before it ended
 static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (!g_nxr_ready) nxr_ready();
@@ -642,7 +647,7 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (g_nxr_ovr_on) nxr_ovs_step();
     if (g_nxr_pend.count && f != g_nxr_pend_frame) nxr_dump_flush();
     if (!g_nxr_depth_on) return;
-    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_gbuf = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; if (g_nxr_half_ps) { nxr_slot_set(4, g_nxr_fb_rid[4]); g_nxr_half_src = NULL; } }
+    if (f != g_nxr_depth_frame) { g_nxr_half_prev_rank = g_nxr_depth_rank; g_nxr_half_wrote = 0; g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_gbuf = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; if (g_nxr_half_ps) { nxr_slot_set(4, g_nxr_fb_rid[4]); g_nxr_half_src = NULL; } }
     id<MTLTexture> dt = pd.depthAttachment.texture ?: pd.stencilAttachment.texture, droot = dt, sroot = g_nxr_depth;
     while (droot.parentTexture) droot = droot.parentTexture;
     while (sroot.parentTexture) sroot = sroot.parentTexture;
@@ -663,7 +668,7 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (dt == g_nxr_depth) return;
     { static int nl; if (nl++ < 8) MLOG("scene depth: %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu (%llu colour targets)", (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)dt.pixelFormat, (__bridge void *)dt, g_stat_pass + 1, (unsigned long long)f, (unsigned long long)nc); }
     if (g_nxr_half_src && g_nxr_half_frame == f) { static int once; if (!once++) MLOG("half-size kernel: frame %llu's scene depth changed in pass %llu, after the kernel ran on the one before (mtl=%p); its result is kept (logged once)", (unsigned long long)f, g_stat_pass + 1, g_nxr_half_src); }
-    g_nxr_depth = dt; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale
+    g_nxr_depth = dt; g_nxr_half_wrote = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale
 }
 
 // ---------- Shell grass (DM_SHELL_GRASS) ----------
