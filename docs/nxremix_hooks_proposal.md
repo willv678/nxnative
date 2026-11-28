@@ -552,6 +552,8 @@ in this worktree (`/Users/willvarner/dev/nxnative/.claude/worktrees/nxremix-hook
 /Users/willvarner/dev/nxnative/.claude/worktrees/nxremix-hooks/dm/host/gen/010055D009F78000/dmhost
 ```
 
+The newest host, with everything on this page, is the one of `worktree-nxremix-p6-host`; [phase6_host_handoff.md](phase6_host_handoff.md) has its path and the slot contract on one page.
+
 Track 1 (the only track that may launch the game) points its runner at it and sets the switches in the run's environment, with the dump and override folders in the game's work folder, never in a repository:
 
 ```
