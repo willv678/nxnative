@@ -182,6 +182,22 @@ Open:
 - The same limits as the depth hold for barriers (`DM_NVN_BARRIER=game`) and render-target recycling.
 - iOS: not built.
 
+## DM_CTL presses held in polls
+
+`<keys>~p<n>` (Mac `DM_CTL`, player 1): the press is read by exactly n rounds of the game's own input reads, then let go, and the line returns once a round has read it let go. Two such lines are two presses with at least one round between them, whatever the wall clock, the frame rate and the deterministic clock do.
+
+Why it exists: on Three Houses' Save List, presses held in seconds moved several rows or none, and frame-counted presses did nothing (the recipe's Phase 5 report). Read from the game's code ([its note](../dm/games/010055D009F78000/README.md#services), and the reference entry [A press that only the first of a game's two reads saw](reference/services.md#a-press-that-only-the-first-of-a-games-two-reads-saw)):
+
+- KTGL reads the controller in each update of its main thread, twice (two call sites), and counts holds in updates: a trigger on the press, a repeat when a hold passes 11 updates and then every 5th, a click when a hold of 1 to 3 updates ends. Updates are not presented frames: the render thread presents on its own.
+- The host handed a press that began and ended between two updates to the first of the two reads only, and the game's buttons come from the second. That is fixed for every kind of press (`round_begin`): each reading place sees each latched press once.
+- A hold in seconds or in presented frames covers a number of updates that depends on the run. `~p<n>` counts what the game counts.
+
+A poll is one round: one pass of the game over the places it reads player 1's controller from, told by their call sites. For Three Houses that is one update. `Down~p1` is a press of one update: one trigger, one click at the release, no repeat. Up to `~p11` stays under KTGL's repeat. `frame` logs the polls so far beside the frame, which gives a run's updates per presented frame from two such lines.
+
+A line waits for the game to read; if no read comes for 10 s (a loading screen) it lets go with a red line.
+
+Not run against the game: `t_hid` drives it through a model of KTGL's counters and its two reads per update. Left open: why one 0.08 s tap moved three rows, which in those counters takes a hold of 17 updates. What was read does not explain it; `~p1` does not depend on the answer. Also read and not measured: with `DM_DETCLOCK=16666667` the game's limiter (16.683 ms an update, on a clock that moves 16.667 ms a present) would run one update per two presents ([the game note, Frame rate](../dm/games/010055D009F78000/README.md#frame-rate)); `frame`'s poll count shows it.
+
 ## Application pool for a higher render resolution
 
 `DM_APP_POOL_MB=<MB>`, off by default. Checked first: no switch set the pool (`DM_ALIAS_SIZE` sizes the alias region's address space, `DM_MEM_CAP_GB` is the host's own watchdog, `DM_UE_TEXTURE_POOL` is Unreal's streaming pool); the pool was the profile's `app_pool` alone.
@@ -505,7 +521,7 @@ The branch `nxremix-grass2` (from `nxremix-overnight`) changes, after the first 
 | `nvn_remix_grass.h`, `nvn_remix_grass.metal` | `nxr_grass_slope`; `nxr_grass` takes a weight, `nxr_grass_weight` reads the register bit | Not called |
 | `dm/gfx/tests/t_remix_grass.m` | Draws with the bias; a floor over the ground, a rolled camera, the register bit and the weight | Tests only |
 
-The branch `worktree-nxremix-p6-host` (from `nxremix-gbuf`) adds, for [Half-resolution ambient occlusion](#half-resolution-ambient-occlusion-dm_half_res_ao):
+The branch `worktree-nxremix-p6-host` (from `nxremix-gbuf`) adds, for [Half-resolution ambient occlusion](#half-resolution-ambient-occlusion-dm_half_res_ao) and [DM_CTL presses held in polls](#dm_ctl-presses-held-in-polls):
 
 | Place | What changed | Cost with the switches unset |
 |---|---|---|
@@ -517,7 +533,10 @@ The branch `worktree-nxremix-p6-host` (from `nxremix-gbuf`) adds, for [Half-reso
 | `dm/gfx/msl/nxr_ao.metal` | New: the three kernels, built into the host's shader library | Never loaded |
 | `dm/gfx/nvn/nvn_remix_ao.h`, `nvn_remix_ao.metal` | New: the settings, targets and constants (plain C, shared with the test); the fragment module (not compiled into the host) | Not called |
 | `dm/gfx/tests` | `t_remix_halfres_ao.m` and its build rule | Tests only |
-| `docs/env_switches.tsv` | Three rows | Documentation |
+| `dm/host/hle_hid.c` `fill_at`, the `GetNpadState` / `GetNpadStates` take-overs | Reads are grouped into rounds by call site; a latched press edge goes to every read of a round. This one is not behind a switch | One uncontended lock per read; with one reading place per update, the states read are the ones read before |
+| `dm/host/hle_hid.c` `ctl_main`, `ctl_poll_step` | `<keys>~p<n>`; `frame` logs the polls | A line nobody writes |
+| `dm/host/tests/t_hid.c` | `t_read_rounds`, `t_ctl_polls` | Tests only |
+| `docs/env_switches.tsv`, `docs/reference/services.md`, the game note | Three rows and the `DM_CTL` row; one entry; the game's input layer, the deterministic clock's step and one open item | Documentation |
 
 The hooks change nothing in the shader translation chain. The branch does pin the chain by hand, for testing against the installed Fire Emblem: Three Houses app only (not for upstream): `dmsh_chain.h` names `ac039319bdb1`, the chain of that app's libraries, and `dmsh_abi.h` sets `DMSH_BLEND_ROUND_BITS` back to 2, the layout those libraries were built with (`main` has 3 since PR #3348; `DMSH_ROUND_F16` does not fit and is never sent, which changes nothing on a Mac whose GPU converts 16-bit float targets toward zero). The other ABI difference, `DMSH_MWA_FC`, needs nothing: the host sets it only on a library that declares it. On this branch `test_nsp_chain.py`'s four header tests and `t_rop_round`'s five forced-F16 checks fail because of the pin.
 
@@ -588,6 +607,8 @@ cd dm/gfx/tests && ./t_remix_grass /tmp/grass.png
 | Half-resolution occlusion: the host (`worktree-nxremix-p6-host`) | Builds and links, `--check-tables` passes, no warning on its lines or in the three new files. Not run in a game: no dispatch has been encoded by `nxr_ao_run` outside a build |
 | Half-resolution occlusion: `t_remix_halfres_ao` (Metal validation on, Apple M2 Pro) | Passes, 51 checks. Unset is off, reads nothing else, allocates nothing on the device and leaves the slot count; the targets are exactly half at 1920x1080, 2560x1440, 3200x1800, 3840x2160 and 1281x721 (641x361), made one after the other and run each time; the far plane and a flat wall are open, the crease of a floor and a wall reads 0.54 against 0.94 on the open floor; the half-size result read at full size is within 0.02 of the same kernels at full size on average; across a depth edge that lies between two half-size texels, a side of visibility 0.2 and a side of 1 keep their values through a 4-tap blur and the full-size read to within 0.002, and mix by more than 0.2 when there is no depth edge; the stand-in reads 1 |
 | Half-resolution occlusion: GPU time, same test, 3840x2160, median of 9, four repeats a command buffer | Occlusion at full size 5.1 ms (6.4 ms with the blur); at half size the key, occlusion and blur 1.6 ms, the full-size read 0.4 ms: 2.0 ms in all, 2.6 times faster than the full-size occlusion alone, on an idle GPU; with another process drawing, 8.4 ms against 4.3 ms (2.0 times). A synthetic depth (a floor, a wall, relief); the game's frame has not been timed |
+| Rounds of reads and `~p<n>`: `t_hid` | Passes, 677 checks (602 before), also under the thread sanitizer (`t_hid_tsan`). A tap between two updates is read by both reading places of the next update and by neither after; one between an update's two reads is one press of two updates; one reading place reads as before; `~p1` forty times is forty triggers and no repeat in KTGL's counters over 80 updates with no frame presented; `~p3` is one press, `~p20` a trigger and two repeats; a frame-counted press whose frame no update read in reaches the buttons |
+| The Save List with this host | Not run. This track does not launch the game |
 | Shell grass: the host (`nxremix-grass`) | Builds and links, `--check-tables` passes, no warning on its lines. Not run in a game: no draw has been repeated by this code outside the test below, which draws with the same constants and moves but through the plain Metal API, not through `draw_` |
 | Shell grass: the host (`nxremix-grass2`) | Builds and links, `--check-tables` passes, no warning on its lines. Not run in a game: the bias and the register word have been drawn only by the test below |
 | Shell grass: `t_remix_grass` on `nxremix-grass2` (Metal validation on, Apple M2 Pro) | Passes, 18 checks. Beside the first ten: with the bias, the same pixels are blades over the ground as with the root's depth, and the same blade in each (0 of 208,922 differ); a floor 5 cm over the ground, drawn first or last, lets no blade through, and with `stand 1` 46,092 blade pixels stand on it; the camera rolled 20 degrees keeps its blades (189,942 both ways); a tagged texture in another register than the albedo's, or weight 0, leaves every pixel the albedo; weight 0.5 leaves 69% of the blade pixels |

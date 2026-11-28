@@ -69,9 +69,11 @@ void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t 
 }
 static int32_t pick(int32_t a, int32_t b);
 static int32_t ax(uint64_t v, int i);
+static void rounds_clear(void);
 void dm_input_hold(int on) {
     if (atomic_exchange(&g_hold, on) == on) return;
     atomic_store(&g_latch, 0); atomic_store(&g_sc_latch, 0); for (int p = 0; p < DM_PLAYERS; p++) atomic_store(&g_pad_latch[p], 0);   // a press made for the applet is not the game's
+    rounds_clear();
 }
 void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
     uint64_t b = atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_exchange(&g_peek_latch, 0), k = atomic_load(&g_axes), c = atomic_load(&g_sc_axes);
@@ -154,6 +156,65 @@ static int ctl_step_add(const key_step *st, uint64_t from, uint64_t to) {
     pthread_mutex_lock(&g_ctl_mu); int ok = g_ctl_tail - g_ctl_head < CTL_STEPS;
     if (ok) { __typeof__(g_ctl_q[0]) *c = &g_ctl_q[g_ctl_tail++ % CTL_STEPS]; c->st = *st; c->from = from; c->to = to; c->pressed = 0; atomic_store(&g_ctl_on, 1); }
     pthread_mutex_unlock(&g_ctl_mu); return ok;
+}
+// Rounds of reads. A game may read one npad from more than one place in each of its updates: Fire Emblem: Three Houses (KTGL) calls GetNpadState twice per update of its main
+// thread, from its device layer (main+0x9e32bc, which keeps the state for motion and vibration) and then from its pad layer (main+0x53ab18, whose buttons feed the trigger, repeat
+// and tap counters at main+0x5bdd00). A latched press edge used to go to whichever read came first, so a press that began and ended between two updates (a tap, a frame-counted
+// press whose frames had no read, a press shorter than a stall of the game's thread) reached the first place only and the game's buttons never saw it.
+// A round is one pass of the game over its reading places: it begins at a read from a call site that has read in the current round already (or READ_SITES sites, or
+// ROUND_NS of host time since the round began: two places that read in different updates are not one round). A latched edge is handed to every read of the round it is
+// taken in, and one taken after the round's first read to every read of the next round too, so each place sees each press, as one press. With one reading place every read
+// is a round, as before.
+// DM_CTL presses held in polls ("A~p2", ctl_main) count these rounds for player 1: pressed at the start of a round, let go at the start of the n-th round after it, so
+// every reading place sees the press in exactly n consecutive rounds, whatever the wall clock and the presented frames do, and the round after reads it let go.
+#define READ_SITES 8
+#define ROUND_NS 4000000ull   // the hid service's own period between two samples of a controller, about: the reads of one update are microseconds apart
+typedef struct { const void *site[READ_SITES]; int n; uint64_t t0, cur[2], late[2]; } read_round;   // [0] the physical paths' latched edges, [1] the scripted path's
+static read_round g_round[DM_PLAYERS]; static pthread_mutex_t g_round_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_rounds;   // rounds of player 1's reads so far (DM_CTL "frame" logs it)
+static struct { key_step st; int n, left, phase; uint64_t r0, f0; } g_poll;   // phase 1: queued, 2: held for `left` more rounds; r0, f0: the round and frame it was pressed in
+static _Atomic int g_poll_on;
+static void ctl_poll_step(void) {   // a round of player 1's reads begins (g_round_mu held)
+    if (g_poll.phase == 1) {
+        if (g_poll.st.tap) { dm_touch t = {0, g_poll.st.tx, g_poll.st.ty}; dm_touch_script(&t, 1); }
+        script_set(g_poll.st.btn, g_poll.st.lx, g_poll.st.ly, g_poll.st.rx, g_poll.st.ry);
+        g_poll.phase = 2; g_poll.left = g_poll.n; g_poll.r0 = atomic_load(&g_rounds); g_poll.f0 = dm_guest_frame();
+    } else if (g_poll.phase == 2 && --g_poll.left <= 0) {
+        script_set(0, 0, 0, 0, 0); if (g_poll.st.tap) dm_touch_script(NULL, 0);
+        LOG("DM_CTL: press %#llx read in %d polls (%llu to %llu, frames %llu to %llu), let go in this one", (unsigned long long)g_poll.st.btn, g_poll.n, (unsigned long long)g_poll.r0,
+            (unsigned long long)(atomic_load(&g_rounds) - 1), (unsigned long long)g_poll.f0, (unsigned long long)dm_guest_frame());
+        g_poll.phase = 0; atomic_store(&g_poll_on, 0);
+    }
+}
+static int ctl_poll_add(const key_step *st, int n) {   // 0 while another is still being read
+    pthread_mutex_lock(&g_round_mu); int ok = !g_poll.phase;
+    if (ok) { g_poll.st = *st; g_poll.n = n < 1 ? 1 : n; g_poll.phase = 1; atomic_store(&g_poll_on, 1); }
+    pthread_mutex_unlock(&g_round_mu); return ok;
+}
+static void ctl_poll_cancel(void) {   // the game stopped reading: let go, so that nothing stays held
+    pthread_mutex_lock(&g_round_mu);
+    if (g_poll.phase == 2) { script_set(0, 0, 0, 0, 0); if (g_poll.st.tap) dm_touch_script(NULL, 0); }
+    g_poll.phase = 0; atomic_store(&g_poll_on, 0);
+    pthread_mutex_unlock(&g_round_mu);
+}
+// A read of player pl's whole-controller state from call site `site`: phys / sc are the latched edges just taken from the physical and the scripted paths (taken by the
+// caller after its scripted steps for this read were applied); round_edges returns in them what this read reports. round_begin comes first, before the latches are taken,
+// so that a poll press beginning with this round is in the scripted latch when it is
+static void round_begin(int pl, const void *site) {
+    read_round *r = &g_round[pl]; uint64_t now = now_ns(); int fresh = r->n >= READ_SITES || !r->n || now - r->t0 >= ROUND_NS;
+    for (int i = 0; i < r->n && !fresh; i++) fresh = r->site[i] == site;
+    if (!fresh) { r->site[r->n++] = site; return; }
+    r->n = 1; r->site[0] = site; r->t0 = now;
+    r->cur[0] = r->late[0]; r->cur[1] = r->late[1]; r->late[0] = r->late[1] = 0;
+    if (!pl) { atomic_fetch_add(&g_rounds, 1); if (atomic_load_explicit(&g_poll_on, memory_order_relaxed)) ctl_poll_step(); }
+}
+static void round_edges(int pl, uint64_t *phys, uint64_t *sc) {
+    read_round *r = &g_round[pl];
+    if (r->n > 1) { r->late[0] |= *phys; r->late[1] |= *sc; }   // taken after the round's first read: the reads before this one get it in the next round
+    r->cur[0] |= *phys; r->cur[1] |= *sc; *phys = r->cur[0]; *sc = r->cur[1];
+}
+static void rounds_clear(void) {   // the edges a round still holds for its reads go with the latches (dm_input_hold)
+    pthread_mutex_lock(&g_round_mu); for (int p = 0; p < DM_PLAYERS; p++) memset(g_round[p].cur, 0, sizeof g_round[p].cur), memset(g_round[p].late, 0, sizeof g_round[p].late); pthread_mutex_unlock(&g_round_mu);
 }
 static int keys_framed(void) { for (int i = 0; i < g_nsteps; i++) if (!g_steps[i].frame || !g_steps[i].fhold) return 0; return g_nsteps > 0; }
 static void keys_sync(void) {
@@ -264,11 +325,13 @@ void hid_keys_init(void) {
 //   points over that time and lifts it (the touch screen's pans and swipes, hle_touch.c gesture_sample), "dump" logs what each guest thread waits on and the graphics wait points
 //   (crash_dump_now, as the iOS app's DM_LOG_PORT dump; scripts/regress.py asks for it before stopping a hung game), "program <n>" makes oe::ExecuteProgram(n) with no parameters (a multi-program application's way between its programs, headless), "webshot <path>" saves the offline page shown as a PNG, "#…" is ignored.
 //   Look at a screen, decide, press, look again: menus whose timing moves from run to run (loading) need no blind timed script.
+//   "key[+key]~p<n>" presses for n polls: n rounds of the game's own input reads (round_begin), then lets go, and returns once a round has read it let go: a game whose
+//   updates are not its presented frames (Fire Emblem: Three Houses' main thread updates on its own clock, and its menus count updates) gets exactly n updates of the press.
 //   Frame-counted lines, for two runs that must reach the same game frame however fast each draws (under DM_DETCLOCK the game's progress follows its frames, not the wall clock):
 //   "mark" starts counting from the next frame; "key[+key]~f<n>" presses in n frames from the count (at the game's reads, ctl_sync) and lets go in the next, which the count then
 //   passes (n + 1 frames in all; ~f0 is one tap read by the count's first frame); "waitframes <n>" moves the count n frames on; "untilframe <F>" sets it to frame F; "shotf <path>"
 //   saves the picture of the count's frame, "shotat <F> <path>" that of frame F (nvn_mtl.m dm_gfx_shot_frame: by the game's own frame, which the display link then does not
-//   merge away); "frame" logs the frame now and the count. Each counting line returns when the frame CTL_LEAD before its count has begun, so the lines after it are queued in time
+//   merge away); "frame" logs the frame now, the count and the polls so far. Each counting line returns when the frame CTL_LEAD before its count has begun, so the lines after it are queued in time
 //   and lines that act at once act about then. "ovrstats [path]" logs how many texture overrides were bound (nvn_remix.inc dm_gfx_ovrstats), and with a path writes them as a table
 // DM_CTL's frame cursor (ctl_main's thread): the frame the next frame-counted line counts from. Frame F is the one whose input reads see dm_guest_frame() == F; its present
 // is the one the game queues in it (nvn_mtl.m dm_gfx_shot_frame). 0: none yet, the next line counts from the next frame. A line whose frame has begun already counts from
@@ -284,6 +347,7 @@ static uint64_t ctl_base(const char *what) {
 // Until frame f - CTL_LEAD has begun: the lines after it are read in time for frame f (their presses and screenshots are queued by frame, ahead), and the lines that act at
 // once (env, passdump, texdump_scene, shot) act up to CTL_LEAD frames before f
 #define CTL_LEAD 2
+#define CTL_POLL_IDLE_MS 10000   // a press held in polls waits this long for the game's next input read (a loading screen reads none)
 static void ctl_wait_frame(uint64_t f) { while (dm_guest_frame() + CTL_LEAD < f) usleep(1000); }
 static void *ctl_main(void *arg) {
     const char *path = arg; long off = 0; char line[1100];
@@ -311,7 +375,7 @@ static void *ctl_main(void *arg) {
                 if (!strncmp(line, "shotat ", 7)) { char *e2; uint64_t f = strtoull(line + 7, &e2, 0); while (*e2 == ' ') e2++; uint64_t now = dm_guest_frame();
                     if (f <= now) LOG("[RED] DM_CTL shotat %llu: frame %llu has begun already: the next frame shown is taken", (unsigned long long)f, (unsigned long long)now);
                     if (dm_gfx_shot_frame(f, e2)) LOG("DM_CTL: screenshot of frame %llu → %s", (unsigned long long)f, e2); continue; }
-                if (!strcmp(line, "frame")) { LOG("DM_CTL: frame: now %llu, counting from %llu", (unsigned long long)dm_guest_frame(), (unsigned long long)g_ctl_cur); continue; }
+                if (!strcmp(line, "frame")) { LOG("DM_CTL: frame: now %llu, counting from %llu; %llu polls (rounds of player 1's input reads) so far", (unsigned long long)dm_guest_frame(), (unsigned long long)g_ctl_cur, (unsigned long long)atomic_load(&g_rounds)); continue; }
                 if (!strncmp(line, "ovrstats", 8) && (!line[8] || line[8] == ' ')) { void dm_gfx_ovrstats(const char *path); const char *p = line + 8; while (*p == ' ') p++; dm_gfx_ovrstats(p); continue; }
                 if (!strncmp(line, "shot ", 5)) { dm_gfx_shot_at(1, line + 5); LOG("DM_CTL: screenshot of the next frame → %s", line + 5); continue; }
                 if (!strncmp(line, "texlist ", 8)) { void dm_gfx_texlist(int target); dm_gfx_texlist(atoi(line + 8)); continue; }
@@ -340,7 +404,18 @@ static void *ctl_main(void *arg) {
                     for (int i = 0; i <= n; i++) { dm_touch t = {0, x0 + (x1 - x0) * (float)i / (float)n, y0 + (y1 - y0) * (float)i / (float)n}; dm_touch_script(&t, 1); usleep((useconds_t)(s * 1e6f / (float)n)); }
                     dm_touch_script(NULL, 0); continue;
                 }
-                key_step st = {0, 0.15, 0}; char *h = strchr(line, '~'); if (h) { *h = 0; if (h[1] == 'f' || h[1] == 'F') { st.fhold = 1; st.hold = atof(h + 2); } else st.hold = atof(h + 1); }
+                key_step st = {0, 0.15, 0}; char *h = strchr(line, '~'); int polls = 0;
+                if (h) { *h = 0; if (h[1] == 'f' || h[1] == 'F') { st.fhold = 1; st.hold = atof(h + 2); } else if (h[1] == 'p' || h[1] == 'P') { polls = atoi(h + 2); if (polls < 1) polls = 1; } else st.hold = atof(h + 1); }
+                if (polls) {   // key[+key]~p<n>: player 1, read pressed by n rounds of the game's input reads, then let go (ctl_poll_step)
+                    if (line[0] == 'P' && line[1] >= '2' && line[1] <= '0' + DM_PLAYERS && line[2] == ' ') { LOG("[RED] DM_CTL: a hold in polls (~p) is player 1's only: %s", line); continue; }
+                    parse_keys(line, &st);
+                    if (!ctl_poll_add(&st, polls)) { LOG("[RED] DM_CTL: a press held in polls is still being read; dropping %#llx", (unsigned long long)st.btn); continue; }
+                    LOG("DM_CTL: press %#llx for %d polls of the game's input reads (poll %llu now, frame %llu)", (unsigned long long)st.btn, polls, (unsigned long long)atomic_load(&g_rounds), (unsigned long long)dm_guest_frame());
+                    uint64_t seen = atomic_load(&g_rounds); int idle = 0;   // returns when the press was read and let go, so two such lines are two presses with a poll let go between them
+                    while (atomic_load(&g_poll_on)) { usleep(1000); uint64_t r = atomic_load(&g_rounds); if (r != seen) { seen = r; idle = 0; } else if (++idle >= CTL_POLL_IDLE_MS) break; }
+                    if (atomic_load(&g_poll_on)) { ctl_poll_cancel(); LOG("[RED] DM_CTL: the game read no input for %d s: press %#llx given up (let go)", CTL_POLL_IDLE_MS / 1000, (unsigned long long)st.btn); }
+                    continue;
+                }
                 if (st.fhold && !(line[0] == 'P' && line[1] >= '2' && line[1] <= '0' + DM_PLAYERS && line[2] == ' ')) {   // key[+key]~f<n>: player 1, pressed in frames F..F+n-1, let go in F+n
                     parse_keys(line, &st); uint64_t from = ctl_base("press"), to = from + (uint64_t)st.hold;
                     if (!ctl_step_add(&st, from, to)) { LOG("[RED] DM_CTL: more than %d frame presses queued; dropping %#llx", CTL_STEPS, (unsigned long long)st.btn); continue; }
@@ -711,7 +786,7 @@ static uint64_t single_joy_fold(uint32_t style, uint64_t buttons, int32_t a[4]) 
     a[2 * !side] = 0; a[2 * !side + 1] = 0;
     return folded;
 }
-static void fill(NpadState *s, uint32_t id, uint32_t style) {
+static void fill_at(NpadState *s, uint32_t id, uint32_t style, const void *site) {
     memset(s, 0, sizeof *s);
     s->sampling = atomic_fetch_add(&g_sampling, 1) + 1;
     npad_ref ref = npad_resolve(id);
@@ -721,19 +796,29 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     int pl = ref.pad;
     // Player 1: keyboard / touch, script, its controller and the players merged into it; another player: its own controller path
     uint32_t src = pad_sources(pl);
-    uint64_t b = 0; int32_t a[4] = {0};
+    uint64_t b = 0, phys = 0, sc = 0; int32_t a[4] = {0};
+    // The latched press edges, as this round of reads reports them (round_begin): taken under the rounds' lock, after the scripted steps due at this read
+    pthread_mutex_lock(&g_round_mu);
+    round_begin(pl, site);   // a DM_CTL press held in polls begins or ends here
     if (!pl) {
         keys_sync();   // DM_KEYS frame steps due in this frame, before the read
-        b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0);
+        phys = atomic_exchange(&g_latch, 0); sc = atomic_exchange(&g_sc_latch, 0);
+    }
+    for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) phys |= atomic_exchange(&g_pad_latch[p], 0);
+    round_edges(pl, &phys, &sc);
+    pthread_mutex_unlock(&g_round_mu);
+    if (!pl) {
+        b = atomic_load(&g_btn);
         uint64_t k = atomic_load(&g_axes); for (int i = 0; i < 4; i++) a[i] = ax(k, i);
     }
     for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) {
-        b |= atomic_load(&g_pad_btn[p]) | atomic_exchange(&g_pad_latch[p], 0);
+        b |= atomic_load(&g_pad_btn[p]);
         uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(v, i));
     }
+    b |= phys;
     if (!pl) {   // the physical sources so far (DM_REC records them, DM_BTN_SHAKE only from player 1's own controller and the keyboard, as shake_note), then the scripted path
         if (atomic_load_explicit(&g_rec_on, memory_order_relaxed)) rec_read((b & 0xffffull) | ((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE), a);
-        b |= atomic_load(&g_sc_btn) | atomic_exchange(&g_sc_latch, 0);
+        b |= atomic_load(&g_sc_btn) | sc;
         uint64_t c = atomic_load(&g_sc_axes); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c, i));
     }
     if (atomic_load(&g_hold)) { b = 0; memset(a, 0, sizeof a); }   // an applet is in front: the game reads nothing (the latches were taken all the same)
@@ -750,6 +835,7 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     s->attributes = ATTR_CONNECTED | halves;
     if (id == NPAD_HANDHELD) s->attributes |= ATTR_WIRED | ATTR_LEFT_WIRED | ATTR_RIGHT_WIRED;
 }
+static void fill(NpadState *s, uint32_t id, uint32_t style) { fill_at(s, id, style, NULL); }   // one reading place: every read is a round
 // The cheat VM's key mask (hle_cheats.c "all keys of the mask held"): the OR of every player's controller buttons
 // (the keyboard / touch source's bits included) plus the eight stick-direction pseudo buttons of the merged axes —
 // one flat bitset, not exactly any one npad read (fill() publishes per-npad states with attributes, merges and
@@ -779,9 +865,9 @@ uint64_t dm_cheats_keys(void) {
 // 16-entry history is always full, and games read all of it whatever count comes back: Super Mario Odyssey (main+0x93fc20) polls every controller slot each frame, which advances
 // the shared sampling number by about 16 per frame, and with only entry 0 written neither stick did anything in play (the camera did not turn at its first hint) while buttons
 // and menus (the stick's direction bits) worked; with every entry written the camera turns
-static int states(NpadState *out, int n, uint32_t id, uint32_t style) {
+static int states(NpadState *out, int n, uint32_t id, uint32_t style, const void *site) {
     if (n <= 0) return 0;
-    fill(out, id, style);
+    fill_at(out, id, style, site);
     for (int i = 1; i < n; i++) { out[i] = out[0]; out[i].sampling = out[0].sampling - i; }
     return n;
 }
@@ -804,11 +890,11 @@ HLE_FORCE("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12
     styles_sync();   // Joy-Cons show as the styles the game supports (npad_resolve), a controller in another style (pad_style) as the hid service reports it
 }
 HLE_FORCE("_ZN2nn3hid15GetNpadStyleSetERKj", "controller style query; follows DM_OPMODE", uint32_t, h_hid_GetStyle, const uint32_t *id) { return style_of(*id); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", "full-key controller states", int, h_hid_StatesFullKey, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_FULLKEY); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", "handheld controller states", int, h_hid_StatesHandheld, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_HANDHELD); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", "dual Joy-Con states (not connected on the host)", int, h_hid_StatesJoyDual, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_JOYDUAL); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", "left Joy-Con states (not connected on the host)", int, h_hid_StatesJoyLeft, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_JOYLEFT); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", "right Joy-Con states (not connected on the host)", int, h_hid_StatesJoyRight, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_JOYRIGHT); }
+HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", "full-key controller states", int, h_hid_StatesFullKey, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_FULLKEY, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", "handheld controller states", int, h_hid_StatesHandheld, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_HANDHELD, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", "dual Joy-Con states (not connected on the host)", int, h_hid_StatesJoyDual, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_JOYDUAL, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", "left Joy-Con states (not connected on the host)", int, h_hid_StatesJoyLeft, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_JOYLEFT, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", "right Joy-Con states (not connected on the host)", int, h_hid_StatesJoyRight, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_JOYRIGHT, dm_bigstack_caller(__builtin_return_address(0))); }
 HLE_FORCE("_ZN2nn3hid14DisconnectNpadERKj", "disconnect a controller; ignored by the host", void, h_hid_Disconnect, const uint32_t *id) { (void)id; }
 static uint32_t g_hold_type;
 HLE_FORCE("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", "Joy-Con hold orientation; the host only records it", void, h_hid_HoldType, int t) { g_hold_type = (uint32_t)t; }
@@ -1832,11 +1918,11 @@ HLE_FORCE("_ZN2nn3kpr13GetKeyCodeMapEPNS0_10KeyCodeMapE", "keyboard layout key c
 
 // ---------- SDK 12 interfaces (Engage): single GetNpadState, mode queries / setters, touch screen, gestures, six-axis details, controller colors, etc. ----------
 // In the original all of these read hid shared memory or go through the hid service; the host has no shared memory and answers from the same front-end state as above. Library functions that only modify the game's own buffers (vibration file parse / generate, ControllerSupportArg SetDefault / SetExplainText) keep running in the SDK
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", "full-key controller current state", void, h_hid_StateFullKey, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_FULLKEY); }
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", "handheld controller current state", void, h_hid_StateHandheld, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_HANDHELD); }
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", "dual Joy-Con current state (not connected on the host)", void, h_hid_StateJoyDual, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_JOYDUAL); }
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", "left Joy-Con current state (not connected on the host)", void, h_hid_StateJoyLeft, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_JOYLEFT); }
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", "right Joy-Con current state (not connected on the host)", void, h_hid_StateJoyRight, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_JOYRIGHT); }
+HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", "full-key controller current state", void, h_hid_StateFullKey, NpadState *s, const uint32_t *id) { fill_at(s, *id, STYLE_FULLKEY, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", "handheld controller current state", void, h_hid_StateHandheld, NpadState *s, const uint32_t *id) { fill_at(s, *id, STYLE_HANDHELD, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", "dual Joy-Con current state (not connected on the host)", void, h_hid_StateJoyDual, NpadState *s, const uint32_t *id) { fill_at(s, *id, STYLE_JOYDUAL, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", "left Joy-Con current state (not connected on the host)", void, h_hid_StateJoyLeft, NpadState *s, const uint32_t *id) { fill_at(s, *id, STYLE_JOYLEFT, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", "right Joy-Con current state (not connected on the host)", void, h_hid_StateJoyRight, NpadState *s, const uint32_t *id) { fill_at(s, *id, STYLE_JOYRIGHT, dm_bigstack_caller(__builtin_return_address(0))); }
 
 static uint32_t g_comm_mode, g_hh_mode;
 HLE_FORCE("_ZN2nn3hid18GetNpadJoyHoldTypeEv", "Joy-Con hold orientation: returns the value that was set", int, h_hid_GetHold, void) { return (int)g_hold_type; }

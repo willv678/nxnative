@@ -628,6 +628,112 @@ static void t_ctl_frames(void) {
     test_frame = 26; CHECK(buttons_of(0, STYLE_FULLKEY) == 0 && !atomic_load(&g_ctl_on), "ctl frames: and then the release");
     test_frame = 0;
 }
+// Rounds of reads and DM_CTL presses held in polls (hle_hid.c round_begin, ctl_poll_step), against a game that reads as Fire Emblem: Three Houses does. Its main thread, in each
+// update, reads player 1's npad twice: its device layer (main+0x9e32bc) and then its pad layer (main+0x53ab18), whose buttons go through KTGL's counters (main+0x5bdd00, one step
+// an update): a trigger on the press, a repeat when the hold passes 11 updates and then every 5th, and a click when a hold of 1 to 3 updates ends or a hold reaches 4.
+typedef struct { uint32_t a, b, c; int prev, trig, rep, click; } ktgl;   // the three counters of one button, and what its menus got so far
+static void ktgl_update(ktgl *k, int down) {
+    int rep = 0;
+    if (down) {
+        if (k->b <= 11) { if (++k->b > 11) rep = 1; }
+        else { uint32_t c = k->c; if (c >= 4) { c = 0; rep = 1; } k->c = c + 1; }
+        uint32_t a0 = k->a; k->a = a0 + 1; if (k->a > 3 && a0 < 4) k->click++;
+    } else { if (k->a - 1 < 3) k->click++; k->a = k->b = k->c = 0; }
+    if (down && !k->prev) k->trig++;
+    k->rep += rep; k->prev = down;
+}
+static const char site_dev, site_pad, site_x, site_y;   // call sites: only their addresses matter
+static uint64_t read_at(const void *site) { NpadState s; fill_at(&s, 0, STYLE_FULLKEY, site); return s.attributes ? s.buttons & 0xffff : 0; }
+static uint64_t g_dev_saw;   // what the device layer's read of the last update saw
+static uint64_t game_update(ktgl *k, uint64_t btn) { g_dev_saw = read_at(&site_dev); uint64_t b = read_at(&site_pad); if (k) ktgl_update(k, (b & btn) != 0); return b; }
+static void rounds_reset(void) {
+    g_mode = 1; dm_pad_players(1); dm_input_set(0, 0, 0, 0, 0); dm_pad_set(0, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0); ctl_poll_cancel();
+    read_at(&site_dev); read_at(&site_dev); memset(g_round, 0, sizeof g_round); test_frame = 0;
+}
+static void t_read_rounds(void) {
+    rounds_reset();
+    // A press that begins and ends between two updates: every reading place of the next update sees it, once (the first place alone used to)
+    script_set(DM_BTN_DOWN, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0);
+    CHECK(game_update(NULL, 0) == DM_BTN_DOWN && g_dev_saw == DM_BTN_DOWN, "rounds: a scripted tap between two updates is read by both places of the next update");
+    CHECK(game_update(NULL, 0) == 0 && g_dev_saw == 0, "rounds: and let go in the update after");
+    dm_input_set(DM_BTN_UP, 0, 0, 0, 0); dm_input_set(0, 0, 0, 0, 0);
+    CHECK(game_update(NULL, 0) == DM_BTN_UP && g_dev_saw == DM_BTN_UP && game_update(NULL, 0) == 0, "rounds: the same for a keyboard tap");
+    dm_pad_set(DM_BTN_A, 0, 0, 0, 0); dm_pad_set(0, 0, 0, 0, 0);
+    CHECK(game_update(NULL, 0) == DM_BTN_A && g_dev_saw == DM_BTN_A && game_update(NULL, 0) == 0, "rounds: and for a controller tap");
+    // A tap that lands between the two reads of one update: the second place reads it there, the first in the next update, and it is one press of two updates
+    ktgl k = {0};
+    CHECK(read_at(&site_dev) == 0, "rounds: nothing yet at the update's first read");
+    script_set(DM_BTN_DOWN, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0);
+    uint64_t b = read_at(&site_pad); ktgl_update(&k, b != 0);
+    CHECK(b == DM_BTN_DOWN, "rounds: a tap between an update's two reads is read by the second");
+    CHECK(game_update(&k, DM_BTN_DOWN) == DM_BTN_DOWN && g_dev_saw == DM_BTN_DOWN, "rounds: and by both in the next update, so the first place sees it too");
+    CHECK(game_update(&k, DM_BTN_DOWN) == 0 && g_dev_saw == 0, "rounds: then let go");
+    CHECK(k.trig == 1 && k.rep == 0 && k.click == 1, "rounds: which the game counts as one press");
+    // One reading place: every read is a round, as before
+    rounds_reset(); script_set(DM_BTN_B, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0);
+    CHECK(buttons_of(0, STYLE_FULLKEY) == DM_BTN_B && buttons_of(0, STYLE_FULLKEY) == 0, "rounds: with one reading place a tap is one read");
+    // Two places that read in different updates are not one round: host time passed between them
+    rounds_reset(); script_set(DM_BTN_X, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0);
+    uint64_t t0 = motion_now; b = read_at(&site_x); motion_now += ROUND_NS;
+    CHECK(b == DM_BTN_X && read_at(&site_y) == 0, "rounds: a place that reads a sample period later begins a new round");
+    script_set(DM_BTN_X, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0); motion_now += ROUND_NS;
+    CHECK(read_at(&site_x) == DM_BTN_X && read_at(&site_y) == DM_BTN_X && read_at(&site_x) == 0 && read_at(&site_y) == 0, "rounds: two places reading at once are one round, and the next round is let go");
+    motion_now = t0;
+    // More reading places than the host keeps: a new round, never a lost press
+    rounds_reset(); static const char many[READ_SITES + 2];
+    script_set(DM_BTN_Y, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0);
+    int seen = 0; for (int i = 0; i < READ_SITES; i++) seen += read_at(&many[i]) == DM_BTN_Y;
+    CHECK(seen == READ_SITES && read_at(&many[READ_SITES]) == 0, "rounds: a round holds READ_SITES places; the next read begins a new one");
+    // An applet in front takes the latches and what a round still held of them
+    rounds_reset(); script_set(DM_BTN_A, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0);
+    CHECK(read_at(&site_dev) == DM_BTN_A, "rounds: a tap read by the first place");
+    dm_input_hold(1); dm_input_hold(0);
+    CHECK(read_at(&site_pad) == 0 && game_update(NULL, 0) == 0, "rounds: an applet's hold drops what the round still had to hand out");
+    // A frame-counted press whose frames no update read in (the main thread ran one update for two presents, or stalled): pressed and let go at the next read, for both places
+    rounds_reset(); memset(&k, 0, sizeof k);
+    key_step a = {0}; a.btn = DM_BTN_DOWN;
+    test_frame = 10; game_update(&k, DM_BTN_DOWN);
+    CHECK(ctl_step_add(&a, 11, 12), "rounds: a press of frame 11 alone queued");
+    test_frame = 12; CHECK(game_update(&k, DM_BTN_DOWN) == DM_BTN_DOWN && g_dev_saw == DM_BTN_DOWN, "rounds: an update that reads in frames 10 and 12 still gets frame 11's press in its buttons");
+    test_frame = 14; CHECK(game_update(&k, DM_BTN_DOWN) == 0 && k.trig == 1 && k.rep == 0, "rounds: as one press");
+    rounds_reset();
+}
+static void t_ctl_polls(void) {
+    rounds_reset();
+    ktgl k = {0}; key_step d = {0}; d.btn = DM_BTN_DOWN; uint64_t got[8], r0 = atomic_load(&g_rounds);
+    // One poll: exactly one update of the game reads it, at both places, however fast the updates come (no frame presented, no time passed between them)
+    CHECK(ctl_poll_add(&d, 1) && atomic_load(&g_poll_on), "polls: a press of one poll queued");
+    CHECK(!ctl_poll_add(&d, 1), "polls: a second one is refused while the first is being read");
+    for (int i = 0; i < 4; i++) { got[i] = game_update(&k, DM_BTN_DOWN); if (i == 0) CHECK(g_dev_saw == DM_BTN_DOWN, "polls: the first place reads the press in the same update"); if (i == 1) CHECK(!atomic_load(&g_poll_on), "polls: done once an update has read it let go"); }
+    CHECK(got[0] == DM_BTN_DOWN && got[1] == 0 && got[2] == 0 && got[3] == 0, "polls: ~p1 is pressed in one update and let go in the next");
+    CHECK(k.trig == 1 && k.rep == 0 && k.click == 1, "polls: one trigger, no repeat, one click");
+    CHECK(atomic_load(&g_rounds) - r0 == 4, "polls: four updates of two reads each are four polls");
+    // Presses one after the other, each queued as soon as the one before is done (what ctl_main does): one trigger each, never a repeat
+    memset(&k, 0, sizeof k); int moves = 0, updates = 0;
+    for (int i = 0; i < 40; i++) { CHECK(ctl_poll_add(&d, 1), "polls: the next press queued"); while (atomic_load(&g_poll_on)) { game_update(&k, DM_BTN_DOWN); updates++; } }
+    game_update(&k, DM_BTN_DOWN); moves = k.trig + k.rep;
+    CHECK(k.trig == 40 && k.rep == 0 && moves == 40 && updates == 80, "polls: 40 presses of ~p1 are 40 triggers in 80 updates, with no repeat");
+    // Three polls: three updates, a click at the release; twenty: KTGL repeats at its 12th and 17th update, three moves from one press
+    memset(&k, 0, sizeof k); CHECK(ctl_poll_add(&d, 3), "polls: three polls queued");
+    for (int i = 0; i < 5; i++) got[i] = game_update(&k, DM_BTN_DOWN);
+    CHECK(got[0] && got[1] && got[2] && !got[3] && !got[4] && k.trig == 1 && k.rep == 0 && k.click == 1, "polls: ~p3 is three updates, still one press");
+    memset(&k, 0, sizeof k); CHECK(ctl_poll_add(&d, 20), "polls: twenty polls queued");
+    updates = 0; while (atomic_load(&g_poll_on)) { game_update(&k, DM_BTN_DOWN); updates++; }
+    CHECK(updates == 21 && k.trig == 1 && k.rep == 2 && k.click == 1, "polls: a hold of 20 updates is a trigger and two repeats in the game's counters");
+    // With one reading place a poll is a read
+    rounds_reset(); CHECK(ctl_poll_add(&d, 2), "polls: two polls queued");
+    CHECK(buttons_of(0, STYLE_FULLKEY) == DM_BTN_DOWN && buttons_of(0, STYLE_FULLKEY) == DM_BTN_DOWN && buttons_of(0, STYLE_FULLKEY) == 0 && !atomic_load(&g_poll_on), "polls: with one reading place ~p2 is two reads");
+    // Given up (the game reads nothing): let go
+    CHECK(ctl_poll_add(&d, 5), "polls: five polls queued"); game_update(NULL, 0); ctl_poll_cancel();
+    CHECK(!atomic_load(&g_poll_on) && game_update(NULL, 0) == 0 && ctl_poll_add(&d, 1), "polls: a press given up is let go, and the next can be queued");
+    game_update(NULL, 0); game_update(NULL, 0);
+    // The same press held in seconds, for comparison: what it is to the game depends on how many updates ran meanwhile (here 2, then 18)
+    memset(&k, 0, sizeof k); script_set(DM_BTN_DOWN, 0, 0, 0, 0); for (int i = 0; i < 2; i++) game_update(&k, DM_BTN_DOWN); script_set(0, 0, 0, 0, 0); game_update(&k, DM_BTN_DOWN);
+    int short_moves = k.trig + k.rep;
+    memset(&k, 0, sizeof k); script_set(DM_BTN_DOWN, 0, 0, 0, 0); for (int i = 0; i < 18; i++) game_update(&k, DM_BTN_DOWN); script_set(0, 0, 0, 0, 0); game_update(&k, DM_BTN_DOWN);
+    CHECK(short_moves == 1 && k.trig + k.rep == 3, "polls: a hold in seconds is one move over 2 updates and three over 18");
+    rounds_reset();
+}
 static void t_rec(void) {
     g_mode = 1; dm_pad_players(1);
     dm_input_set(0, 0, 0, 0, 0); dm_pad_set(0, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0); game_reads();
@@ -1963,6 +2069,8 @@ int main(void) {
     t_touch_sampling();
     t_rec();
     t_ctl_frames();
+    t_read_rounds();
+    t_ctl_polls();
     {   // Nmouse with no device (SDK 21's forms): the pointer range is kept, the merged handle 0 takes settings, the standard mouse and the handle queries report nothing
         int w = 0, h = 0; uint64_t std = 7; uint32_t npad = 9;
         h_hid_NmouseInitT(NULL, 0, 1920, 1080, 1); h_hid_NmouseGetRange(&w, &h);
