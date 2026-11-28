@@ -4,6 +4,9 @@
 //   DM_EXPOSE_SCENE_DEPTH=1    the frame's scene depth in fragment texture slot NXR_SLOT_SCENE_DEPTH of every game render pass (a copy in the passes that attach it)
 //     DM_EXPOSE_SCENE_GBUF=<n> with it: colour attachment <n> (1 to 7) of the pass the scene depth was taken from in fragment texture slot NXR_SLOT_SCENE_GBUF of every game render
 //                              pass that does not attach it (never a copy: the stand-in in those that do). The table is one slot wider with it, and only with it
+//     DM_HALF_RES_AO=1         with it: ambient occlusion computed from the scene depth at half its size (four compute dispatches, dm/gfx/msl/nxr_ao.metal) before a pass that
+//                              may read it, in fragment texture slot NXR_SLOT_HALF_AO; a 1x1 stand-in in the others. The table is six slots wide with it (Half-resolution
+//                              ambient occlusion, below)
 //   DM_TEX_DUMP_DIR=<dir>      each 2D texture the game filled (from its storage, or by a buffer copy of the whole of level 0), once per content hash, as <dir>/<hash>.png,
 //                              with a row in <dir>/manifest.tsv
 //     DM_TEX_DUMP_MIN_DIM=<px> only textures whose width and height are both at least <px>; the others are not hashed either unless DM_TEX_OVERRIDE_DIR needs them
@@ -30,13 +33,15 @@
 #define NXR_REUP_MAX 8             // uploads of one texture's storage, or whole copies into it, that are hashed: past them it is being rewritten (a movie frame, a streamed atlas) and it is left alone
 #define NXR_RB_MAX 2               // readbacks of one texture (nxr_rb_flush): each is a wait on the GPU, so a texture the GPU keeps writing is given up on sooner
 #define NXR_RB_BATCH (64u << 20)   // bytes read back under one wait
+#include "nvn_remix_ao.h"         // DM_HALF_RES_AO: the settings, the targets and the dispatches' constants (shared with dm/gfx/tests/t_remix_halfres_ao.m)
 #include "nvn_remix_grass.h"      // DM_SHELL_GRASS: the constants and the shells' moves (plain C, shared with dm/gfx/tests/t_remix_grass.m)
 #include "nvn_remix_ktx2.h"       // the override files: formats, parser, texture (plain C but for the last, shared with dm/gfx/tests/t_remix_ktx2*)
 
 static int g_nxr_depth_on, g_nxr_ready;   // g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on: declared in nvn_mtl.m, before their first use
 static const char *g_nxr_dump_dir, *g_nxr_ovr_dir;
-static uint64_t g_nxr_fb_rid[4], g_nxr_cur[4];                       // the stand-ins' resource IDs and what each slot holds now, by slot - 1 ([3]: only with DM_EXPOSE_SCENE_GBUF)
-static id<MTLTexture> g_nxr_fb[4];
+static uint64_t g_nxr_fb_rid[5], g_nxr_cur[5];                       // the stand-ins' resource IDs and what each slot holds now, by slot - 1 ([3]: with DM_EXPOSE_SCENE_GBUF or DM_HALF_RES_AO; [4]: with DM_HALF_RES_AO)
+static id<MTLTexture> g_nxr_fb[5];
+static nxr_ao_cfg g_nxr_aoc;                                          // DM_HALF_RES_AO and its settings (g_nxr_ao_on, declared in nvn_mtl.m, is its `on`)
 static int g_nxr_gbuf_n; static id<MTLTexture> g_nxr_gbuf;           // DM_EXPOSE_SCENE_GBUF: the colour attachment's index (0 off), and that attachment (its root) of this frame's scene depth pass so far
 static id<MTLTexture> g_nxr_depth; static uint64_t g_nxr_depth_frame = ~0ull;   // this frame's scene depth so far
 static NSMutableDictionary<NSNumber *, NSNumber *> *g_nxr_have;      // hash -> the kinds the override folder holds (bit 0 albedo, 1 normal, 2 rough), read once at start
@@ -139,7 +144,21 @@ static int nxr_ft_textures(void) {
         if (!g_nxr_depth_on || n < 1 || n > 7) MLOG("DM_EXPOSE_SCENE_GBUF=%s: ignored (it needs DM_EXPOSE_SCENE_DEPTH=1 and a colour attachment index from 1 to 7)", e);
         else { g_nxr_gbuf_n = n; MLOG("DM_EXPOSE_SCENE_GBUF: colour attachment %d of the scene depth's pass in fragment texture slot %d of every render pass that does not attach it (a 1x1 stand-in in the others)", n, NXR_SLOT_SCENE_GBUF); }
     }
-    return g_nxr_any ? NXR_FT_TEXTURES + (g_nxr_gbuf_n != 0) : 1;
+    e = getenv("DM_HALF_RES_AO");
+    if (e && atoi(e) != 0) {
+        char bad[64]; nxr_ao_cfg c;
+        int r = nxr_ao_cfg_parse(e, getenv("DM_HALF_RES_AO_TUNE"), getenv("DM_HALF_RES_AO_FS"), &c, bad, sizeof bad);
+        if (!g_nxr_depth_on) MLOG("DM_HALF_RES_AO=%s: ignored (it needs DM_EXPOSE_SCENE_DEPTH=1)", e);
+        else {
+            if (r) MLOG("[RED] DM_HALF_RES_AO: '%s' of DM_HALF_RES_AO_TUNE or DM_HALF_RES_AO_FS is not a setting this host knows; it is left out", bad);
+            g_nxr_aoc = c; g_nxr_ao_on = 1;
+            char who[96]; if (c.nfs) snprintf(who, sizeof who, "the passes that draw with one of %d named fragment shaders", c.nfs); else snprintf(who, sizeof who, "every pass after the scene depth's that may read it");
+            MLOG("DM_HALF_RES_AO: ambient occlusion at half the scene depth's size in fragment texture slot %d of %s (a 1x1 stand-in in the others); tan(fov/2) %g, radius %g, falloff %g, power %g, %u slices of %u steps, blur %u taps a side within 1/%g of the distance%s",
+                 NXR_SLOT_HALF_AO, who, c.tan_fov, c.radius, c.falloff, c.power, c.slices, c.steps, c.taps, c.sharp, c.forward_z ? ", depth 0 near" : "");
+        }
+    }
+    _Static_assert(NXR_FT_TEXTURES == 4 && NXR_SLOT_SCENE_GBUF == 4, "nxr_ft_slots");
+    return nxr_ft_slots(g_nxr_any, g_nxr_gbuf_n != 0, g_nxr_ao_on);
 }
 static void nxr_slot_set(int i, uint64_t rid) { if (g_nxr_cur[i] == rid) return; g_nxr_cur[i] = rid; [g_ft setTexture:(MTLResourceID){rid} atIndex:(NSUInteger)(NXR_SLOT_SCENE_DEPTH + i)]; }
 // The stand-ins, made at the first render pass: depth 1 (the far plane after the vertex shaders' depth rewrite), a flat normal and roughness 1, the colour ones with alpha 0
@@ -157,11 +176,19 @@ static void nxr_ready(void) {
     rp.depthAttachment.texture = g_nxr_fb[0]; rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.clearDepth = 1; rp.depthAttachment.storeAction = MTLStoreActionStore;
     [[cb renderCommandEncoderWithDescriptor:rp] endEncoding]; [cb commit]; [cb waitUntilCompleted];
     for (int i = 0; i < 3; i++) { res_add(g_nxr_fb[i]); g_nxr_fb_rid[i] = g_nxr_fb[i].gpuResourceID._impl; nxr_slot_set(i, g_nxr_fb_rid[i]); }
-    if (g_nxr_gbuf_n) {   // DM_EXPOSE_SCENE_GBUF's stand-in: all 0
+    if (g_nxr_gbuf_n || g_nxr_ao_on) {   // DM_EXPOSE_SCENE_GBUF's stand-in: all 0 (with DM_HALF_RES_AO alone the table has the slot too, and no slot is left empty)
         static const uint8_t zero[4];
         g_nxr_fb[3] = [g_dev newTextureWithDescriptor:cd]; if (!g_nxr_fb[3]) MDIE("cannot create the stand-in texture of the scene G-buffer slot");
         [g_nxr_fb[3] replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:zero bytesPerRow:4];
         res_add(g_nxr_fb[3]); g_nxr_fb_rid[3] = g_nxr_fb[3].gpuResourceID._impl; nxr_slot_set(3, g_nxr_fb_rid[3]);
+    }
+    if (g_nxr_ao_on) {   // DM_HALF_RES_AO's stand-in: visibility 1, key 0
+        static const uint16_t open[2] = {0x3c00, 0};   // 1.0 as a 16-bit float
+        MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:1 height:1 mipmapped:NO];
+        ad.usage = MTLTextureUsageShaderRead; ad.storageMode = MTLStorageModeShared;
+        g_nxr_fb[4] = [g_dev newTextureWithDescriptor:ad]; if (!g_nxr_fb[4]) MDIE("cannot create the stand-in texture of the half-resolution ambient occlusion slot");
+        [g_nxr_fb[4] replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:open bytesPerRow:4];
+        res_add(g_nxr_fb[4]); g_nxr_fb_rid[4] = g_nxr_fb[4].gpuResourceID._impl; nxr_slot_set(4, g_nxr_fb_rid[4]);
     }
     nxr_grass_ready();
 }
@@ -513,8 +540,10 @@ static inline void nxr_pbr_apply(const uint64_t pbr[2]) {
 //   - the opening pass is not the one before it going on: the host ends and reopens a long pass on the same targets (DM_NVN_PASS_SPLIT, a mid-pass copy, a compute
 //     dispatch), and NVN has no passes, only the targets the game set, so those draws keep the copy the first part opened with, as they would unsplit
 static id<MTLTexture> g_nxr_dsnap; static int g_nxr_dsnap_stale = 1, g_nxr_dsnap_valid, g_nxr_depth_att; static uint64_t g_nxr_depth_rank, g_nxr_dsnaps, g_nxr_dsnap_kept; static const void *g_nxr_last_c0, *g_nxr_last_d; static uint64_t g_nxr_last_nc;   // last_*: the targets of the game pass opened before this one
+static int g_nxr_ao_stale = 1, g_nxr_ao_valid, g_nxr_ao_want;   // DM_HALF_RES_AO: depth was written since the occlusion was computed; it was computed in this frame for this scene depth; a draw of a named fragment shader asked for it
+static inline int nxr_depth_wrote(void) { return g_nxr_depth_att && (!fb_mode() || (g_fb_pass == g_stat_pass && (g_fb_dwrote & FB_DS_DEPTH))); }   // the open pass has the scene depth attached and wrote depth
 static void nxr_pass_end(void) {   // a game render pass ends (rp_end_at), its write record still in place
-    if (g_nxr_depth_att && (!fb_mode() || (g_fb_pass == g_stat_pass && (g_fb_dwrote & FB_DS_DEPTH)))) g_nxr_dsnap_stale = 1;
+    if (nxr_depth_wrote()) g_nxr_dsnap_stale = g_nxr_ao_stale = 1;
     g_nxr_depth_att = 0;
 }
 static uint64_t nxr_depth_copy(int going_on) {   // the copy's resource ID, 0 when it cannot be made. going_on: the pass before, reopened: a copy that exists is kept
@@ -562,6 +591,7 @@ static void nxr_gbuf_adopt(MTL4RenderPassDescriptor *pd, uint64_t f) {   // pd i
     g_nxr_gbuf = g;
     static int nl; if (g && nl++ < 8) MLOG("scene G-buffer: colour attachment %d, %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu", g_nxr_gbuf_n, (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.pixelFormat, (__bridge void *)g, g_stat_pass + 1, (unsigned long long)f);
 }
+static void nxr_ao_pass(int going_on, uint64_t nc);
 // Called as a game render pass opens, the one before it ended
 static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (!g_nxr_ready) nxr_ready();
@@ -575,7 +605,7 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (g_nxr_ovr_on) nxr_ovs_step();
     if (g_nxr_pend.count && f != g_nxr_pend_frame) nxr_dump_flush();
     if (!g_nxr_depth_on) return;
-    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_gbuf = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; }
+    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_gbuf = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_ao_stale = 1; g_nxr_ao_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; }
     id<MTLTexture> dt = pd.depthAttachment.texture ?: pd.stencilAttachment.texture, droot = dt, sroot = g_nxr_depth;
     while (droot.parentTexture) droot = droot.parentTexture;
     while (sroot.parentTexture) sroot = sroot.parentTexture;
@@ -587,6 +617,7 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     uint64_t rid = !g_nxr_depth ? 0 : g_nxr_depth_att ? nxr_depth_copy(going_on) : g_nxr_depth.gpuResourceID._impl;
     nxr_slot_set(0, rid ? rid : g_nxr_fb_rid[0]);
     if (g_nxr_gbuf_n) nxr_gbuf_bind(pd);
+    if (g_nxr_ao_on) nxr_ao_pass(going_on, nc);
     dt = pd.depthAttachment.texture;
     if (!dt || pd.depthAttachment.level || dt.textureType != MTLTextureType2D || dt.sampleCount > 1 || !nxr_pf_depth(dt.pixelFormat) || !(dt.usage & MTLTextureUsageShaderRead)) return;
     uint64_t rank = nc << 48 | (uint64_t)dt.width * dt.height;
@@ -595,7 +626,77 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (g_nxr_gbuf_n) nxr_gbuf_adopt(pd, f);   // before the test below: a later pass of the same rank on the same depth is the latest, and its target the one exposed
     if (dt == g_nxr_depth) return;
     { static int nl; if (nl++ < 8) MLOG("scene depth: %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu (%llu colour targets)", (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)dt.pixelFormat, (__bridge void *)dt, g_stat_pass + 1, (unsigned long long)f, (unsigned long long)nc); }
-    g_nxr_depth = dt; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale
+    g_nxr_depth = dt; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_ao_stale = 1; g_nxr_ao_valid = 0; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale
+}
+
+// ---------- Half-resolution ambient occlusion (DM_HALF_RES_AO) ----------
+// A shader edited outside the chain that computes ambient occlusion from the scene depth pays for it at every pixel of its target: at 3840x2160, 16 and more depth taps a
+// pixel, scattered up to 300 pixels away, were about 5 ms of Fire Emblem: Three Houses' composite on an M2 Pro. Here the host computes it once at half the scene depth's size
+// (a quarter of the pixels, and every tap in a texture a quarter as large), blurs it without crossing depth edges, and the shader reads the result with two gathers
+// (nvn_remix_ao.metal nxr_half_ao_read). The kernels are dm/gfx/msl/nxr_ao.metal; they run in the copy encoder as the host's other dispatches do (dispatch_enc), ordered by
+// its barriers, as a game render pass opens (nxr_pass_open), the pass before it ended.
+//
+// Which passes. The host does not know which shader reads slot NXR_SLOT_HALF_AO, so by default the occlusion is computed for every pass that may: one that opens after the
+// scene depth is known, is not the pass before it going on, draws colour, and either has fewer colour targets than the scene depth's pass (a G-buffer pass and its
+// continuations have as many, and write the depth the occlusion is made from) or does not attach the scene depth. It is computed again only when depth was written since
+// (the record nxr_depth_copy uses). DM_HALF_RES_AO_FS=<key>[,<key>...] names the fragment shaders that read it instead (keys or their beginnings, as grass.tsv's `fs` rows):
+// then it is computed only before a pass in which one of them draws, and a draw of one in an open pass that has none, or whose depth was written since, ends that pass
+// first (nxr_ao_draw), as a draw that samples an attachment of a continued pass does. In every other pass the slot holds what it held: the last result of the frame, or
+// the 1x1 stand-in (visibility 1) before the first.
+//
+// The projection. The host does not know the game's. The kernels need none beyond tan(fov / 2), which shapes the normals only: the depth is taken as reversed with the far
+// plane at infinity (view distance = 1 / d up to a constant; DM_HALF_RES_AO_TUNE's forward=1 for 0 near) and the radius is a fraction of each pixel's own distance.
+// Normals are rebuilt from the depth: the game's own (DM_EXPOSE_SCENE_GBUF) are in an encoding only its shaders know.
+static id<MTLTexture> g_nxr_ao_t[3]; static uint64_t g_nxr_ao_runs;   // the key, the result and the blur's other side (nxr_ao_targets), for the scene depth's size
+static uint64_t nxr_ao_run(void) {   // the result's resource ID, 0 when it cannot be made
+    static id<MTLComputePipelineState> ps[NXR_AO_PASSES]; static int failed;
+    if (failed) return 0;
+    if (!ps[0]) {
+        NSError *e = nil; id<MTLLibrary> lib = host_lib("nxr_ao", &e);
+        for (int i = 0; i < NXR_AO_PASSES && lib; i++) {   // the two blurs are one kernel
+            if (i && !strcmp(nxr_ao_fn[i], nxr_ao_fn[i - 1])) { ps[i] = ps[i - 1]; continue; }
+            id<MTLFunction> fn = [lib newFunctionWithName:@(nxr_ao_fn[i])]; ps[i] = fn ? dev_cps(fn, &e) : nil;
+        }
+        for (int i = 0; i < NXR_AO_PASSES; i++) if (!ps[i]) { failed = 1; ps[0] = nil; MLOG("[RED] DM_HALF_RES_AO: cannot create the kernels: %s; the slot keeps its stand-in", e.localizedDescription.UTF8String); return 0; }
+    }
+    __unsafe_unretained id<MTLTexture> d = g_nxr_depth; uint32_t fw = (uint32_t)d.width, fh = (uint32_t)d.height, w, h; nxr_ao_half(fw, fh, &w, &h);
+    if (!g_nxr_ao_t[0] || g_nxr_ao_t[0].width != w || g_nxr_ao_t[0].height != h) {
+        for (int i = 0; i < 3; i++) if (g_nxr_ao_t[i]) { defer_obj_release(g_nxr_ao_t[i]); g_nxr_ao_t[i] = nil; }
+        if (nxr_ao_targets(g_dev, fw, fh, g_nxr_ao_t)) { RED_ONCE(181, "DM_HALF_RES_AO: cannot create the %ux%u targets", w, h); return 0; }
+        for (int i = 0; i < 3; i++) res_add(g_nxr_ao_t[i]);
+        MLOG("DM_HALF_RES_AO: %ux%u targets for a %ux%u scene depth (R32Float key, two RG16Float)", w, h, fw, fh);
+    }
+    nxr_ao_args plan[NXR_AO_PASSES];
+    nxr_ao_plan(&g_nxr_aoc, fw, fh, w, h, d.gpuResourceID._impl, g_nxr_ao_t[0].gpuResourceID._impl, g_nxr_ao_t[1].gpuResourceID._impl, g_nxr_ao_t[2].gpuResourceID._impl, plan);
+    for (int i = 0; i < NXR_AO_PASSES; i++) {
+        __strong id<MTLBuffer> ab; arena_at at = arena_take(sizeof plan[i], &ab); memcpy(at.cpu, &plan[i], sizeof plan[i]);
+        id<MTL4ComputeCommandEncoder> e = dispatch_enc();   // behind a barrier: each dispatch reads what the one before wrote
+        at_addr(g_ct, at.gpu, 0, "half-resolution AO table slot", 0); enc_c_pso(e, ps[i]);
+        enc_c_dispatch(e, MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1), MTLSizeMake(8, 8, 1));
+    }
+    g_nxr_ao_stale = 0; g_nxr_ao_valid = 1; g_nxr_ao_runs++;
+    if (g_nxr_ao_runs == 1 || g_nxr_ao_runs == 10 || g_nxr_ao_runs == 100 || g_nxr_ao_runs % 10000 == 0)
+        MLOG("DM_HALF_RES_AO: run #%llu (frame %llu, before pass %llu, %ux%u)", (unsigned long long)g_nxr_ao_runs, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass + 1, w, h);
+    return g_nxr_ao_t[1].gpuResourceID._impl;
+}
+// As a game pass opens (nxr_pass_open, before this pass's own depth can become the scene depth): the occlusion for its draws, or what the slot held
+static void nxr_ao_pass(int going_on, uint64_t nc) {
+    int want = g_nxr_ao_want; g_nxr_ao_want = 0;
+    if (!g_nxr_depth) { nxr_slot_set(4, g_nxr_fb_rid[4]); return; }
+    int may = g_nxr_aoc.nfs ? want : !going_on && nc && (nc < g_nxr_depth_rank >> 48 || !g_nxr_depth_att);
+    if (may && (g_nxr_ao_stale || !g_nxr_ao_valid) && !nxr_ao_run()) g_nxr_ao_valid = 0;
+    nxr_slot_set(4, g_nxr_ao_valid ? g_nxr_ao_t[1].gpuResourceID._impl : g_nxr_fb_rid[4]);
+}
+// From draw_, before the draw's pass is opened or drawn into, with DM_HALF_RES_AO_FS: 1 when pr's fragment shader reads the occlusion and the open pass must end for it to
+// be computed first. The pass that opens next (this draw's) computes it
+static int nxr_ao_draw(NvProg *pr) {
+    if (!g_nxr_aoc.nfs) return 0;
+    __unsafe_unretained NvShader *fs = pr->sh[1]; if (!fs) return 0;
+    if (!fs->nxr_ao) fs->nxr_ao = nxr_ao_fs_match(&g_nxr_aoc, fs->key) ? 2 : 1;
+    if (fs->nxr_ao != 2 || !g_nxr_depth) return 0;
+    if (g_nxr_ao_valid && !g_nxr_ao_stale && !(g_enc && nxr_depth_wrote())) return 0;
+    g_nxr_ao_want = 1;
+    return g_enc != nil;
 }
 
 // ---------- Shell grass (DM_SHELL_GRASS) ----------

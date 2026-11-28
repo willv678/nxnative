@@ -182,6 +182,10 @@ check_t_remix_ktx2_mtl: RUN_ENV = MTL_DEBUG_LAYER=1
 t_remix_grass: t_remix_grass.m ../nvn/nvn_remix_grass.h ../nvn/nvn_remix_grass.metal
 	clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -o $@ t_remix_grass.m -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics
 check_t_remix_grass: RUN_ENV = MTL_DEBUG_LAYER=1
+# DM_HALF_RES_AO: the host's kernels (../msl/nxr_ao.metal) with the host's constants and targets (nvn_remix_ao.h), and the fragment side of the contract (nvn_remix_ao.metal)
+t_remix_halfres_ao: t_remix_halfres_ao.m ../nvn/nvn_remix_ao.h ../nvn/nvn_remix_ao.metal ../msl/nxr_ao.metal
+	clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -o $@ t_remix_halfres_ao.m -framework Metal -framework Foundation
+check_t_remix_halfres_ao: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h

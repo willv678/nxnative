@@ -24,6 +24,9 @@ So: anisotropy is not rebuilt, and the two hooks below are new.
 |---|---|
 | `DM_EXPOSE_SCENE_DEPTH=1` | The frame's scene depth in fragment texture slot 1 of every game render pass: the texture itself, or a copy in the passes that attach it |
 | `DM_EXPOSE_SCENE_GBUF=<n>` | With `DM_EXPOSE_SCENE_DEPTH=1`: colour attachment `<n>` (1 to 7) of the scene depth's pass in fragment texture slot 4 of every game render pass that does not attach it ([below](#scene-g-buffer-target-dm_expose_scene_gbuf); branch `nxremix-gbuf`) |
+| `DM_HALF_RES_AO=1` | With `DM_EXPOSE_SCENE_DEPTH=1`: ambient occlusion computed by the host at half the scene depth's size, blurred within depth edges, in fragment texture slot 5 of the passes that may read it ([below](#half-resolution-ambient-occlusion-dm_half_res_ao); branch `worktree-nxremix-p6-host`) |
+| `DM_HALF_RES_AO_FS=<key>[,<key>...]` | With `DM_HALF_RES_AO`: the fragment shaders that read slot 5; the occlusion is computed only before the passes they draw in |
+| `DM_HALF_RES_AO_TUNE=<name>=<value>[,...]` | With `DM_HALF_RES_AO`: the field of view, radius, steps and blur ([Settings](#settings-dm_half_res_ao_tune)) |
 | `DM_TEX_DUMP_DIR=<dir>` | Each 2D texture uploaded from the game's storage, once per content hash, as `<dir>/<hash>.png`, with a row in `<dir>/manifest.tsv`. The host makes the folder |
 | `DM_TEX_DUMP_MIN_DIM=<px>` | With `DM_TEX_DUMP_DIR`: only textures whose width and height are both at least `<px>` (512 leaves out interface pieces and icons). The others are not hashed either, unless `DM_TEX_OVERRIDE_DIR` is set |
 | `DM_TEX_DUMP_SCENE=1` | With `DM_TEX_DUMP_DIR`: nothing is dumped at upload. Each `DM_CTL` `texdump_scene` line (Mac) dumps the 2D textures fragment shaders bind in the next frame ([below](#one-frames-textures-texdump_scene)) |
@@ -45,11 +48,12 @@ The translated shaders read every texture through their argument block (a buffer
 | 1 | `NXR_SLOT_SCENE_DEPTH` | The scene depth or its copy, or a 1x1 `Depth32Float` of 1.0 | `depth2d<float> nxr_scene_depth [[texture(1)]]` |
 | 2 | `NXR_SLOT_NORMAL` | The normal map of the draw's override, or 1x1 RGBA8 (128, 128, 255, 0) | `texture2d<float> nxr_normal [[texture(2)]]` |
 | 3 | `NXR_SLOT_ROUGH` | The roughness map of the draw's override, or 1x1 RGBA8 (255, 255, 255, 0) | `texture2d<float> nxr_rough [[texture(3)]]` |
-| 4 | `NXR_SLOT_SCENE_GBUF` | Only with `DM_EXPOSE_SCENE_GBUF`: that colour attachment of the scene depth's pass, or 1x1 RGBA8 (0, 0, 0, 0) | `texture2d<float> nxr_scene_gbuf [[texture(4)]]` |
+| 4 | `NXR_SLOT_SCENE_GBUF` | Only with `DM_EXPOSE_SCENE_GBUF`: that colour attachment of the scene depth's pass, or 1x1 RGBA8 (0, 0, 0, 0). With `DM_HALF_RES_AO` alone the slot exists and holds that stand-in | `texture2d<float> nxr_scene_gbuf [[texture(4)]]` |
+| 5 | `NXR_SLOT_HALF_AO` | Only with `DM_HALF_RES_AO`: the half-size occlusion, `RG16Float` (R visibility, 1 open; G the texel's depth key), or 1x1 `RG16Float` (1, 0) | `texture2d<float> nxr_half_ao [[texture(5)]]` |
 
 Rules for a shader that uses them:
 
-- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on. Index 4 exists only on a host started with `DM_EXPOSE_SCENE_GBUF` (and `DM_EXPOSE_SCENE_DEPTH=1`): a shader that declares `[[texture(4)]]` must run only there.
+- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on. Index 4 exists only on a host started with `DM_EXPOSE_SCENE_GBUF` (and `DM_EXPOSE_SCENE_DEPTH=1`): a shader that declares `[[texture(4)]]` must run only there, or on a host started with `DM_HALF_RES_AO`. Index 5 exists only on a host started with `DM_HALF_RES_AO=1` (and `DM_EXPOSE_SCENE_DEPTH=1`), which makes the table six slots wide: a shader that declares `[[texture(5)]]` must run only there.
 - No sampler slot is reserved. Declare the sampler in the shader: `constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);`.
 - A slot always holds a texture. `get_width() > 1` tells a real one from the stand-in; the two colour stand-ins also have alpha 0.
 - Vertex, compute and mesh stages get nothing.
@@ -98,6 +102,85 @@ Open:
 Every game render pass that opens afterwards in the frame and does not attach that texture (any of its eight colour attachments, compared by root) has it in fragment texture slot 4, `texture2d<float> nxr_scene_gbuf [[texture(4)]]`. No copy is made, unlike the depth: a pass that attaches it, the G-buffer pass itself and any decal pass that blends into it, reads the stand-in, a 1x1 `RGBA8Unorm` of 0, as do the passes before the frame's first qualifying pass. `get_width() > 1` tells the real one. The values are the game's own encoding in the target's own format; the host does not decode them.
 
 With the switch on, the fragment argument table has five texture slots; unset or 0, it keeps four (or one with no hook) and nothing else changes. Without `DM_EXPOSE_SCENE_DEPTH=1`, or with `<n>` outside 1 to 7, the switch is ignored with one log line. The log names the switch at start and each newly exposed texture (the first eight): `scene G-buffer: colour attachment 1, 1920x1080 Metal format 70 mtl=0x… from pass N of frame F`. The same limits as the depth hold for barriers and render-target recycling (above). Not run in a game yet: the host builds with it.
+
+## Half-resolution ambient occlusion: DM_HALF_RES_AO
+
+`DM_HALF_RES_AO=1`, together with `DM_EXPOSE_SCENE_DEPTH=1`, on the branch `worktree-nxremix-p6-host` (from `nxremix-gbuf`). Off by default; without `DM_EXPOSE_SCENE_DEPTH=1` it is ignored with one log line.
+
+Why: the remix composite computes ambient occlusion in its own fragment shader, 16 and more scene depth taps a pixel, up to 300 pixels away. At 3840x2160 that was about 5 ms of a 10 ms composite on an M2 Pro (the recipe's Phase 5 report), mostly cache misses in a 33 MB depth texture. The host computes the same occlusion once at half the scene depth's size and the shader reads the result.
+
+### What the host does
+
+As a game render pass opens (`nxr_pass_open`, the pass before it ended), four compute dispatches over a `ceil(W/2) x ceil(H/2)` grid, in the copy encoder the host's other dispatches use, each behind a barrier (`nvn_remix.inc` `nxr_ao_run`; the kernels are `dm/gfx/msl/nxr_ao.metal`, built into the host with its other shaders):
+
+| Dispatch | Reads | Writes | What |
+|---|---|---|---|
+| `nxr_ao_key` | The scene depth | `R32Float` key | One depth texel of each 2x2 block (texel (i, j) is depth texel (2i, 2j)) as its key, k = d for a reversed depth buffer, 1 - d for a forward one |
+| `nxr_ao_gtao` | The key | `RG16Float` | The horizon-based occlusion of Jimenez et al. (as XeGTAO has it, and as the recipe's `gtao.metal`): 2 slices of 4 steps each way by default, normals rebuilt from the key. R is the visibility, G the key |
+| `nxr_ao_blur`, x | That | A second `RG16Float` | A Gaussian (2 taps a side by default) whose taps count by how close their distance is to the centre's, and not at all past 1/33 of it |
+| `nxr_ao_blur`, y | That | The first `RG16Float` | The same along y. This is the texture in slot 5 |
+
+The three targets are private textures made at the first run and made again when the scene depth's size changes (12 bytes a half-size texel: 25 MB at 3840x2160). With the switch unset none is made, no kernel is loaded, the table keeps its slot count and the call sites are untaken branches.
+
+What it does not do:
+
+- **Contact shadows.** They march towards the sun, and the sun's direction is in the game's own constants, which the host does not read. The second channel holds the depth key instead, which is what makes the read below cheap. The recipe's contact shadow march stays in its shader.
+- **The game's own normals.** `DM_EXPOSE_SCENE_GBUF` exposes the G-buffer target, but its encoding is the game's (Three Houses: octahedral world normals in an `RGB10A2`), and a host kernel that decoded it would be a rule for one game. Normals come from the depth, as in the recipe's module.
+- **The projection.** The host does not know it. As in the recipe's module, view distance is taken as 1 / k up to a constant (a reversed depth buffer with the far plane at infinity; near enough for a finite far plane), the radius is a fraction of each pixel's own distance, and only tan(fov / 2) is needed, for the shape of the normals.
+
+### Which passes get it
+
+The host does not know which shader reads slot 5. By default the occlusion is computed for every pass that may: one that opens after the frame's scene depth is known, is not the pass before it going on (a long pass the host ended and reopened), draws colour, and either has fewer colour targets than the scene depth's pass or does not attach the scene depth. A G-buffer pass and its continuations have as many targets and are still writing the depth, so they get none. It is computed again only when depth was written since (the same record the depth copy uses), so a run of passes that only test depth share one result. In every other pass the slot holds what it held: the frame's last result, or the stand-in before the first.
+
+How many runs a frame that is in Three Houses has not been measured (the log gives it: `DM_HALF_RES_AO: run #N (frame F, before pass P, 1920x1080)` at the 1st, 10th and 100th). Each costs about 1.6 ms at 3840x2160, so more than one or two a frame gives the gain back. `DM_HALF_RES_AO_FS=<key>[,<key>...]` is for that: it names the fragment shaders that read slot 5 (keys or their beginnings, as `grass.tsv`'s `fs` rows; up to 32). Then the occlusion is computed only before a pass in which one of them draws: a draw of one in an open pass that has no current result (none yet, or depth written since, by an earlier pass or by this one) ends that pass first, as a draw that samples an attachment of a continued pass does, and the pass reopens with the result. One run a frame for one composite draw. For the recipe: the key of the composite shader it edits.
+
+### The read in a fragment shader
+
+`dm/gfx/nvn/nvn_remix_ao.metal` is the fragment side, written and tested here, not compiled into the host:
+
+```
+// on the fragment entry point
+depth2d<float> nxr_scene_depth [[texture(1)]], texture2d<float> nxr_half_ao [[texture(5)]]
+// in place of the occlusion taps; gl_FragCoord is the [[position]] input of a pass as large as the scene depth
+float vis = nxr_half_ao_read(nxr_half_ao, nxr_scene_depth, gl_FragCoord.xy);
+```
+
+It reads the pixel's own depth once and gathers the four half-size texels around it twice (visibility and key): 9 texel reads in place of 16 and more depth taps, 8 of them in a texture a quarter the size. The four are weighted bilinearly and by how close their distance is to the pixel's (none past 1 / `NXR_AO_SHARP` of it, 1/33 as the blur), so a pixel on the near side of a depth edge takes nothing from the far side; where none of the four is close (a thin object between them) the nearest in depth is used. `nxr_half_ao_has(nxr_half_ao)` (`get_width() > 1`) tells the real texture from the stand-in, for a shader that keeps its own occlusion as the fallback; `nxr_half_ao_read` returns 1 for the stand-in. With `forward=1` in the settings, define `NXR_AO_FORWARD_Z` in the shader too.
+
+The values are comparable with the recipe's `nxr_gtao` at `NXR_GTAO_QUAD 0` (the same integral, radius, falloff and power; the noise differs, and the blur replaces the quad sharing). `nxr_gtao_shade` applies as before.
+
+### Settings: DM_HALF_RES_AO_TUNE
+
+`DM_HALF_RES_AO_TUNE=<name>=<value>[,<name>=<value>...]`, read once at start. A name the host does not know or a value out of range is left out with one red line and the rest is kept.
+
+| Name | Default | Range | What |
+|---|---|---|---|
+| `fov` | 0.4142 | 0.01 to 10 | tan of half the vertical field of view (0.4142: 45 degrees), the recipe's `NXR_TAN_HALF_FOV_Y` |
+| `radius` | 0.06 | above 0, to 1 | The search radius as a fraction of the pixel's distance (`NXR_GTAO_RADIUS`) |
+| `falloff` | 0.6 | 0 to under 1 | Occluders begin to fade at this fraction of the radius |
+| `power` | 1.4 | above 0, to 8 | Contrast of the result |
+| `slices` | 2 | 1 to 8 | Directions per pixel |
+| `steps` | 4 | 1 to 16 | Steps each way per direction |
+| `taps` | 2 | 1 to 4 | The blur's taps each side |
+| `sharp` | 33 | 1 to 1000 | A blur tap counts within 1 / sharp of the centre's distance. The shader's `NXR_AO_SHARP` should match |
+| `forward` | 0 | 0 or 1 | 1: a depth buffer with 0 near |
+
+### What was checked, and what a run has to show
+
+`t_remix_halfres_ao` (Metal validation on) runs the host's kernels, compiled from the same file, with the host's own constants and targets (`nvn_remix_ao.h`: `nxr_ao_plan`, `nxr_ao_targets`, shared with `nxr_ao_run`), and draws `nxr_half_ao_read` at full size; [the table below](#what-is-and-is-not-checked) has its results. What it does not run is the host's encoding of them: the Metal 4 compute encoder, the argument table and the pass rules above have been compiled, not executed.
+
+For the first run with a game:
+
+1. `DM_EXPOSE_SCENE_DEPTH=1 DM_HALF_RES_AO=1` with stock shaders: the picture must be identical to a run without (nothing reads slot 5). The log names the switch at start, the targets once (`DM_HALF_RES_AO: 1920x1080 targets for a 3840x2160 scene depth`) and the runs. Compare the frame's GPU time with the run without: the difference is the runs' cost.
+2. Count the runs a frame from `run #10` and `run #100`'s frame numbers. More than one: set `DM_HALF_RES_AO_FS` to the composite shader's key.
+3. With a composite that reads slot 5: the occlusion against the recipe's own at the same settings. A frame around the picture or halos at silhouettes would be this hook's; the test finds neither.
+
+Open:
+
+- A draw of a named shader that itself writes depth in a pass with the scene depth attached ends the pass at every such draw. A composite does not write depth; not guarded.
+- The occlusion is of the depth as it is when the pass opens. A pass that writes depth and reads the occlusion sees its own later writes only through `DM_HALF_RES_AO_FS`' split.
+- The same limits as the depth hold for barriers (`DM_NVN_BARRIER=game`) and render-target recycling.
+- iOS: not built.
 
 ## Application pool for a higher render resolution
 
@@ -422,6 +505,20 @@ The branch `nxremix-grass2` (from `nxremix-overnight`) changes, after the first 
 | `nvn_remix_grass.h`, `nvn_remix_grass.metal` | `nxr_grass_slope`; `nxr_grass` takes a weight, `nxr_grass_weight` reads the register bit | Not called |
 | `dm/gfx/tests/t_remix_grass.m` | Draws with the bias; a floor over the ground, a rolled camera, the register bit and the weight | Tests only |
 
+The branch `worktree-nxremix-p6-host` (from `nxremix-gbuf`) adds, for [Half-resolution ambient occlusion](#half-resolution-ambient-occlusion-dm_half_res_ao):
+
+| Place | What changed | Cost with the switches unset |
+|---|---|---|
+| `nvn_remix.inc` `nxr_ft_textures`, `nxr_ready` | `DM_HALF_RES_AO` and its two switches are read; the table's slot count is `nxr_ft_slots` (6 with it); the slot 4 and slot 5 stand-ins | As before: 1, 4 or 5 slots |
+| `nvn_remix.inc` `nxr_pass_open`, `nxr_pass_end` | `nxr_ao_pass`: the occlusion for this pass, or what the slot held; a depth write marks it stale beside the depth copy | One untaken branch on `g_nxr_ao_on` (inside the `DM_EXPOSE_SCENE_DEPTH` path) |
+| `nvn_mtl.m` `draw_`, beside the continued-pass split | `nxr_ao_draw`: with `DM_HALF_RES_AO_FS`, a draw of a named fragment shader ends the open pass when it has no current occlusion | One untaken branch on `g_nxr_ao_on` |
+| `NvShader` | One byte: whether `DM_HALF_RES_AO_FS` names the shader | An unused field |
+| `g_red_once` | 181 (one new red line) | An unused entry |
+| `dm/gfx/msl/nxr_ao.metal` | New: the three kernels, built into the host's shader library | Never loaded |
+| `dm/gfx/nvn/nvn_remix_ao.h`, `nvn_remix_ao.metal` | New: the settings, targets and constants (plain C, shared with the test); the fragment module (not compiled into the host) | Not called |
+| `dm/gfx/tests` | `t_remix_halfres_ao.m` and its build rule | Tests only |
+| `docs/env_switches.tsv` | Three rows | Documentation |
+
 The hooks change nothing in the shader translation chain. The branch does pin the chain by hand, for testing against the installed Fire Emblem: Three Houses app only (not for upstream): `dmsh_chain.h` names `ac039319bdb1`, the chain of that app's libraries, and `dmsh_abi.h` sets `DMSH_BLEND_ROUND_BITS` back to 2, the layout those libraries were built with (`main` has 3 since PR #3348; `DMSH_ROUND_F16` does not fit and is never sent, which changes nothing on a Mac whose GPU converts 16-bit float targets toward zero). The other ABI difference, `DMSH_MWA_FC`, needs nothing: the host sets it only on a library that declares it. On this branch `test_nsp_chain.py`'s four header tests and `t_rop_round`'s five forced-F16 checks fail because of the pin.
 
 ## Build and test path
@@ -458,7 +555,7 @@ Suggested first checks, in order:
 The override reader's tests need no game and can be run against any folder of the asset factory's output:
 
 ```
-make -C dm/gfx/tests GAME=010055D009F78000 check_t_remix_ktx2 check_t_remix_ktx2_mtl
+make -C dm/gfx/tests GAME=010055D009F78000 check_t_remix_ktx2 check_t_remix_ktx2_mtl check_t_remix_halfres_ao
 dm/gfx/tests/t_remix_ktx2 <folder of .ktx2 files>
 ```
 
@@ -488,6 +585,9 @@ cd dm/gfx/tests && ./t_remix_grass /tmp/grass.png
 | The hooks with a switch set | Not run: no dump, no override in a draw and no depth binding or depth copy has been seen working in a game. What is tested is the override files' path from bytes to a Metal texture, and the pool switch's arithmetic. Whether 6144 MB is enough for the 4K patch is Track 1's measurement, not checked here |
 | `scripts/regress.py check --games` (AGENTS.md asks for it on a host change) | Not run, for the same reason. Owed before this goes anywhere near `main` |
 | iOS | Not built |
+| Half-resolution occlusion: the host (`worktree-nxremix-p6-host`) | Builds and links, `--check-tables` passes, no warning on its lines or in the three new files. Not run in a game: no dispatch has been encoded by `nxr_ao_run` outside a build |
+| Half-resolution occlusion: `t_remix_halfres_ao` (Metal validation on, Apple M2 Pro) | Passes, 51 checks. Unset is off, reads nothing else, allocates nothing on the device and leaves the slot count; the targets are exactly half at 1920x1080, 2560x1440, 3200x1800, 3840x2160 and 1281x721 (641x361), made one after the other and run each time; the far plane and a flat wall are open, the crease of a floor and a wall reads 0.54 against 0.94 on the open floor; the half-size result read at full size is within 0.02 of the same kernels at full size on average; across a depth edge that lies between two half-size texels, a side of visibility 0.2 and a side of 1 keep their values through a 4-tap blur and the full-size read to within 0.002, and mix by more than 0.2 when there is no depth edge; the stand-in reads 1 |
+| Half-resolution occlusion: GPU time, same test, 3840x2160, median of 9, four repeats a command buffer | Occlusion at full size 5.1 ms (6.4 ms with the blur); at half size the key, occlusion and blur 1.6 ms, the full-size read 0.4 ms: 2.0 ms in all, 2.6 times faster than the full-size occlusion alone, on an idle GPU; with another process drawing, 8.4 ms against 4.3 ms (2.0 times). A synthetic depth (a floor, a wall, relief); the game's frame has not been timed |
 | Shell grass: the host (`nxremix-grass`) | Builds and links, `--check-tables` passes, no warning on its lines. Not run in a game: no draw has been repeated by this code outside the test below, which draws with the same constants and moves but through the plain Metal API, not through `draw_` |
 | Shell grass: the host (`nxremix-grass2`) | Builds and links, `--check-tables` passes, no warning on its lines. Not run in a game: the bias and the register word have been drawn only by the test below |
 | Shell grass: `t_remix_grass` on `nxremix-grass2` (Metal validation on, Apple M2 Pro) | Passes, 18 checks. Beside the first ten: with the bias, the same pixels are blades over the ground as with the root's depth, and the same blade in each (0 of 208,922 differ); a floor 5 cm over the ground, drawn first or last, lets no blade through, and with `stand 1` 46,092 blade pixels stand on it; the camera rolled 20 degrees keeps its blades (189,942 both ways); a tagged texture in another register than the albedo's, or weight 0, leaves every pixel the albedo; weight 0.5 leaves 69% of the blade pixels |
