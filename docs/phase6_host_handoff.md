@@ -56,7 +56,7 @@ Contact shadows and SSR stay in the recipe's shader: the host has neither the su
 - Measured in the test on this M2 Pro at 3840x2160, on a synthetic depth: the occlusion at full size 5.1 ms; at half size 1.6 ms for the host's four dispatches plus 0.4 ms for the full-size read (2.6 times faster on an idle GPU, 2.0 times with another process drawing). About 3 ms back per frame if the composite's own occlusion was the 5 ms Phase 5 measured. Not measured in the game.
 - **Set `DM_HALF_RES_AO_FS`.** Without it the host computes the occlusion before every pass that could read it and again after each pass that writes depth, which may be several times a frame in this game (not measured). The log's `DM_HALF_RES_AO: run #10` and `run #100` lines carry frame numbers: with the key set they should be 9 and 90 frames apart from run #1.
 - First run with stock shaders and the switch on: the picture must not change. A red line `DM_HALF_RES_AO: cannot create the kernels` would mean the host's shader library lacks them (a stale build).
-- Not executed anywhere yet: the host's own encoding of the dispatches (Metal 4 compute encoder, argument table) and the pass rules. The test runs the same kernels with the same constants through the plain Metal API.
+- Executed offline, in `t_remix_ao_host`: the host itself (`nvn_mtl.m`, the switch on) on synthetic frames, under Metal validation: the pass hook, the four dispatches in the Metal 4 copy encoder, the targets, the slot 5 binding, the result read back. Not executed anywhere: a pass with draws, so the reopened pass after a `DM_HALF_RES_AO_FS` split and a shader reading slot 5 inside the host. That is the first thing a run shows.
 
 ## 2. The Save List and `DM_CTL`
 
@@ -75,7 +75,7 @@ A~p1
 
 `<keys>~p<n>` holds the press for exactly n updates of the game (n rounds of its input reads), lets go, and returns when the game has read it let go. Each `Down~p1` is one trigger and no repeat, whatever the frame rate, `DM_DETCLOCK` or a stall does. Keep n under 12. The log line `DM_CTL: press 0x8000 read in 1 polls (...)` confirms each one; `frame` now also logs the polls so far.
 
-Why one 0.08 s tap moved three rows there, and not on the fast-travel map: `DM_DETCLOCK`. The guest clock stands still between two presents, and the game's limiter lets an update through at once when no time has passed, so the main thread runs updates back to back through every other present's interval. A 3D scene's update fills the interval (about one update); the Save List's does not (tens). 0.08 s is then a hold of 17 updates or more: a trigger and two repeats. This is read from the game's limiter and the host's clock; the run evidence is the Phase 5 Save List log (main thread 455 ms of CPU a second at 57 presents a second). `~p<n>` is exact under it: one poll is one update however fast they come.
+Why one 0.08 s tap moved three rows there, and not on the fast-travel map: `DM_DETCLOCK`. The guest clock stands still between two presents, and the game's limiter lets an update through at once when no time has passed, so the main thread runs updates back to back through every other present's interval. A 3D scene's update fills the interval (about one update); the Save List's does not (tens). 0.08 s is then a hold of 17 updates or more: a trigger and two repeats. This is read from the game's limiter and the host's clock; the run evidence is in the Phase 5 logs (main thread 400 to 620 ms of CPU a second with `DM_DETCLOCK` from the title on, about 100 in the two runs without it), and `t_hid`'s `t_detclock_model` has both as a model: three moves or more on a light menu, one in a 3D scene. `~p<n>` is exact under it: one poll is one update however fast they come.
 
 To measure it: `frame` twice, a few seconds apart, on the Save List and in a 3D scene; polls per frame is the game's updates per present. Game speed in menus under `DM_DETCLOCK` follows from the same thing (menu animations run fast), which does not matter to a capture but does to anything timed in frames there.
 
@@ -84,7 +84,7 @@ Not explained: frame-counted presses that "did nothing". If `Down~p1` still misb
 ## Tests
 
 ```
-make -C dm/gfx/tests GAME=010055D009F78000 check_t_remix_halfres_ao check_t_remix_ktx2 check_t_remix_ktx2_mtl check_t_remix_grass
+make -C dm/gfx/tests GAME=010055D009F78000 check_t_remix_halfres_ao check_t_remix_ao_host check_t_remix_ktx2 check_t_remix_ktx2_mtl check_t_remix_grass
 make -C dm/host/tests GAME=010055D009F78000
 python3 dm/tools/tests/test_docs.py
 ```
@@ -94,8 +94,9 @@ python3 dm/tools/tests/test_docs.py
 | `dmhost` for `010055D009F78000`, with `CHAIN_PIN=ac039319bdb1:2` and without | Both build and link, `--check-tables` passes; the pinned one holds `ac039319bdb1` and not the tree's chain |
 | Compiler warnings | None: a full rebuild prints no warning. The 60 it printed before, all in code these branches did not write, are fixed by declarations alone (`nvn_mtl.m`, `nvn_geometry.inc`, `nvn_wline.inc`, `nvn_remix.inc`'s `nxr_grass_bind`, `hle_sdk16.c`) |
 | `t_remix_halfres_ao`, Metal validation on | 51 checks pass |
+| `t_remix_ao_host`, Metal validation on: the host's own pass hook and dispatches on synthetic frames | 17 checks pass |
 | `t_remix_ktx2`, `t_remix_ktx2_mtl`, `t_remix_grass` | 3,831, 682 and 18 checks pass |
-| `dm/host/tests` (`make run`) | All pass; `t_hid` 677 checks (602 before), also under the thread sanitizer |
+| `dm/host/tests` (`make run`) | All pass; `t_hid` 682 checks (602 before), also under the thread sanitizer |
 | `test_docs`, `test_env_switches`, `test_gfx_tests_makefile`, `test_lint_c`, `test_architecture`, `test_dmsh_abi`, `test_host_msl`, `test_player_env`, `test_nsp_env_checks` | Pass |
 | `test_nsp_chain`, `t_rop_round` | Pass (they failed on the branches below this one: the hand-written pin) |
 | All of `dm/tools/tests`, each file on its own as CI runs them (174 files, with `capstone`, `lz4` and `zstandard` in a scratch environment: the system Python has none) | 172 pass. The other two did not run for want of their setup, and touch nothing here: `test_make_shared_fonts` needs `fontTools`, `test_uepak_v8` needs `DM_GAME` set. `test_residency_naming` failed on the upstream base too (a start-up probe's command buffer, PR #3348); fixed here in one line |
