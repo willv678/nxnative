@@ -395,11 +395,13 @@ static double ao_chain(id<MTLTexture> depth, __strong id<MTLTexture> t[3]) {
     return run(cb) / g_reps;
 }
 // worst: every pixel a surface with relief and every surface a source, so every ray that stays in the picture ends in a hit; else the corner (a sunlit floor, a dim wall)
-// out: [0] the median of all, [1] the fastest, [2] the same rays at full size, [3] the occlusion's chain; and, each run's own times set against each other (what else draws on
-// this GPU comes and goes between runs, so medians taken apart cross), the lower quartile of the 11 ratios, which a burst in most of the runs still leaves standing:
-// [4] all / the occlusion's chain, [5] all / the rays at full size, [6] the half-size rays / the rays at full size, [7] the fastest all among the runs in which the occlusion's chain took under 1.75 ms (-1: fewer than three such runs, too few to tell a quiet GPU from a gap)
+// out: [0] the median of all, [1] the fastest, [2] the same rays at full size, [3] the occlusion's chain. What else draws on this GPU comes and goes between samples and
+// lengthens a short pass more than a long one, so nothing is judged from those: the rest is taken only from the samples in which the occlusion's chain, measured beside
+// it, took no more than its known time on an idle M2 Pro (1.6 ms at 3840x2160, by the pixel; under 1.75 ms there), and only when there are three or more of them:
+// [4] the least of all / the occlusion's chain, [5] of all / the rays at full size, [6] of the half-size rays / the rays at full size, [7] the fastest all; each -1
+// when there were too few such samples. The least, since a burst that falls between a sample's own measurements only ever makes a ratio larger
 static void time_scene(uint32_t fw, uint32_t fh, int worst, double out[8]) {
-    enum { RUNS = 11 };
+    enum { RUNS = 11 }; const double quiet = 1.75 * ((double)fw * fh) / (3840.0 * 2160.0);
     nxr_gi_cfg c, call; nxr_gi_cfg_parse("1", NULL, &c, NULL, 0); nxr_gi_cfg_parse("1", "checker=0", &call, NULL, 0); nxr_ao_cfg ao; nxr_ao_cfg_parse("1", NULL, NULL, &ao, NULL, 0);
     nxr_camera cam = {.wv = {{1, 0, 0, 0}, {0, 0.9f, 0.436f, 0}, {0, -0.436f, 0.9f, 0}}, .flags = {1, 1, 0, 0}}; cam.reproj[0] = cam.reproj[5] = cam.reproj[10] = cam.reproj[15] = 1; cam.reproj[12] = 0.002f;   // a camera that moves: the history's full path
     float *raw, *rgba; corner(fw, fh, 6, worst, 1, worst ? 1.0f : 0.02f, &raw, &rgba); float *gb = malloc((size_t)fw * fh * 4 * sizeof *gb);
@@ -415,31 +417,30 @@ static void time_scene(uint32_t fw, uint32_t fh, int worst, double out[8]) {
         if (i >= 0) { tr[i] = a; tt[i] = b; rd[i] = r; all[i] = a + b + r; ft[i] = f; aot[i] = o; }
     }
     g_reps = 1;
-    double ra[RUNS], rf[RUNS], rt[RUNS], idle = -1; int nidle = 0; for (int i = 0; i < RUNS; i++) { ra[i] = all[i] / aot[i]; rf[i] = all[i] / ft[i]; rt[i] = tr[i] / ft[i]; if (aot[i] < 1.75) { nidle++; if (idle < 0 || all[i] < idle) idle = all[i]; } }
-    if (nidle < 3) idle = -1;
-    qsort(ra, RUNS, sizeof(double), cmp_d); qsort(rf, RUNS, sizeof(double), cmp_d); qsort(rt, RUNS, sizeof(double), cmp_d);
+    double ra[RUNS], rf[RUNS], rt[RUNS], idle = -1; int nidle = 0; for (int i = 0; i < RUNS; i++) if (aot[i] < quiet) { ra[nidle] = all[i] / aot[i]; rf[nidle] = all[i] / ft[i]; rt[nidle] = tr[i] / ft[i]; if (idle < 0 || all[i] < idle) idle = all[i]; nidle++; }
+    qsort(ra, (size_t)nidle, sizeof(double), cmp_d); qsort(rf, (size_t)nidle, sizeof(double), cmp_d); qsort(rt, (size_t)nidle, sizeof(double), cmp_d);
     double *v[6] = {tr, tt, rd, all, ft, aot}; for (int k = 0; k < 6; k++) qsort(v[k], RUNS, sizeof(double), cmp_d);
     printf("  %ux%u %s: rays %.2f ms, blur and history %.2f ms at %ux%u; the full-size read %.2f ms; %.2f ms in all (fastest %.2f). The same rays at full size: %.2f ms. DM_HALF_RES_AO's four dispatches in the same runs: %.2f ms (fastest %.2f)\n",
            fw, fh, worst ? "worst case" : "corner", tr[RUNS / 2], tt[RUNS / 2], half.w, half.h, rd[RUNS / 2], all[RUNS / 2], all[0], ft[RUNS / 2], aot[RUNS / 2], aot[0]);
-    out[0] = all[RUNS / 2]; out[1] = all[0]; out[2] = ft[RUNS / 2]; out[3] = aot[RUNS / 2]; out[4] = ra[RUNS / 4]; out[5] = rf[RUNS / 4]; out[6] = rt[RUNS / 4]; out[7] = idle;
+    out[0] = all[RUNS / 2]; out[1] = all[0]; out[2] = ft[RUNS / 2]; out[3] = aot[RUNS / 2]; out[4] = nidle >= 3 ? ra[0] : -1; out[5] = nidle >= 3 ? rf[0] : -1; out[6] = nidle >= 3 ? rt[0] : -1; out[7] = nidle >= 3 ? idle : -1;
 }
 static void t_time(void) {
-    static const uint32_t sizes[][2] = {{2560, 1440}, {3200, 1800}, {3840, 2160}};
+    static const uint32_t sizes[][2] = {{2560, 1440}, {3200, 1800}, {3840, 2160}}; int judged = 0;
     printf("GPU time on %s, median (and fastest) of 11:\n", dev.name.UTF8String);
     for (size_t si = 0; si < sizeof sizes / sizeof sizes[0]; si++) @autoreleasepool {
         uint32_t fw = sizes[si][0], fh = sizes[si][1]; double wc[8], cn[8];
         time_scene(fw, fh, 0, cn); time_scene(fw, fh, 1, wc);
-        // Ratios of each run's own times (the lower quartile of the 11), with room: 0.27, 0.14 and 0.84 were seen on an idle GPU at 3840x2160
-        CHECK(wc[5] < 0.6, "%ux%u: the half-size pass with its history and its read takes less than 0.6 of the rays alone for every pixel at full size (%.2f of them, run by run)", fw, fh, wc[5]);
-        CHECK(wc[6] < 0.4, "%ux%u: the rays at half size take less than 0.4 of the rays at full size (%.2f)", fw, fh, wc[6]);
-        CHECK(wc[4] < 1.4 && cn[4] < 1.4, "%ux%u: all of it takes less than 1.4 of DM_HALF_RES_AO's four dispatches, run by run (%.2f of them in the worst case, %.2f on the corner)", fw, fh, wc[4], cn[4]);
-        if (fw == 3840) {   // the budget: under 1.5 ms at 3840x2160 with the composite's read. Held to it in the runs in which the GPU was this test's alone, which DM_HALF_RES_AO's known 1.6 ms tells
-            printf("  the budget at 3840x2160, 1.5 ms with the read, where three or more of the 11 runs had DM_HALF_RES_AO's four dispatches under 1.75 ms (1.6 ms on an idle M2 Pro): ");
-            if (wc[7] < 0 && cn[7] < 0) printf("there was none: something else was drawing, the times above are longer than the pass's own and the budget is not judged\n");
-            else printf("%.2f ms in the worst case, %.2f ms on the corner (-1: too few such runs)\n", wc[7], cn[7]);
-            CHECK(wc[7] < 1.5 && cn[7] < 1.5, "3840x2160: on an idle GPU the pass, its history and the composite's read fit in 1.5 ms (%.2f ms in the worst case, %.2f on the corner)", wc[7], cn[7]);
-        }
+        // Each holds for a scene whose samples found the GPU quiet (time_scene), and is not judged for one that did not. 0.27, 0.14 and 0.84 were seen at 3840x2160
+        printf("  %ux%u, of the samples taken on a quiet GPU: all / the full-size rays %.2f (worst case), the half-size rays / the full-size rays %.2f, all / DM_HALF_RES_AO's four dispatches %.2f (worst case) and %.2f (corner); the fastest all %.2f and %.2f ms (-1: too few quiet samples, not judged)\n",
+               fw, fh, wc[5], wc[6], wc[4], cn[4], wc[7], cn[7]);
+        judged += (wc[7] >= 0) + (cn[7] >= 0);
+        CHECK(wc[5] < 0.5, "%ux%u: the half-size pass with its history and its read takes less than half of the rays alone for every pixel at full size (%.2f of them)", fw, fh, wc[5]);
+        CHECK(wc[6] < 0.3, "%ux%u: the rays at half size take less than 0.3 of the rays at full size (%.2f)", fw, fh, wc[6]);
+        CHECK(wc[4] < 1.15 && cn[4] < 1.15, "%ux%u: all of it takes less than 1.15 of DM_HALF_RES_AO's four dispatches (%.2f of them in the worst case, %.2f on the corner)", fw, fh, wc[4], cn[4]);
+        if (fw == 3840)   // the budget: under 1.5 ms at 3840x2160 with the composite's read
+            CHECK(wc[7] < 1.5 && cn[7] < 1.5, "3840x2160: on a quiet GPU the pass, its history and the composite's read fit in 1.5 ms (%.2f ms in the worst case, %.2f on the corner)", wc[7], cn[7]);
     }
+    printf("  %d of the 6 scenes were judged%s\n", judged, judged < 6 ? ": something else was drawing on this GPU during the others, whose times above are longer than the pass's own" : "");
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
