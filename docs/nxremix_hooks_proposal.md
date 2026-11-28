@@ -24,6 +24,7 @@ So: anisotropy is not rebuilt, and the two hooks below are new.
 |---|---|
 | `DM_EXPOSE_SCENE_DEPTH=1` | The frame's scene depth in fragment texture slot 1 of every game render pass: the texture itself, or a copy in the passes that attach it |
 | `DM_EXPOSE_SCENE_GBUF=<n>` | With `DM_EXPOSE_SCENE_DEPTH=1`: colour attachment `<n>` (1 to 7) of the scene depth's pass in fragment texture slot 4 of every game render pass that does not attach it ([below](#scene-g-buffer-target-dm_expose_scene_gbuf); branch `nxremix-gbuf`) |
+| `DM_NXR_HALF_KERNEL=<file>` | With `DM_EXPOSE_SCENE_DEPTH=1`: a compute kernel from that Metal source file, run once a frame on the scene depth; its half-size output in fragment texture slot 5 from the first pass after the scene depth's passes ([below](#half-size-kernel-dm_nxr_half_kernel); branch `nxremix-gbuf`). `DM_NXR_HALF_FUNC=<name>` names the kernel (default `nxr_half`) |
 | `DM_TEX_DUMP_DIR=<dir>` | Each 2D texture uploaded from the game's storage, once per content hash, as `<dir>/<hash>.png`, with a row in `<dir>/manifest.tsv`. The host makes the folder |
 | `DM_TEX_DUMP_MIN_DIM=<px>` | With `DM_TEX_DUMP_DIR`: only textures whose width and height are both at least `<px>` (512 leaves out interface pieces and icons). The others are not hashed either, unless `DM_TEX_OVERRIDE_DIR` is set |
 | `DM_TEX_DUMP_SCENE=1` | With `DM_TEX_DUMP_DIR`: nothing is dumped at upload. Each `DM_CTL` `texdump_scene` line (Mac) dumps the 2D textures fragment shaders bind in the next frame ([below](#one-frames-textures-texdump_scene)) |
@@ -46,10 +47,11 @@ The translated shaders read every texture through their argument block (a buffer
 | 2 | `NXR_SLOT_NORMAL` | The normal map of the draw's override, or 1x1 RGBA8 (128, 128, 255, 0) | `texture2d<float> nxr_normal [[texture(2)]]` |
 | 3 | `NXR_SLOT_ROUGH` | The roughness map of the draw's override, or 1x1 RGBA8 (255, 255, 255, 0) | `texture2d<float> nxr_rough [[texture(3)]]` |
 | 4 | `NXR_SLOT_SCENE_GBUF` | Only with `DM_EXPOSE_SCENE_GBUF`: that colour attachment of the scene depth's pass, or 1x1 RGBA8 (0, 0, 0, 0) | `texture2d<float> nxr_scene_gbuf [[texture(4)]]` |
+| 5 | `NXR_SLOT_HALF` | Only with `DM_NXR_HALF_KERNEL`: the kernel's half-size RGBA16Float output, or 1x1 `RGBA16Float` (1, 1, 1, 1) | `texture2d<float> nxr_half [[texture(5)]]` |
 
 Rules for a shader that uses them:
 
-- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on. Index 4 exists only on a host started with `DM_EXPOSE_SCENE_GBUF` (and `DM_EXPOSE_SCENE_DEPTH=1`): a shader that declares `[[texture(4)]]` must run only there.
+- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on. Index 4 exists only on a host started with `DM_EXPOSE_SCENE_GBUF` (and `DM_EXPOSE_SCENE_DEPTH=1`): a shader that declares `[[texture(4)]]` must run only there. Index 5 exists only on a host started with a `DM_NXR_HALF_KERNEL` that compiled (index 4 then exists too, with its stand-in unless `DM_EXPOSE_SCENE_GBUF` is set).
 - No sampler slot is reserved. Declare the sampler in the shader: `constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);`.
 - A slot always holds a texture. `get_width() > 1` tells a real one from the stand-in; the two colour stand-ins also have alpha 0.
 - Vertex, compute and mesh stages get nothing.
@@ -98,6 +100,27 @@ Open:
 Every game render pass that opens afterwards in the frame and does not attach that texture (any of its eight colour attachments, compared by root) has it in fragment texture slot 4, `texture2d<float> nxr_scene_gbuf [[texture(4)]]`. No copy is made, unlike the depth: a pass that attaches it, the G-buffer pass itself and any decal pass that blends into it, reads the stand-in, a 1x1 `RGBA8Unorm` of 0, as do the passes before the frame's first qualifying pass. `get_width() > 1` tells the real one. The values are the game's own encoding in the target's own format; the host does not decode them.
 
 With the switch on, the fragment argument table has five texture slots; unset or 0, it keeps four (or one with no hook) and nothing else changes. Without `DM_EXPOSE_SCENE_DEPTH=1`, or with `<n>` outside 1 to 7, the switch is ignored with one log line. The log names the switch at start and each newly exposed texture (the first eight): `scene G-buffer: colour attachment 1, 1920x1080 Metal format 70 mtl=0x… from pass N of frame F`. The same limits as the depth hold for barriers and render-target recycling (above). Not run in a game yet: the host builds with it.
+
+## Half-size kernel: DM_NXR_HALF_KERNEL
+
+`DM_NXR_HALF_KERNEL=<file>`, together with `DM_EXPOSE_SCENE_DEPTH=1`, lets a recipe run one compute kernel of its own on the scene depth each frame and read the result in its fragment shaders: ambient occlusion or a depth pyramid computed once at half size instead of in every pixel of a full-size pass. The file is Metal source. The host compiles it when the device is made (`newLibraryWithSource`, the language version macOS gives by default), takes the function `nxr_half` (`DM_NXR_HALF_FUNC=<name>` names another) and makes a compute pipeline of it. The contract:
+
+```metal
+kernel void nxr_half(depth2d<float> depth [[texture(0)]],
+                     texture2d<float, access::write> out [[texture(1)]],
+                     uint2 gid [[thread_position_in_grid]])
+```
+
+- `depth` is the scene depth texture itself, level 0, with the game's values (the same texture as slot 1 in a pass that does not attach it).
+- `out` is a host texture, `RGBA16Float`, ceil(w/2) x ceil(h/2) of the depth, made again when the depth's size changes. What its texels mean is the kernel's business.
+- The grid is exactly `out`'s size (`dispatchThreads`): every `gid` is one texel of `out`, and none lies outside it.
+- Nothing else is bound: no buffer, no sampler slot (a `constexpr sampler` in the file works), no constants of the game's.
+
+When it runs: at most once a frame, in a compute encoder of its own, before the first game render pass that opens while the frame has a scene depth and that neither attaches that depth nor passes the rank test itself (a pass that does is one of the scene depth's passes, and the kernel waits for the pass after them). For Fire Emblem: Three Houses that should be the deferred lighting pass after the G-buffer. A pass that keeps the scene depth attached for testing does not start it; the next pass without it does. If a higher-ranked depth is adopted later in the same frame, the kernel is not run again and its result is kept; the log says so once.
+
+From the pass it ran before until the frame's last pass, fragment texture slot 5 holds `out`: `texture2d<float> nxr_half [[texture(5)]]`. Before that pass, and in a frame where the kernel did not run, the slot holds a 1x1 `RGBA16Float` of (1, 1, 1, 1), so `get_width() > 1` tells a result and a shader that multiplies by the stand-in changes nothing.
+
+With the switch on and the kernel compiled, the fragment argument table has six texture slots (slot 4 holds its stand-in unless `DM_EXPOSE_SCENE_GBUF` is set); unset, nothing changes. A file that cannot be read or does not compile, a missing function, or one that is not a kernel gives one `[RED]` line with the compiler's first lines, and the hook stays off: the table keeps its width, so a fragment shader that declares `[[texture(5)]]` must not be loaded then. Without `DM_EXPOSE_SCENE_DEPTH=1` the switch is ignored with one log line. The log names the kernel and file at start and the first eight runs: `half-size kernel: frame F, before pass N, scene depth 3840x2160 mtl=0x… -> 1920x1080 RGBA16Float in fragment texture slot 5`. The deferred encoder (`nvn_rec.h`) gained `dispatchThreads` for it. Not run in a game yet: the host builds with it, and the contract's signature compiles with `xcrun metal`.
 
 ## Application pool for a higher render resolution
 

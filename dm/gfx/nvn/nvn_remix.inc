@@ -4,6 +4,9 @@
 //   DM_EXPOSE_SCENE_DEPTH=1    the frame's scene depth in fragment texture slot NXR_SLOT_SCENE_DEPTH of every game render pass (a copy in the passes that attach it)
 //     DM_EXPOSE_SCENE_GBUF=<n> with it: colour attachment <n> (1 to 7) of the pass the scene depth was taken from in fragment texture slot NXR_SLOT_SCENE_GBUF of every game render
 //                              pass that does not attach it (never a copy: the stand-in in those that do). The table is one slot wider with it, and only with it
+//     DM_NXR_HALF_KERNEL=<file> with it: a compute kernel from that Metal source file, run once a frame on the scene depth before the first pass after the scene depth's passes;
+//                              its half-size RGBA16Float output in fragment texture slot NXR_SLOT_HALF from that pass to the frame's end (Half-size kernel, below).
+//       DM_NXR_HALF_FUNC=<name> the kernel's name in the file (default nxr_half)
 //   DM_TEX_DUMP_DIR=<dir>      each 2D texture the game filled (from its storage, or by a buffer copy of the whole of level 0), once per content hash, as <dir>/<hash>.png,
 //                              with a row in <dir>/manifest.tsv
 //     DM_TEX_DUMP_MIN_DIM=<px> only textures whose width and height are both at least <px>; the others are not hashed either unless DM_TEX_OVERRIDE_DIR needs them
@@ -18,6 +21,7 @@
 // block. A shader edited outside the chain declares `depth2d<float> d [[texture(1)]]`, `texture2d<float> n [[texture(2)]]`, `texture2d<float> r [[texture(3)]]` on its entry
 // point and samples them with a constexpr sampler. A slot always holds a texture once the first render pass has opened: a 1x1 stand-in when there is nothing to expose, so
 // get_width() > 1 tells a real one. With DM_EXPOSE_SCENE_GBUF a fourth, `texture2d<float> g [[texture(4)]]`, follows the same rule (its stand-in is 1x1 RGBA8, all 0).
+// With DM_NXR_HALF_KERNEL a fifth, `texture2d<float> nxr_half [[texture(5)]]`: the kernel's output, or 1x1 RGBA16Float, all 1.0.
 //
 // <hash> is XXH64 (seed 0) of level 0, layer 0 of the texture in its own format and row order (deswizzled, blocks as stored, rows of whole blocks), as 16 lowercase hex digits
 // (nxr_xxh64 and nxr_hash_rows in nvn_remix_ktx2.h, which t_remix_ktx2 checks against the reference values). It is taken in three places, all of the same bytes:
@@ -27,6 +31,7 @@
 #define NXR_SLOT_ROUGH 3
 #define NXR_FT_TEXTURES 4          // the fragment argument table's texture slots with a hook on: slot 0 as before, then the three above
 #define NXR_SLOT_SCENE_GBUF 4      // DM_EXPOSE_SCENE_GBUF: a fifth slot, in the table only when that switch is on
+#define NXR_SLOT_HALF 5            // DM_NXR_HALF_KERNEL: a sixth slot, in the table only when that switch is on (slot 4 then holds its stand-in unless DM_EXPOSE_SCENE_GBUF is on too)
 #define NXR_REUP_MAX 8             // uploads of one texture's storage, or whole copies into it, that are hashed: past them it is being rewritten (a movie frame, a streamed atlas) and it is left alone
 #define NXR_RB_MAX 2               // readbacks of one texture (nxr_rb_flush): each is a wait on the GPU, so a texture the GPU keeps writing is given up on sooner
 #define NXR_RB_BATCH (64u << 20)   // bytes read back under one wait
@@ -35,8 +40,11 @@
 
 static int g_nxr_depth_on, g_nxr_ready;   // g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on: declared in nvn_mtl.m, before their first use
 static const char *g_nxr_dump_dir, *g_nxr_ovr_dir;
-static uint64_t g_nxr_fb_rid[4], g_nxr_cur[4];                       // the stand-ins' resource IDs and what each slot holds now, by slot - 1 ([3]: only with DM_EXPOSE_SCENE_GBUF)
-static id<MTLTexture> g_nxr_fb[4];
+static uint64_t g_nxr_fb_rid[5], g_nxr_cur[5];                       // the stand-ins' resource IDs and what each slot holds now, by slot - 1 ([3]: only with DM_EXPOSE_SCENE_GBUF or DM_NXR_HALF_KERNEL, [4]: only with the latter)
+static id<MTLTexture> g_nxr_fb[5];
+static id<MTLComputePipelineState> g_nxr_half_ps; static id<MTL4ArgumentTable> g_nxr_half_at; static MTLSize g_nxr_half_tg;   // DM_NXR_HALF_KERNEL: the kernel (nil: off), its table (textures 0 and 1) and threadgroup size
+static id<MTLTexture> g_nxr_half; static uint64_t g_nxr_half_frame = ~0ull; static const void *g_nxr_half_src;                   // its output, the frame it last ran in, and the scene depth it read then
+static void nxr_half_start(void);
 static int g_nxr_gbuf_n; static id<MTLTexture> g_nxr_gbuf;           // DM_EXPOSE_SCENE_GBUF: the colour attachment's index (0 off), and that attachment (its root) of this frame's scene depth pass so far
 static id<MTLTexture> g_nxr_depth; static uint64_t g_nxr_depth_frame = ~0ull;   // this frame's scene depth so far
 static NSMutableDictionary<NSNumber *, NSNumber *> *g_nxr_have;      // hash -> the kinds the override folder holds (bit 0 albedo, 1 normal, 2 rough), read once at start
@@ -139,7 +147,8 @@ static int nxr_ft_textures(void) {
         if (!g_nxr_depth_on || n < 1 || n > 7) MLOG("DM_EXPOSE_SCENE_GBUF=%s: ignored (it needs DM_EXPOSE_SCENE_DEPTH=1 and a colour attachment index from 1 to 7)", e);
         else { g_nxr_gbuf_n = n; MLOG("DM_EXPOSE_SCENE_GBUF: colour attachment %d of the scene depth's pass in fragment texture slot %d of every render pass that does not attach it (a 1x1 stand-in in the others)", n, NXR_SLOT_SCENE_GBUF); }
     }
-    return g_nxr_any ? NXR_FT_TEXTURES + (g_nxr_gbuf_n != 0) : 1;
+    nxr_half_start();
+    return g_nxr_half_ps ? NXR_SLOT_HALF + 1 : g_nxr_any ? NXR_FT_TEXTURES + (g_nxr_gbuf_n != 0) : 1;
 }
 static void nxr_slot_set(int i, uint64_t rid) { if (g_nxr_cur[i] == rid) return; g_nxr_cur[i] = rid; [g_ft setTexture:(MTLResourceID){rid} atIndex:(NSUInteger)(NXR_SLOT_SCENE_DEPTH + i)]; }
 // The stand-ins, made at the first render pass: depth 1 (the far plane after the vertex shaders' depth rewrite), a flat normal and roughness 1, the colour ones with alpha 0
@@ -157,11 +166,19 @@ static void nxr_ready(void) {
     rp.depthAttachment.texture = g_nxr_fb[0]; rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.clearDepth = 1; rp.depthAttachment.storeAction = MTLStoreActionStore;
     [[cb renderCommandEncoderWithDescriptor:rp] endEncoding]; [cb commit]; [cb waitUntilCompleted];
     for (int i = 0; i < 3; i++) { res_add(g_nxr_fb[i]); g_nxr_fb_rid[i] = g_nxr_fb[i].gpuResourceID._impl; nxr_slot_set(i, g_nxr_fb_rid[i]); }
-    if (g_nxr_gbuf_n) {   // DM_EXPOSE_SCENE_GBUF's stand-in: all 0
+    if (g_nxr_gbuf_n || g_nxr_half_ps) {   // DM_EXPOSE_SCENE_GBUF's stand-in: all 0 (with DM_NXR_HALF_KERNEL alone the slot is in the table, and holds this)
         static const uint8_t zero[4];
         g_nxr_fb[3] = [g_dev newTextureWithDescriptor:cd]; if (!g_nxr_fb[3]) MDIE("cannot create the stand-in texture of the scene G-buffer slot");
         [g_nxr_fb[3] replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:zero bytesPerRow:4];
         res_add(g_nxr_fb[3]); g_nxr_fb_rid[3] = g_nxr_fb[3].gpuResourceID._impl; nxr_slot_set(3, g_nxr_fb_rid[3]);
+    }
+    if (g_nxr_half_ps) {   // DM_NXR_HALF_KERNEL's stand-in: 1x1 RGBA16Float, all 1.0
+        static const uint16_t one[4] = {0x3C00, 0x3C00, 0x3C00, 0x3C00};
+        MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
+        hd.usage = MTLTextureUsageShaderRead; hd.storageMode = MTLStorageModeShared;
+        g_nxr_fb[4] = [g_dev newTextureWithDescriptor:hd]; if (!g_nxr_fb[4]) MDIE("cannot create the stand-in texture of the half-size kernel's slot");
+        [g_nxr_fb[4] replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:one bytesPerRow:8];
+        res_add(g_nxr_fb[4]); g_nxr_fb_rid[4] = g_nxr_fb[4].gpuResourceID._impl; nxr_slot_set(4, g_nxr_fb_rid[4]);
     }
     nxr_grass_ready();
 }
@@ -562,6 +579,56 @@ static void nxr_gbuf_adopt(MTL4RenderPassDescriptor *pd, uint64_t f) {   // pd i
     g_nxr_gbuf = g;
     static int nl; if (g && nl++ < 8) MLOG("scene G-buffer: colour attachment %d, %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu", g_nxr_gbuf_n, (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.pixelFormat, (__bridge void *)g, g_stat_pass + 1, (unsigned long long)f);
 }
+// Half-size kernel (DM_NXR_HALF_KERNEL=<file>, with DM_EXPOSE_SCENE_DEPTH=1). The file is Metal source, compiled when the device is made (the language version this macOS gives
+// a source library by default); its kernel, named nxr_half unless DM_NXR_HALF_FUNC names another, is
+//     kernel void nxr_half(depth2d<float> depth [[texture(0)]], texture2d<float, access::write> out [[texture(1)]], uint2 gid [[thread_position_in_grid]])
+// depth is the scene depth itself (level 0, the game's values: nxr_pass_open), out a host texture of ceil(w/2) x ceil(h/2), RGBA16Float, made again when the depth's size changes.
+// The grid is exactly out's size (dispatchThreads), so every gid is a texel of out; what a texel means is the kernel's business. Nothing else is bound: no buffer, no sampler
+// (a constexpr sampler in the file works), no constants.
+// It runs at most once a frame, in a compute encoder of its own, before the first game render pass that opens while a scene depth is held and that neither attaches it nor is
+// about to take its place (a pass that passes the rank test is one of the scene depth's passes, not the pass after them): for a deferred renderer, the lighting pass after the
+// G-buffer. From that pass to the frame's end slot NXR_SLOT_HALF holds out; before it, and in a frame where the kernel did not run, a 1x1 RGBA16Float of (1, 1, 1, 1), so
+// get_width() > 1 tells a result. A higher-ranked depth adopted later in the frame is not run on: the result stays the first one's (one log line)
+static void nxr_half_start(void) {
+    const char *path = getenv("DM_NXR_HALF_KERNEL"); if (!path || !*path) return;
+    if (!g_nxr_depth_on) { MLOG("DM_NXR_HALF_KERNEL=%s: ignored (it needs DM_EXPOSE_SCENE_DEPTH=1)", path); return; }
+    const char *fn = getenv("DM_NXR_HALF_FUNC"); if (!fn || !*fn) fn = "nxr_half";
+    NSError *e = nil; NSString *src = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:&e];
+    id<MTLLibrary> lib = src ? dev_lib(src, &e) : nil; if (lib) e = nil;   // a library that compiled may still carry warnings in the error
+    id<MTLFunction> f = lib ? [lib newFunctionWithName:@(fn)] : nil; int kern = f && f.functionType == MTLFunctionTypeKernel;
+    id<MTLComputePipelineState> ps = kern ? dev_cps(f, &e) : nil; id<MTL4ArgumentTable> at = nil;
+    if (ps) { MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 2; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]); }
+    if (!at) {
+        const char *why = !src ? "the file cannot be read" : !lib ? "it does not compile" : !f ? "the file has no such function" : !kern ? "that function is not a kernel" : !ps ? "its compute pipeline cannot be made" : "its argument table cannot be made";
+        char msg[1200] = ""; if (e) { snprintf(msg, sizeof msg, "%s", e.localizedDescription.UTF8String ?: ""); int nl = 0; for (char *c = msg; *c; c++) if (*c == '\n' && ++nl == 6) { *c = 0; break; } }   // the compiler's first lines
+        MLOG("[RED] DM_NXR_HALF_KERNEL=%s, kernel %s: %s; the hook stays off%s%s", path, fn, why, *msg ? "\n" : "", msg);
+        return;
+    }
+    NSUInteger tw = ps.threadExecutionWidth ?: 1, th = ps.maxTotalThreadsPerThreadgroup / tw ?: 1;
+    g_nxr_half_ps = ps; g_nxr_half_at = at; g_nxr_half_tg = MTLSizeMake(tw, th, 1);
+    MLOG("DM_NXR_HALF_KERNEL: kernel %s of %s runs once a frame on the scene depth, before the first pass after its passes; its half-size RGBA16Float output in fragment texture slot %d from that pass on (a 1x1 stand-in of 1.0 before it)", fn, path, NXR_SLOT_HALF);
+}
+static void nxr_half_run(uint64_t f) {   // from nxr_pass_open: no render encoder is open, and the opening pass does not attach g_nxr_depth
+    __unsafe_unretained id<MTLTexture> d = g_nxr_depth; NSUInteger w = (d.width + 1) / 2, h = (d.height + 1) / 2;
+    g_nxr_half_frame = f;   // once a frame, also when the output cannot be made
+    if (!g_nxr_half || g_nxr_half.width != w || g_nxr_half.height != h) {
+        MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:h mipmapped:NO];
+        hd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; hd.storageMode = MTLStorageModePrivate;
+        if (g_nxr_half) defer_obj_release(g_nxr_half);
+        g_nxr_half = [g_dev newTextureWithDescriptor:hd];
+        if (!g_nxr_half) { static int once; if (!once++) MLOG("[RED] half-size kernel: cannot create its %lux%lu output", (unsigned long)w, (unsigned long)h); return; }
+        res_add(g_nxr_half);
+    }
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    id<MTL4ComputeCommandEncoder> ce = enc_c_begin();   // waits for the work before it (queue barrier): the depth's passes; its end barrier orders the pass that opens next after it
+    [ce setArgumentTable:g_nxr_half_at]; [ce setComputePipelineState:g_nxr_half_ps];
+    [g_nxr_half_at setTexture:d.gpuResourceID atIndex:0]; [g_nxr_half_at setTexture:g_nxr_half.gpuResourceID atIndex:1];
+    [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:g_nxr_half_tg];
+    enc_c_end(ce); args_dirty_all();
+    g_nxr_half_src = (__bridge const void *)d; nxr_slot_set(4, g_nxr_half.gpuResourceID._impl);
+    static int nl; if (nl++ < 8) MLOG("half-size kernel: frame %llu, before pass %llu, scene depth %lux%lu mtl=%p -> %lux%lu RGBA16Float in fragment texture slot %d", (unsigned long long)f, g_stat_pass + 1, (unsigned long)d.width, (unsigned long)d.height, (__bridge void *)d, (unsigned long)w, (unsigned long)h, NXR_SLOT_HALF);
+}
+static inline void nxr_half_step(uint64_t f) { if (g_nxr_half_ps && g_nxr_depth && !g_nxr_depth_att && g_nxr_half_frame != f) nxr_half_run(f); }
 // Called as a game render pass opens, the one before it ended
 static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (!g_nxr_ready) nxr_ready();
@@ -575,7 +642,7 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     if (g_nxr_ovr_on) nxr_ovs_step();
     if (g_nxr_pend.count && f != g_nxr_pend_frame) nxr_dump_flush();
     if (!g_nxr_depth_on) return;
-    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_gbuf = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; }
+    if (f != g_nxr_depth_frame) { g_nxr_depth_frame = f; g_nxr_depth = nil; g_nxr_gbuf = nil; g_nxr_depth_rank = 0; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_last_c0 = g_nxr_last_d = NULL; if (g_nxr_half_ps) { nxr_slot_set(4, g_nxr_fb_rid[4]); g_nxr_half_src = NULL; } }
     id<MTLTexture> dt = pd.depthAttachment.texture ?: pd.stencilAttachment.texture, droot = dt, sroot = g_nxr_depth;
     while (droot.parentTexture) droot = droot.parentTexture;
     while (sroot.parentTexture) sroot = sroot.parentTexture;
@@ -588,13 +655,14 @@ static void nxr_pass_open(MTL4RenderPassDescriptor *pd) {
     nxr_slot_set(0, rid ? rid : g_nxr_fb_rid[0]);
     if (g_nxr_gbuf_n) nxr_gbuf_bind(pd);
     dt = pd.depthAttachment.texture;
-    if (!dt || pd.depthAttachment.level || dt.textureType != MTLTextureType2D || dt.sampleCount > 1 || !nxr_pf_depth(dt.pixelFormat) || !(dt.usage & MTLTextureUsageShaderRead)) return;
+    if (!dt || pd.depthAttachment.level || dt.textureType != MTLTextureType2D || dt.sampleCount > 1 || !nxr_pf_depth(dt.pixelFormat) || !(dt.usage & MTLTextureUsageShaderRead)) { nxr_half_step(f); return; }
     uint64_t rank = nc << 48 | (uint64_t)dt.width * dt.height;
-    if (!nc || rank < g_nxr_depth_rank) return;
+    if (!nc || rank < g_nxr_depth_rank) { nxr_half_step(f); return; }
     g_nxr_depth_rank = rank;
     if (g_nxr_gbuf_n) nxr_gbuf_adopt(pd, f);   // before the test below: a later pass of the same rank on the same depth is the latest, and its target the one exposed
     if (dt == g_nxr_depth) return;
     { static int nl; if (nl++ < 8) MLOG("scene depth: %lux%lu Metal format %lu mtl=%p from pass %llu of frame %llu (%llu colour targets)", (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)dt.pixelFormat, (__bridge void *)dt, g_stat_pass + 1, (unsigned long long)f, (unsigned long long)nc); }
+    if (g_nxr_half_src && g_nxr_half_frame == f) { static int once; if (!once++) MLOG("half-size kernel: frame %llu's scene depth changed in pass %llu, after the kernel ran on the one before (mtl=%p); its result is kept (logged once)", (unsigned long long)f, g_stat_pass + 1, g_nxr_half_src); }
     g_nxr_depth = dt; g_nxr_dsnap_stale = 1; g_nxr_dsnap_valid = 0; g_nxr_depth_att = 1;   // this pass attaches it: its writes make the copy stale
 }
 
