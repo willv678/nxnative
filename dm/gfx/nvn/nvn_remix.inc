@@ -813,7 +813,7 @@ static void nxr_grass_block(void) {
 }
 // From draw_, after the fragment shader's arguments: the constants of this draw. A draw that gets shells has a block in the frame arena, its own constants (mode 1) and
 // then each shell's (mode 2), which the shells that follow bind in turn
-static void nxr_grass_bind(id<MTLCommandEncoder> en, NvShader *fs, const p_draw *dw, const p_draw_idx *di) {
+static void nxr_grass_bind(id en, NvShader *fs, const p_draw *dw, const p_draw_idx *di) {
     (void)en;
     if (g_nxr_gshell) {
         if (g_nxr_gblk_pass != g_pass.serial) nxr_grass_block();   // the shell opened another pass (a pass split): the block again, in an arena that pass's submission keeps

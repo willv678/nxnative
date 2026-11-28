@@ -349,7 +349,10 @@ HLE_FORCE("_ZN2nn4diag6detail7PutImplERKNS0_11LogMetaDataEPKcm", "game log → h
 static void diag_abort(uint32_t res, void *lr) {
     module_t *m = module_of(lr);
     LOG("game called nn::diag abort: Result %#x, call site %s+%#llx", res, m ? m->name : "?", m ? (unsigned long long)((uint8_t *)lr - m->base) : (unsigned long long)(uintptr_t)lr);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wframe-address"   // the caller's frame: this function is entered through its big-stack entry, whose frame is the game's
     dm_backtrace((uint64_t)__builtin_frame_address(1));
+#pragma clang diagnostic pop
     die("game aborted");
 }
 HLE_FORCE("_ZN2nn4diag6detail9AbortImplEv", "game aborted", void, h_diag_Abort0, void) { diag_abort(0, dm_bigstack_caller(__builtin_return_address(0))); }
