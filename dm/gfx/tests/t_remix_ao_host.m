@@ -52,9 +52,134 @@ static int bad_texels(float key, uint32_t *w, uint32_t *h) {
     return bad;
 }
 
-int main(void) { @autoreleasepool {
+// ---------- DM_CAMERA_BLOCK and DM_HALF_RES_TEMPORAL (./t_remix_ao_host temporal) ----------
+// Programs as shader_load would hand them over, from source. The scene's: a triangle into two colour targets, its vertex shader's key in the camera table, with a uniform
+// block bound that holds the camera's matrix where the table says. The reader's: a full-screen triangle whose fragment function reads the camera block in fragment buffer 26
+// and the two half-size textures, as a shader edited outside the chain does
+static prog_t *program(id<MTLLibrary> lib, const char *vf, const char *ff, const char *vkey, const char *fkey, uint64_t serial) {
+    NvProg *pr = [NvProg new];
+    pr->sh[0] = [NvShader new]; pr->sh[0]->fn = [lib newFunctionWithName:@(vf)]; pr->sh[0]->stage = 0; snprintf(pr->sh[0]->key, sizeof pr->sh[0]->key, "%s", vkey);
+    pr->sh[1] = [NvShader new]; pr->sh[1]->fn = [lib newFunctionWithName:@(ff)]; pr->sh[1]->stage = 1; snprintf(pr->sh[1]->key, sizeof pr->sh[1]->key, "%s", fkey);
+    if (!pr->sh[0]->fn || !pr->sh[1]->fn) return NULL;
+    prog_t *p = calloc(1, sizeof *p); p->magic = MAGIC('P', 'R', 'O', 'G'); p->serial = serial; serial_put(serial, pr); return p;
+}
+static void draw3(chain *c, const prog_t *p, int w, int h) {
+    p_viewports vp = {.n = 1}; vp.v[0][2] = (float)w; vp.v[0][3] = (float)h; memcpy(emit(c, OP_VIEWPORTS, sizeof vp), &vp, sizeof vp);
+    p_scissor sc = {0, 0, w, h}; memcpy(emit(c, OP_SCISSOR, sizeof sc), &sc, sizeof sc);
+    p_bind_program bp = {p, 3}; memcpy(emit(c, OP_BIND_PROGRAM, sizeof bp), &bp, sizeof bp);
+    p_draw dr = {.prim = 4, .count = 3, .instances = 1}; memcpy(emit(c, OP_DRAW, sizeof dr), &dr, sizeof dr);
+}
+static void pixel(const tex_t *t, int x, int y, uint8_t px[4]) {
+    id<MTLTexture> mt = tex_mtl((tex_t *)t); id<MTLBuffer> b = [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = cl_cb(); id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    [e copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((NSUInteger)x, (NSUInteger)y, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; memcpy(px, b.contents, 4);
+}
+// The frames accumulated (the history's third channel) at the middle of the target this frame wrote, and how many texels of its middle half differ from that
+static float history_count(int *differ) {
+    id<MTLTexture> t = g_nxr_ao_h[g_nxr_ao_hi]; NSUInteger w = t.width, h = t.height;
+    id<MTLBuffer> b = [g_dev newBufferWithLength:w * h * 8 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = cl_cb(); id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:w * 8 destinationBytesPerImage:w * h * 8];
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    const _Float16 *px = b.contents; float mid = (float)px[(h / 2 * w + w / 2) * 4 + 2]; *differ = 0;
+    for (NSUInteger y = h / 4; y < h * 3 / 4; y++) for (NSUInteger x = w / 4; x < w * 3 / 4; x++) *differ += fabsf((float)px[(y * w + x) * 4 + 2] - mid) > 0.02f;   // a weighted mean of equal counts, kept as a 16-bit float
+    mid = roundf(mid * 64) / 64;
+    return mid;
+}
+static void cam_matrix(double ex, double yaw, float out[16]) {   // a camera as the game's (the remix track's spec), column-major floats: at (30000 + ex, 150, -27000), turned yaw
+    const double tanf = 0.36397, aspect = 16.0 / 9, zn = 25, zf = 150000, a = -(zf + zn) / (zf - zn), b = 2 * zf * zn / (zf - zn), eye[3] = {30000 + ex, 150, -27000};
+    double cy = cos(yaw), sy = sin(yaw), r[3][4] = {{cy, 0, -sy, 0}, {0, 1, 0, 0}, {sy, 0, cy, 0}};
+    for (int k = 0; k < 3; k++) r[k][3] = -(r[k][0] * eye[0] + r[k][1] * eye[1] + r[k][2] * eye[2]);
+    double P[4][4] = {{1 / (tanf * aspect), 0, 0, 0}, {0, 1 / tanf, 0, 0}, {0, 0, -a, b}, {0, 0, -1, 0}};
+    for (int row = 0; row < 4; row++) for (int col = 0; col < 4; col++) { double v = 0; for (int k = 0; k < 3; k++) v += P[row][k] * r[k][col]; if (col == 3) v += P[row][3]; out[4 * col + row] = (float)v; }
+}
+static int temporal_main(void) {
     crash_install();
-    setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_HALF_RES_AO", "1", 1); unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_HALF_RES_AO_TUNE");
+    char shmap[] = "/tmp/t_remix_ao_host.shmap.XXXXXX", table[] = "/tmp/t_remix_ao_host.camera.XXXXXX"; int fd = mkstemp(shmap); if (fd < 0) return 2; close(fd);
+    fd = mkstemp(table); if (fd < 0) return 2;
+    static const char rows[] = "# shader key\tstage\tuniform block\tbyte offset\tuniform\n00a49b8c9ac64535\tvs\t0\t16\tmW2P\nf54830a75e07e14a\tps\t0\t96\tvEye\nf54830a75e07e14a\tps\t0\t944\tmP2W\n";
+    if (write(fd, rows, sizeof rows - 1) < 0) return 2; close(fd);
+    setenv("DM_NVN_SHMAP", shmap, 1); setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_HALF_RES_AO", "1", 1); setenv("DM_CAMERA_BLOCK", "1", 1); setenv("DM_CAMERA_BLOCK_TABLE", table, 1); setenv("DM_HALF_RES_TEMPORAL", "1", 1);
+    unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_CAMERA_BLOCK_CUT"); setenv("DM_HALF_RES_AO_TUNE", "forget=0", 1);   // no share of the history dropped for a clip: the count is the frames a point was seen
+    mtl_init();
+    CHECK(g_nxr_cam_on && g_nxr_temporal && g_nxr_ao_on && g_nxr_camt.n == 3, "the switches are on and the table has its three rows");
+    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct nxr_camera { float4x4 reproj; float4 wv[3]; float4 eye; float4 jitter; float4 flags; };\n"
+        "struct V { float4 p [[position]]; };\n"
+        "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
+        "struct G { float4 a [[color(0)]]; float4 b [[color(1)]]; };\n"
+        "fragment G gfs(V in [[stage_in]]) { G o; o.a = float4(0.25); o.b = float4(0.5); return o; }\n"
+        "fragment float4 rfs(V in [[stage_in]], constant nxr_camera &cam [[buffer(26)]], texture2d<float> ao [[texture(5)]], texture2d<float> prev [[texture(6)]]) {\n"
+        "    float n = ao.read(uint2(in.p.xy) / 2, 0).z;\n"   // frames accumulated at this pixel's half-size texel
+        "    return float4(cam.flags.x * 0.5 + cam.flags.y * 0.25 + cam.flags.z * 0.125, n / 16.0, (ao.get_width() > 1 ? 0.5 : 0.0) + (prev.get_width() > 1 ? 0.25 : 0.0), cam.eye.w); }\n" options:nil error:&e];
+    CHECK(lib != nil, "the test's shaders compile (%s)", e.localizedDescription.UTF8String ?: ""); if (!lib) return 1;
+    prog_t *scene = program(lib, "vs", "gfs", "00a49b8c9ac64535", "aaaaaaaaaaaaaaaa", 98401), *reader = program(lib, "vs", "rfs", "bbbbbbbbbbbbbbbb", "f54830a75e07e14a", 98402);   // the reader has the key of the table's vEye and mP2W rows
+    CHECK(scene && reader, "the two programs are made"); if (!scene || !reader) return 1;
+    tex_t ga = mk(NVN_FORMAT_RGBA8, 256, 144), gb = mk(NVN_FORMAT_RGBA8, 256, 144), out = mk(NVN_FORMAT_RGBA8, 256, 144), dep = mk(NVN_FORMAT_DEPTH32F, 256, 144);
+    tex_t ga2 = mk(NVN_FORMAT_RGBA8, 322, 182), gb2 = mk(NVN_FORMAT_RGBA8, 322, 182), out2 = mk(NVN_FORMAT_RGBA8, 322, 182), dep2 = mk(NVN_FORMAT_DEPTH32F, 322, 182);
+    tex_t *all[] = {&ga, &gb, &out, &dep, &ga2, &gb2, &out2, &dep2}; for (int i = 0; i < 8; i++) mtl_tex_init(all[i]);
+    size_t usz = 64 << 10; uint8_t *ub = NULL; if (posix_memalign((void **)&ub, (size_t)getpagesize(), usz)) return 2; memset(ub, 0, usz); mtl_pool_add(ub, usz);
+    // One frame: the scene's pass (a wall 25 m away: depth 0.01) with the camera's matrix at byte 16 of uniform block 0 (cam 0: no scene draw, so no camera), then the reader's pass. big: the other size
+    #define FRAME(n, cam, ex, yaw, big) do { mtl_set_frame(n); chain c = {{0}, 0}; \
+        pass(&c, 2, (big) ? &ga2 : &ga, (big) ? &gb2 : &gb, (big) ? &dep2 : &dep, 0.01f); \
+        if (cam) { cam_matrix(ex, yaw, (float *)(ub + 16)); p_bind_buf bb = {0, 0, (uint64_t)(uintptr_t)ub, 256}; memcpy(emit(&c, OP_BIND_UBO, sizeof bb), &bb, sizeof bb); draw3(&c, scene, (big) ? 322 : 256, (big) ? 182 : 144); } \
+        if (cam) { float *fu = (float *)(ub + 4096); double m64[16], i64[16]; for (int i = 0; i < 16; i++) m64[i] = (double)((float *)(ub + 16))[i]; nxr_cam_inverse(m64, i64); for (int i = 0; i < 16; i++) fu[944 / 4 + i] = (float)i64[i]; \
+            fu[96 / 4] = (float)(30000 + (ex)); fu[96 / 4 + 1] = 150; fu[96 / 4 + 2] = -27000; p_bind_buf fb = {1, 0, (uint64_t)(uintptr_t)(ub + 4096), 1024}; memcpy(emit(&c, OP_BIND_UBO, sizeof fb), &fb, sizeof fb); } \
+        pass(&c, 1, (big) ? &out2 : &out, NULL, NULL, -1); draw3(&c, reader, (big) ? 322 : 256, (big) ? 182 : 144); emit(&c, OP_END, 0); state_reset(); submit(c.p); } while (0)
+    nxr_cam_state want = {0}; nxr_cam_rule rule = nxr_cam_rule_default(); nxr_camera wb; float m[16]; uint8_t px[4]; int differ; float cnt;
+    #define BOUND() ((g_ft_valid >> NXR_BUF_CAMERA & 1) ? g_ft_addr[NXR_BUF_CAMERA] : 0)
+    #define SAME_BLOCK() (BOUND() > g_nxr_cam_buf.gpuAddress && BOUND() < g_nxr_cam_buf.gpuAddress + g_nxr_cam_buf.length && !memcmp((uint8_t *)g_nxr_cam_buf.contents + (BOUND() - g_nxr_cam_buf.gpuAddress), &wb, sizeof wb) && !memcmp(&g_nxr_cam_cur, &wb, sizeof wb))
+    // frame 1: the first camera
+    FRAME(1, 1, 0.0, 0.3, 0); cam_matrix(0.0, 0.3, m); nxr_cam_block(&want, m, 1, &rule, &wb); pixel(&out, 128, 72, px); cnt = history_count(&differ);
+    CHECK(g_nxr_cam_at == 1 && SAME_BLOCK() && wb.flags[0] == 1 && wb.flags[1] == 0, "frame 1: the host read the matrix at byte 16 of the scene draw's uniform block, and fragment buffer 26 holds the block made of it (history not usable yet)");
+    CHECK(px[0] == 128 && px[3] == 255, "a draw's fragment shader reads that block in buffer 26 (flags %u, eye.w %u)", px[0], px[3]);
+    CHECK(cnt == 1 && !differ && px[1] == 16 && px[2] == 128, "the history holds one frame; slot 5 is the accumulated result and slot 6 the stand-in, there being no frame before (count %g, %d texels differ, pixel %u %u)", cnt, differ, px[1], px[2]);
+    CHECK(g_nxr_cam_chk_n == 2 && g_nxr_cam_chk == 3, "the table's vEye and mP2W rows, of the reader's fragment shader, are read from its uniform block and checked against the block (two log lines)");
+    int hi1 = g_nxr_ao_hi; uint64_t slot1 = BOUND();
+    // frames 2 to 5: the camera drifts sideways and turns a little
+    int ok_block = 1, ok_swap = 1, ok_count = 1, ok_pix = 1, hi = hi1; double maxd = 0;
+    for (int f = 2; f <= 5; f++) {
+        FRAME(f, 1, 3.0 * (f - 1), 0.3 + 0.0005 * (f - 1), 0); cam_matrix(3.0 * (f - 1), 0.3 + 0.0005 * (f - 1), m); nxr_cam_block(&want, m, (uint64_t)f, &rule, &wb); pixel(&out, 128, 72, px); cnt = history_count(&differ);
+        ok_block = ok_block && g_nxr_cam_at == (uint64_t)f && SAME_BLOCK() && wb.flags[1] == 1 && wb.flags[2] == 0 && BOUND() != slot1;
+        ok_swap = ok_swap && g_nxr_ao_hi == (hi ^ 1) && g_nxr_ao_prev_ok; hi = g_nxr_ao_hi;
+        ok_count = ok_count && cnt == (float)f && !differ; ok_pix = ok_pix && px[0] == 191 && abs((int)px[1] - 16 * f) <= 1 && px[2] == 191;
+        for (int i = 0; i < 16; i++) maxd = fmax(maxd, fabs((double)g_nxr_cam_cur.reproj[i] - (i % 5 == 0)));
+        if (!ok_count || !ok_pix) printf("  frame %d: count %g, %d differ, pixel %u %u %u\n", f, cnt, differ, px[0], px[1], px[2]);
+    }
+    CHECK(ok_block, "frames 2 to 5, a drifting camera: each frame's block is bound, in another slot of the ring, byte for byte what nxr_cam_block makes of the two matrices, history usable");
+    CHECK(maxd > 1e-5 && maxd < 0.5, "reproj is near the identity and not it (largest difference %.2g)", maxd);
+    CHECK(ok_swap, "the two history targets are written in turn, each frame reading the other");
+    CHECK(ok_count, "the frames accumulated go 2, 3, 4, 5 over the middle of the picture: last frame's result is found where the camera block says the point was");
+    CHECK(ok_pix, "the reader's draw sees it all: a usable block in buffer 26, the count in slot 5, last frame's result in slot 6");
+    CHECK(g_nxr_ao_runs == 5, "one run a frame (%llu)", (unsigned long long)g_nxr_ao_runs);
+    // frame 6: the same matrix again: the camera did not move
+    FRAME(6, 1, 12.0, 0.302, 0); cam_matrix(12.0, 0.302, m); nxr_cam_block(&want, m, 6, &rule, &wb); pixel(&out, 128, 72, px); cnt = history_count(&differ);
+    CHECK(SAME_BLOCK() && wb.flags[2] == 1 && px[0] == 223 && cnt == 6 && !differ, "frame 6, the same matrix: the block says the camera did not move, and the history goes on (count %g)", cnt);
+    // frame 7: a cut (the eye 5 m further): history is not usable, the count starts again
+    FRAME(7, 1, 512.0, 0.302, 0); cam_matrix(512.0, 0.302, m); nxr_cam_block(&want, m, 7, &rule, &wb); pixel(&out, 128, 72, px); cnt = history_count(&differ);
+    CHECK(SAME_BLOCK() && wb.flags[1] == 0 && px[0] == 128 && cnt == 1 && !differ, "frame 7, the eye 5 m further: a cut, and the history starts again at one frame (count %g)", cnt);
+    // frame 8: another scene depth size: new history targets, no history
+    FRAME(8, 1, 515.0, 0.302, 1); cam_matrix(515.0, 0.302, m); nxr_cam_block(&want, m, 8, &rule, &wb); pixel(&out2, 160, 90, px); cnt = history_count(&differ);
+    CHECK(SAME_BLOCK() && wb.flags[1] == 1 && g_nxr_ao_h[0].width == 161 && g_nxr_ao_h[0].height == 91 && g_nxr_ao_h[1].width == 161 && cnt == 1 && !differ && px[2] == 128, "frame 8, a 322x182 scene depth: the history targets are made again at 161x91 and hold one frame, slot 6 the stand-in (count %g, pixel %u)", cnt, px[2]);
+    FRAME(9, 1, 518.0, 0.302, 1); cnt = history_count(&differ); pixel(&out2, 160, 90, px); cam_matrix(518.0, 0.302, m); nxr_cam_block(&want, m, 9, &rule, &wb);
+    CHECK(cnt == 2 && !differ && px[2] == 191, "frame 9: and accumulate from there (count %g)", cnt);
+    // frame 10: no scene draw, so no camera: fragment buffer 26 holds zeros and the history is that frame alone
+    FRAME(10, 0, 0.0, 0.0, 1); pixel(&out2, 160, 90, px); cnt = history_count(&differ);
+    CHECK(g_nxr_cam_at != 10 && BOUND() == g_nxr_cam_buf.gpuAddress && px[0] == 0 && px[3] == 0, "frame 10, no draw of a named vertex shader: buffer 26 is the block of zeros (pixel %u %u)", px[0], px[3]);
+    CHECK(cnt == 1 && !differ, "and with no camera the history is that frame alone (count %g)", cnt);
+    // frame 11: a camera again after a frame without one: a block, history not usable
+    FRAME(11, 1, 521.0, 0.302, 1); pixel(&out2, 160, 90, px);
+    CHECK(g_nxr_cam_at == 11 && g_nxr_cam_cur.flags[0] == 1 && g_nxr_cam_cur.flags[1] == 0 && px[0] == 128, "frame 11, a camera after a frame without: a block, its history not usable");
+    unlink(shmap); unlink(table);
+    printf("t_remix_ao_host temporal: %d checks, %d failed (Metal validation %s, %s)\n", g_checks, g_fail, getenv("MTL_DEBUG_LAYER") ? "on" : "off", g_dev.name.UTF8String);
+    return g_fail != 0;
+}
+
+int main(int argc, char **argv) { @autoreleasepool {
+    if (argc > 1 && !strcmp(argv[1], "temporal")) return temporal_main();
+    crash_install();
+    setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_HALF_RES_AO", "1", 1); unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_HALF_RES_AO_TUNE"); unsetenv("DM_CAMERA_BLOCK"); unsetenv("DM_HALF_RES_TEMPORAL");
     char shmap[] = "/tmp/t_remix_ao_host.shmap.XXXXXX"; int fd = mkstemp(shmap); if (fd < 0) return 2; close(fd); setenv("DM_NVN_SHMAP", shmap, 1);
     mtl_init();
     CHECK(g_nxr_ao_on && g_nxr_depth_on && g_nxr_any, "the switches are on");

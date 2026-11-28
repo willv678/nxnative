@@ -10,10 +10,13 @@
 #define NXR_SLOT_HALF_AO 5        // the fragment texture slot of the result (texture2d<float>, RG16Float: R visibility, G the key)
 #define NXR_AO_PF_KEY 55          // MTLPixelFormatR32Float: the key keeps a float's precision, which the normals are rebuilt from
 #define NXR_AO_PF_OUT 65          // MTLPixelFormatRG16Float
+#define NXR_SLOT_HALF_PREV 6      // DM_HALF_RES_TEMPORAL: last frame's accumulated result (RGBA16Float: R visibility, G last frame's key, B frames accumulated)
+#define NXR_AO_PF_HIST 115        // MTLPixelFormatRGBA16Float
 #define NXR_AO_FS_MAX 32
 
 // The fragment argument table's texture slots: 1 with no hook, slots 1 to 3 with any, slot 4 with DM_EXPOSE_SCENE_GBUF or DM_HALF_RES_AO, slot 5 with DM_HALF_RES_AO
-static inline int nxr_ft_slots(int any, int gbuf, int ao) { return !any ? 1 : ao ? NXR_SLOT_HALF_AO + 1 : gbuf ? 5 : 4; }
+// and slot 6 with DM_HALF_RES_TEMPORAL
+static inline int nxr_ft_slots(int any, int gbuf, int ao, int temporal) { return !any ? 1 : ao && temporal ? NXR_SLOT_HALF_PREV + 1 : ao ? NXR_SLOT_HALF_AO + 1 : gbuf ? 5 : 4; }
 // The targets' size: half the scene depth's, rounded up, so that texel (i, j) is depth texel (2i, 2j) for every depth texel
 static inline void nxr_ao_half(uint32_t fw, uint32_t fh, uint32_t *w, uint32_t *h) { *w = (fw + 1) / 2; *h = (fh + 1) / 2; }
 
@@ -22,6 +25,7 @@ typedef struct {
     float tan_fov, radius, falloff, power, sharp;   // tan(vertical field of view / 2); the search radius and where occluders begin to fade, as fractions of the pixel's distance; contrast; 1 / the blur's depth tolerance
     uint32_t slices, steps, forward_z, taps;         // directions and steps each way per pixel; 1: a depth buffer with 0 near; the blur's taps each side
     int nfs; char fs[NXR_AO_FS_MAX][20];             // DM_HALF_RES_AO_FS: the fragment shaders that read the result (keys or their beginnings)
+    float frames, gamma, depthtol, forget;           // DM_HALF_RES_TEMPORAL: the longest history; the neighbourhood box's half-width in deviations; how far, as a fraction of its distance, history may lie from where it should; the share of the history dropped when the box moved it a whole width
 } nxr_ao_cfg;
 
 // on: DM_HALF_RES_AO, tune: DM_HALF_RES_AO_TUNE ("fov=0.4142,radius=0.06,..."), fs: DM_HALF_RES_AO_FS ("<key>,<key>"), each NULL when unset. Unset or 0 leaves *c off and
@@ -29,7 +33,8 @@ typedef struct {
 static inline int nxr_ao_cfg_parse(const char *on, const char *tune, const char *fs, nxr_ao_cfg *c, char *err, size_t nerr) {
     *c = (nxr_ao_cfg){0}; if (nerr) err[0] = 0;
     if (!on || atoi(on) == 0) return 0;
-    *c = (nxr_ao_cfg){.on = 1, .tan_fov = 0.4142f, .radius = 0.06f, .falloff = 0.6f, .power = 1.4f, .sharp = 33.0f, .slices = 2, .steps = 4, .forward_z = 0, .taps = 2};
+    *c = (nxr_ao_cfg){.on = 1, .tan_fov = 0.4142f, .radius = 0.06f, .falloff = 0.6f, .power = 1.4f, .sharp = 33.0f, .slices = 2, .steps = 4, .forward_z = 0, .taps = 2,
+                    .frames = 16.0f, .gamma = 1.25f, .depthtol = 0.03f, .forget = 0.5f};
     int bad = 0; char buf[512];
     if (tune && *tune) {
         snprintf(buf, sizeof buf, "%s", tune);
@@ -45,6 +50,10 @@ static inline int nxr_ao_cfg_parse(const char *on, const char *tune, const char 
                 else if (!strcmp(tok, "steps") && v >= 1 && v <= 16) c->steps = (uint32_t)v;
                 else if (!strcmp(tok, "taps") && v >= 1 && v <= 4) c->taps = (uint32_t)v;
                 else if (!strcmp(tok, "forward") && (v == 0 || v == 1)) c->forward_z = (uint32_t)v;
+                else if (!strcmp(tok, "frames") && v >= 1 && v <= 64) c->frames = (float)v;
+                else if (!strcmp(tok, "gamma") && v > 0 && v <= 8) c->gamma = (float)v;
+                else if (!strcmp(tok, "depthtol") && v > 0 && v <= 1) c->depthtol = (float)v;
+                else if (!strcmp(tok, "forget") && v >= 0 && v <= 1) c->forget = (float)v;
                 else ok = 0;
                 if (!ok) *eq = '='; }
             if (!ok && !bad++ && nerr) snprintf(err, nerr, "%s", tok);
@@ -65,7 +74,7 @@ static inline int nxr_ao_fs_match(const nxr_ao_cfg *c, const char *key) {
 }
 
 // `A` of nxr_ao.metal: four resource IDs, then the grid and the settings
-typedef struct { uint64_t depth, key, src, dst; uint32_t w, h, fw, fh; float tan_fov, radius, falloff, power; uint32_t slices, steps, forward_z, dir; float sharp; uint32_t taps, pad[2]; } nxr_ao_args;
+typedef struct { uint64_t depth, key, src, dst; uint32_t w, h, fw, fh; float tan_fov, radius, falloff, power; uint32_t slices, steps, forward_z, dir; float sharp; uint32_t taps; float noise; uint32_t pad; } nxr_ao_args;   // noise: added to the per-texel noise, 0 without DM_HALF_RES_TEMPORAL
 _Static_assert(sizeof(nxr_ao_args) == 96, "nxr_ao.metal's A");
 enum { NXR_AO_KEY, NXR_AO_GTAO, NXR_AO_BLUR_X, NXR_AO_BLUR_Y, NXR_AO_PASSES };   // the dispatches, in order
 static const char *const nxr_ao_fn[NXR_AO_PASSES] = {"nxr_ao_key", "nxr_ao_gtao", "nxr_ao_blur", "nxr_ao_blur"};
@@ -78,10 +87,21 @@ static inline void nxr_ao_plan(const nxr_ao_cfg *c, uint32_t fw, uint32_t fh, ui
     a.src = t0; a.dst = t1; out[NXR_AO_BLUR_X] = a;
     a.src = t1; a.dst = t0; a.dir = 1; out[NXR_AO_BLUR_Y] = a;
 }
+// DM_HALF_RES_TEMPORAL. `T` of nxr_ao.metal's nxr_ao_temporal, the fifth dispatch: this frame's result (cur: t0) accumulated with last frame's (hist) into out, both
+// RGBA16Float (R visibility, G the key, B frames accumulated). reproj: the camera block's (nvn_remix_cam.h), this frame's ndc to last frame's clip. usable: 0 when there
+// is no history to take (the first frame, another size, no camera this frame or a cut): out is then this frame's result with count 1
+typedef struct { uint64_t cur, hist, out, pad0; float reproj[16]; uint32_t w, h, usable, still; uint32_t forward_z; float depthtol, gamma, frames; float forget; uint32_t pad1[3]; } nxr_ao_targs;
+_Static_assert(sizeof(nxr_ao_targs) == 144, "nxr_ao.metal's T");
+static inline void nxr_ao_tplan(const nxr_ao_cfg *c, uint32_t w, uint32_t h, uint64_t cur, uint64_t hist, uint64_t out, const float reproj[16], int usable, int still, nxr_ao_targs *t) {
+    *t = (nxr_ao_targs){.cur = cur, .hist = hist, .out = out, .w = w, .h = h, .usable = usable != 0, .still = still != 0, .forward_z = c->forward_z, .depthtol = c->depthtol, .gamma = c->gamma, .frames = c->frames, .forget = c->forget};
+    static const float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; memcpy(t->reproj, usable && reproj ? reproj : id, sizeof t->reproj);
+}
+// The per-texel noise of frame f: another direction and step phase each frame, the same sequence in every run
+static inline float nxr_ao_noise(uint64_t frame) { return (float)(frame % 64) * 0.618034f; }
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
-_Static_assert(NXR_AO_PF_KEY == MTLPixelFormatR32Float && NXR_AO_PF_OUT == MTLPixelFormatRG16Float, "nvn_remix_ao.h: the values of Metal's pixel formats");
+_Static_assert(NXR_AO_PF_KEY == MTLPixelFormatR32Float && NXR_AO_PF_OUT == MTLPixelFormatRG16Float && NXR_AO_PF_HIST == MTLPixelFormatRGBA16Float, "nvn_remix_ao.h: the values of Metal's pixel formats");
 // The three private targets for an fw x fh scene depth: [0] the key, [1] the result (t0), [2] the blur's other side (t1). 0 with all three made, -1 with none
 static inline int nxr_ao_targets(id<MTLDevice> dev, uint32_t fw, uint32_t fh, __strong id<MTLTexture> t[3]) {
     uint32_t w, h; nxr_ao_half(fw, fh, &w, &h);
@@ -90,6 +110,17 @@ static inline int nxr_ao_targets(id<MTLDevice> dev, uint32_t fw, uint32_t fh, __
         d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate;
         t[i] = [dev newTextureWithDescriptor:d];
         if (!t[i]) { for (int j = 0; j <= i; j++) t[j] = nil; return -1; }
+    }
+    return 0;
+}
+// DM_HALF_RES_TEMPORAL: the two history targets of that size, written in turn (one frame's output is the next frame's history). 0, or -1 with neither made
+static inline int nxr_ao_history(id<MTLDevice> dev, uint32_t fw, uint32_t fh, __strong id<MTLTexture> t[2]) {
+    uint32_t w, h; nxr_ao_half(fw, fh, &w, &h);
+    for (int i = 0; i < 2; i++) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)NXR_AO_PF_HIST width:w height:h mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate;
+        t[i] = [dev newTextureWithDescriptor:d];
+        if (!t[i]) { t[0] = t[1] = nil; return -1; }
     }
     return 0;
 }

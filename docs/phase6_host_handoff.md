@@ -34,9 +34,10 @@ DM_HALF_RES_AO_FS=<key of the composite fragment shader the recipe edits>
 | 2 | `texture2d<float> nxr_normal [[texture(2)]]` | The draw's override normal map | 1x1 RGBA8 (128, 128, 255, 0) | any hook switch |
 | 3 | `texture2d<float> nxr_rough [[texture(3)]]` | The draw's override roughness map | 1x1 RGBA8 (255, 255, 255, 0) | any hook switch |
 | 4 | `texture2d<float> nxr_scene_gbuf [[texture(4)]]` | Colour attachment `<n>` of the scene depth's pass | 1x1 RGBA8, 0 | `DM_EXPOSE_SCENE_GBUF=<n>`; with `DM_HALF_RES_AO` alone the slot holds the stand-in |
+| 6 | `texture2d<float> nxr_half_prev [[texture(6)]]` | Last frame's accumulated occlusion: `RGBA16Float`, R visibility, G last frame's depth key at the half size, B frames accumulated | 1x1 `RGBA16Float` (1, 0, 0, 0) | `DM_HALF_RES_TEMPORAL=1`; slot 5 is then `RGBA16Float` too, B the frames accumulated |
 | **5** | `texture2d<float> nxr_half_ao [[texture(5)]]` | **The half-size occlusion: `RG16Float`, `ceil(W/2) x ceil(H/2)`. R: visibility (1 open, 0 closed), blurred. G: the texel's depth key (the raw depth of depth texel (2i, 2j) for a reversed depth buffer)** | 1x1 `RG16Float` (1, 0) | `DM_HALF_RES_AO=1` |
 
-Fragment buffer 27 (`nxr_grass_params`) is unchanged. No sampler slot is reserved. `get_width() > 1` tells a real texture from a stand-in in every slot. A shader that declares `[[texture(5)]]` must run only on a host started with `DM_HALF_RES_AO=1`: the argument table has six texture slots only then.
+Fragment buffer 26 is the camera block with `DM_CAMERA_BLOCK=1` (section 3). Fragment buffer 27 (`nxr_grass_params`) is unchanged. No sampler slot is reserved. `get_width() > 1` tells a real texture from a stand-in in every slot. A shader that declares `[[texture(5)]]` must run only on a host started with `DM_HALF_RES_AO=1`: the argument table has six texture slots only then.
 
 ### The edit to the composite
 
@@ -81,6 +82,46 @@ To measure it: `frame` twice, a few seconds apart, on the Save List and in a 3D 
 
 Not explained: frame-counted presses that "did nothing". If `Down~p1` still misbehaves, please keep the log lines of two presses and the shots.
 
+## 3. The camera block and the half-size history (Phase 6.5)
+
+Hooks H1 and H2 of the FX Lab's `docs/temporal_pipeline_spec.md`, on top of the half-size pass. Add to the run's environment:
+
+```
+DM_CAMERA_BLOCK=1
+DM_CAMERA_BLOCK_TABLE=/Users/willvarner/dev/nx-remix-fx-lab/recipes/fire-emblem-three-houses/camera_uniforms.tsv
+DM_HALF_RES_TEMPORAL=1
+```
+
+(`DM_CAMERA_BLOCK_TABLE` may be left out when the file is `camera_uniforms.tsv` in `DM_TEX_OVERRIDE_DIR`.)
+
+### Buffer contract
+
+| Fragment buffer index | Declaration | Holds | Before the capture, and in a frame with none | Needs |
+|---|---|---|---|---|
+| **26** | `constant nxr_camera& nxr_cam [[buffer(26)]]` | **The 160-byte block of `core/shaders/nxr_camera.metal`: `reproj` at 0 (this frame's ndc to last frame's clip, multiplied out in double), `wv[3]` at 64, `eye` at 112, `jitter` at 128 (0), `flags` at 144 (x a camera this frame, y `reproj` usable, z the camera did not move, w blocks made so far)** | 160 zero bytes | `DM_CAMERA_BLOCK=1` and its table |
+| 27 | `constant nxr_grass_params& nxr_grass_c [[buffer(27)]]` | The grass block | `mode` 0 | any hook switch |
+
+The block is this frame's from the first G-buffer draw on (the first draw of a vertex shader the table names), in every pass after it: the deferred lighting, the composite, the UI. `ssgi.apply(..., camera_buffer=26)` and `nxr_tr_prev` read it as they are.
+
+Three differences from the spec's proposal, all in names or in where a value comes from:
+
+- The switch is `DM_CAMERA_BLOCK=1` with `DM_CAMERA_BLOCK_TABLE=<file>`, not `DM_NXR_CAMERA=<file>`.
+- `mP2W` and `vEye` are not captured for the block. The lighting shaders that have them draw after the half-size pass has run, so the block is made from `mW2P` alone at the G-buffer draw, as the spec's section 3 has it: the inverse in double on the host, the eye and view rows read off the matrix. Add `mP2W` and `vEye` rows of the two lighting shaders to the table and the host checks itself against the game in the log each run (`DM_CAMERA_BLOCK check ...`): on the two dumped frames the derived eye is 0.004 cm from the game's and `mW2P * mP2W` within 7e-5 of the identity.
+- `flags.w` counts blocks made, not presented frames.
+
+### The history
+
+With `DM_HALF_RES_TEMPORAL=1` the host's occlusion is accumulated over up to 16 frames by a fifth dispatch that uses the block's `reproj`, a depth test against last frame's half-size depth and a 3x3 variance clip. Nothing changes in the composite's read: slot 5 still has the visibility in R and the key in G (`nxr_half_ao_read` as before), now accumulated, with the frames accumulated in B. Slot 6 is last frame's accumulated result with last frame's half-size depth key in G, for a signal the composite wants to accumulate itself with `temporal_reproject.metal`.
+
+What it is not: the spec's general kernel hook (a kernel of the recipe's own with the G-buffer normal and the lit scene bound). The history is the host's own occlusion's; SSR and the bounce still have no host pass. Last frame's full-size depth is not kept: slot 6's G is the half-size one.
+
+### What to check first
+
+- The log's `DM_CAMERA_BLOCK: block #1 (frame F, pass P, vertex shader K): eye x y z, history ...` line: the eye should be where the camera is, in centimetres. `block #2` should say `usable`.
+- With the two check rows in the table: the two `DM_CAMERA_BLOCK check` lines. Anything but a few thousandths of a unit and 1e-4 means a wrong offset.
+- A cut that is not caught shows as one frame of smeared occlusion after a scene change: `DM_CAMERA_BLOCK_CUT=<units>,<degrees>` tightens the rule (300, 25 now, the spec's guess).
+- Battle maps and cutscenes may use other shaders or offsets (the spec's open question 4): the log's block lines stop there if they do, and buffer 26 holds zeros (`flags.x` 0), which every reader has to handle anyway.
+
 ## Tests
 
 ```
@@ -93,8 +134,9 @@ python3 dm/tools/tests/test_docs.py
 |---|---|
 | `dmhost` for `010055D009F78000`, with `CHAIN_PIN=ac039319bdb1:2` and without | Both build and link, `--check-tables` passes; the pinned one holds `ac039319bdb1` and not the tree's chain |
 | Compiler warnings | None: a full rebuild prints no warning. The 60 it printed before, all in code these branches did not write, are fixed by declarations alone (`nvn_mtl.m`, `nvn_geometry.inc`, `nvn_wline.inc`, `nvn_remix.inc`'s `nxr_grass_bind`, `hle_sdk16.c`) |
-| `t_remix_halfres_ao`, Metal validation on | 51 checks pass |
+| `t_remix_halfres_ao`, Metal validation on | 85 checks pass: the 51 of the occlusion, and the camera block's arithmetic (reprojection within 0.0004 pixel at 3840x2160 of the game's own matrices, 0.086 of the exact camera; 0.46 in single precision) and the history kernel under a drifting camera |
 | `t_remix_ao_host`, Metal validation on: the host's own pass hook and dispatches on synthetic frames | 17 checks pass |
+| `t_remix_ao_host temporal`, Metal validation on: the host with the camera block and the history on, eleven frames with draws (capture from a draw's uniform block, buffer 26 byte for byte, a shader reading it, the targets written in turn, a still camera, a cut, another size, no camera) | 20 checks pass |
 | `t_remix_ktx2`, `t_remix_ktx2_mtl`, `t_remix_grass` | 3,831, 682 and 18 checks pass |
 | `dm/host/tests` (`make run`) | All pass; `t_hid` 682 checks (602 before), also under the thread sanitizer |
 | `test_docs`, `test_env_switches`, `test_gfx_tests_makefile`, `test_lint_c`, `test_architecture`, `test_dmsh_abi`, `test_host_msl`, `test_player_env`, `test_nsp_env_checks` | Pass |

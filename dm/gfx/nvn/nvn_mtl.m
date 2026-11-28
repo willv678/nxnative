@@ -168,7 +168,7 @@ static void geo_mesh_ft_change(void);   // nvn_geometry.inc
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip, g_vbuf_copies, g_vbuf_copy_bytes;   // copies: vertex streams at addresses not 4-byte aligned (vbuf_unaligned)
 static id<MTL4ArgumentTable> g_present_args;
 // nvn_remix.inc: the opt-in scene depth, texture dump and texture override hooks (DM_EXPOSE_SCENE_DEPTH, DM_TEX_DUMP_DIR, DM_TEX_OVERRIDE_DIR). All three flags are 0 unless one is set
-static int g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on, g_nxr_bind_on, g_nxr_grass_on, g_nxr_ao_on;   // grass_on: DM_SHELL_GRASS with a grass.tsv (nxr_grass_draw); bind_on: nxr_bind is called (an override folder, or DM_CTL texdump_scene collecting a frame)
+static int g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on, g_nxr_bind_on, g_nxr_grass_on, g_nxr_ao_on, g_nxr_cam_on;   // grass_on: DM_SHELL_GRASS with a grass.tsv (nxr_grass_draw); bind_on: nxr_bind is called (an override folder, or DM_CTL texdump_scene collecting a frame)
 static int nxr_ft_textures(void);
 static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count);
 static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[4], const tex_t *tx, int reg);
@@ -3524,7 +3524,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static int g_red_once[182];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static int g_red_once[185];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -8089,6 +8089,7 @@ static void shmap_read(void) {
     id<MTLLibrary> xlib; int xlib_state;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn
     uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, layer_out, viewport_mask; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     NSDictionary *rtMetadata;   // immutable RT runtime/catalog JSON, present only for the universal RT library
+    uint8_t nxr_cam_seen; const void *nxr_cam[3];   // DM_CAMERA_BLOCK: the table's row of this shader for each kind (nvn_remix_cam.h), looked up once (a bit a kind)
     uint8_t nxr_ao;   // DM_HALF_RES_AO_FS: 0 not looked up yet, 1 this fragment shader is not named, 2 it is (nvn_remix.inc nxr_ao_draw)
     uint64_t nxr_pbr[4];   // DM_TEX_OVERRIDE_DIR: the normal and roughness maps of the textures in its argument block (nvn_remix.inc nxr_bind), 0 for none; [2]: DM_SHELL_GRASS, the grass.tsv entry of one of them (an NxrGrass, kept for the run); [3]: a bit for the texture register of each that has an entry
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;
@@ -18867,7 +18868,7 @@ static int rt_has_depth(void) {
     return nvn_fmt_to_mtl((int)nf, &pf, NULL) && (pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth32Float_Stencil8);
 }
 // nvn_remix.inc, DM_SHELL_GRASS: the draw and then its shells; the shells' viewport; the fragment stage's grass constants
-static int nxr_ao_draw(NvProg *pr);
+static int nxr_ao_draw(NvProg *pr); static void nxr_cam_draw(NvProg *pr);
 static void nxr_grass_draw(const p_draw *dw, const p_draw_idx *di); static void nxr_grass_viewport(MTLViewport *v); static void nxr_grass_bias(float bi[3]); static void nxr_grass_bind(id en, NvShader *fs, const p_draw *dw, const p_draw_idx *di);
 static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (dw && dw->prim == DM_PRIM_MESH_TASKS) mesh_tasks_draw(dw); else if (__builtin_expect(g_nxr_grass_on, 0)) nxr_grass_draw(dw, di); else draw_(dw, di); cp_end(5, start); }
 static void draw_(const p_draw *dw, const p_draw_idx *di) {
@@ -18959,6 +18960,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     int rt_sampled = g_rt_merged && draw_samples_rt(pr); g_samples_fb_left = 0;
     if (rt_sampled) { static int once; if (!once++) MLOG("same-target continuation: a draw in the continued pass samples an attachment; split here (first case pass %llu)", g_stat_pass);
         PD("M %llu a draw in the continued pass samples an attachment (%s); split here", g_stat_pass, g_dsr_why ?: "?"); { static int nw; if (nw++ < 6) MLOG("continued pass split: %s (pass %llu)", g_dsr_why ?: "?", g_stat_pass); } rp_end(); }
+    if (__builtin_expect(g_nxr_cam_on, 0)) nxr_cam_draw(pr);   // DM_CAMERA_BLOCK: the frame's camera from this draw's uniform block, if its vertex shader is in the table (nvn_remix.inc)
     if (__builtin_expect(g_nxr_ao_on, 0) && nxr_ao_draw(pr)) rp_end();   // DM_HALF_RES_AO_FS: the occlusion is computed before the pass this draw reads it in (nvn_remix.inc)
     order_draw(pr, g_sm_pass);   // a write after an ordering barrier in the pass
     if (g_enc && g_vis_counting && g_vis_need && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)

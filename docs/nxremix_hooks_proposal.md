@@ -27,6 +27,10 @@ So: anisotropy is not rebuilt, and the two hooks below are new.
 | `DM_HALF_RES_AO=1` | With `DM_EXPOSE_SCENE_DEPTH=1`: ambient occlusion computed by the host at half the scene depth's size, blurred within depth edges, in fragment texture slot 5 of the passes that may read it ([below](#half-resolution-ambient-occlusion-dm_half_res_ao); branch `worktree-nxremix-p6-host`) |
 | `DM_HALF_RES_AO_FS=<key>[,<key>...]` | With `DM_HALF_RES_AO`: the fragment shaders that read slot 5; the occlusion is computed only before the passes they draw in |
 | `DM_HALF_RES_AO_TUNE=<name>=<value>[,...]` | With `DM_HALF_RES_AO`: the field of view, radius, steps and blur ([Settings](#settings-dm_half_res_ao_tune)) |
+| `DM_HALF_RES_TEMPORAL=1` | With `DM_HALF_RES_AO=1` and `DM_CAMERA_BLOCK=1`: that occlusion accumulated over frames; slot 5 holds the accumulated result, slot 6 last frame's ([below](#history-for-the-half-size-pass-dm_half_res_temporal)) |
+| `DM_CAMERA_BLOCK=1` | With `DM_EXPOSE_SCENE_DEPTH=1` and a table: a 160-byte camera block (reprojection to last frame, view rows, eye) in fragment buffer 26 ([below](#the-camera-block-dm_camera_block)) |
+| `DM_CAMERA_BLOCK_TABLE=<file>` | With `DM_CAMERA_BLOCK`: where the game keeps its world-to-clip matrix. Default `camera_uniforms.tsv` in `DM_TEX_OVERRIDE_DIR` |
+| `DM_CAMERA_BLOCK_CUT=<units>[,<degrees>]` | With `DM_CAMERA_BLOCK`: the move in one frame past which history is not usable (300, 25) |
 | `DM_TEX_DUMP_DIR=<dir>` | Each 2D texture uploaded from the game's storage, once per content hash, as `<dir>/<hash>.png`, with a row in `<dir>/manifest.tsv`. The host makes the folder |
 | `DM_TEX_DUMP_MIN_DIM=<px>` | With `DM_TEX_DUMP_DIR`: only textures whose width and height are both at least `<px>` (512 leaves out interface pieces and icons). The others are not hashed either, unless `DM_TEX_OVERRIDE_DIR` is set |
 | `DM_TEX_DUMP_SCENE=1` | With `DM_TEX_DUMP_DIR`: nothing is dumped at upload. Each `DM_CTL` `texdump_scene` line (Mac) dumps the 2D textures fragment shaders bind in the next frame ([below](#one-frames-textures-texdump_scene)) |
@@ -50,10 +54,17 @@ The translated shaders read every texture through their argument block (a buffer
 | 3 | `NXR_SLOT_ROUGH` | The roughness map of the draw's override, or 1x1 RGBA8 (255, 255, 255, 0) | `texture2d<float> nxr_rough [[texture(3)]]` |
 | 4 | `NXR_SLOT_SCENE_GBUF` | Only with `DM_EXPOSE_SCENE_GBUF`: that colour attachment of the scene depth's pass, or 1x1 RGBA8 (0, 0, 0, 0). With `DM_HALF_RES_AO` alone the slot exists and holds that stand-in | `texture2d<float> nxr_scene_gbuf [[texture(4)]]` |
 | 5 | `NXR_SLOT_HALF_AO` | Only with `DM_HALF_RES_AO`: the half-size occlusion, `RG16Float` (R visibility, 1 open; G the texel's depth key), or 1x1 `RG16Float` (1, 0) | `texture2d<float> nxr_half_ao [[texture(5)]]` |
+| 6 | `NXR_SLOT_HALF_PREV` | Only with `DM_HALF_RES_TEMPORAL`: last frame's accumulated occlusion, `RGBA16Float` (R visibility, G last frame's depth key, B frames accumulated), or 1x1 `RGBA16Float` (1, 0, 0, 0). With it slot 5 is `RGBA16Float` too, with the frames accumulated in B | `texture2d<float> nxr_half_prev [[texture(6)]]` |
+
+One fragment buffer beside the textures (27 is the grass block, below):
+
+| Fragment buffer index | Constant | Holds | MSL declaration |
+|---|---|---|---|
+| 26 | `NXR_BUF_CAMERA` | Only with `DM_CAMERA_BLOCK`: this frame's 160-byte camera block from the frame's first draw of a named vertex shader on; 160 zero bytes before it and in a frame with none | `constant nxr_camera& nxr_cam [[buffer(26)]]` |
 
 Rules for a shader that uses them:
 
-- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on. Index 4 exists only on a host started with `DM_EXPOSE_SCENE_GBUF` (and `DM_EXPOSE_SCENE_DEPTH=1`): a shader that declares `[[texture(4)]]` must run only there, or on a host started with `DM_HALF_RES_AO`. Index 5 exists only on a host started with `DM_HALF_RES_AO=1` (and `DM_EXPOSE_SCENE_DEPTH=1`), which makes the table six slots wide: a shader that declares `[[texture(5)]]` must run only there.
+- With no hook switch set, the table has one texture slot (index 0), as on `main`. A shader that declares `[[texture(1)]]` to `[[texture(3)]]` must run only on a host started with at least one of the three switches: any one of them makes the table four slots wide and fills all three with stand-ins from the first render pass on. Index 4 exists only on a host started with `DM_EXPOSE_SCENE_GBUF` (and `DM_EXPOSE_SCENE_DEPTH=1`): a shader that declares `[[texture(4)]]` must run only there, or on a host started with `DM_HALF_RES_AO`. Index 5 exists only on a host started with `DM_HALF_RES_AO=1` (and `DM_EXPOSE_SCENE_DEPTH=1`), which makes the table six slots wide: a shader that declares `[[texture(5)]]` must run only there. Index 6 exists only with `DM_HALF_RES_TEMPORAL=1` (seven slots), and fragment buffer 26 is bound only with `DM_CAMERA_BLOCK=1`: a shader that declares either must run only on a host started with that switch.
 - No sampler slot is reserved. Declare the sampler in the shader: `constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);`.
 - A slot always holds a texture. `get_width() > 1` tells a real one from the stand-in; the two colour stand-ins also have alpha 0.
 - Vertex, compute and mesh stages get nothing.
@@ -181,6 +192,75 @@ Open:
 - The occlusion is of the depth as it is when the pass opens. A pass that writes depth and reads the occlusion sees its own later writes only through `DM_HALF_RES_AO_FS`' split.
 - The same limits as the depth hold for barriers (`DM_NVN_BARRIER=game`) and render-target recycling.
 - iOS: not built.
+
+## The camera block: DM_CAMERA_BLOCK
+
+`DM_CAMERA_BLOCK=1`, with `DM_EXPOSE_SCENE_DEPTH=1` and a table. Hook H1 of the remix track's `docs/temporal_pipeline_spec.md` (its FX Lab worktree), which has the reasons and the game's conventions; this section is what the host does. Off by default.
+
+A shader edited outside the chain that needs the camera has none in the passes it runs in (Three Houses' composite has no matrix), and no shader of the game knows last frame's. The game does bind this frame's world-to-clip matrix, in a uniform block of the vertex shaders that draw its scene.
+
+### What the host does
+
+1. **Capture.** At the first draw of a frame whose vertex shader the table names (`nvn_mtl.m` `draw_` → `nxr_cam_draw`), the host copies 64 bytes from that draw's bound uniform block at the table's offset: from guest memory, with the draw's deferred uniform updates laid over it. One capture a frame; later draws cost one comparison.
+2. **The block** (`dm/gfx/nvn/nvn_remix_cam.h` `nxr_cam_block`, plain C, shared with the tests). In double: `reproj = last frame's matrix * inverse(this frame's)`; when the 64 bytes equal last frame's, the identity itself. From this frame's matrix alone: the view rows (its rows 0 and 1 brought to unit length, its row 3 negated) and the eye. No projection constant is assumed beyond that shape: a perspective camera whose clip w is minus the view's z.
+3. **Binding.** The 160 bytes go into the next slot of a ring of 16 in one shared buffer, and its address into fragment buffer 26, from that draw to the end of the frame, for every pass. At a frame's first pass the binding goes back to 160 zero bytes until the capture; a frame with no named draw (a 2D screen, a movie) keeps the zeros.
+4. **History.** `flags.y` is 1 when last frame (the presented frame right before) had a camera and the move from it is not a cut: the eye no more than 300 world units further and the view direction turned no more than 25 degrees (`DM_CAMERA_BLOCK_CUT=<units>[,<degrees>]`; the spec's rule, to be tuned in a run).
+
+```
+struct nxr_camera            // the remix track's core/shaders/nxr_camera.metal; nvn_remix_cam.h has the same bytes in C
+{
+    float4x4 reproj;   //   0  this frame's ndc -> last frame's clip; the identity when flags.y is 0
+    float4 wv[3];      //  64  this frame's world-to-view rows: view x right, y up, z towards the viewer
+    float4 eye;        // 112  camera position in the world, w = 1
+    float4 jitter;     // 128  0: the host does not jitter
+    float4 flags;      // 144  x: a camera this frame (else every byte is 0); y: reproj usable; z: the camera did not move; w: blocks made so far, modulo 2^24
+};
+```
+
+`ndc = (2u - 1, 1 - 2v, 2 raw - 1)` with uv from the top left and `raw` the depth buffer's value, as the game's projection has it; `nxr_tr_prev` of the remix track's `temporal_reproject.metal` is the reader.
+
+### The table
+
+`DM_CAMERA_BLOCK_TABLE=<file>`, or `camera_uniforms.tsv` in `DM_TEX_OVERRIDE_DIR`: the remix recipe's file as it is. One row a line, fields separated by tabs or blanks, `#` a comment:
+
+```
+# shader key        stage  uniform block  byte offset  uniform
+00a49b8c9ac64535    vs     0              16           mW2P
+f54830a75e07e14a    ps     0              944          mP2W
+f54830a75e07e14a    ps     0              96           vEye
+```
+
+`mW2P` rows of vertex shaders are what the block is made of. `mP2W` (the game's own inverse) and `vEye` rows of fragment shaders are not used for it: the shaders that have them draw after the half-size pass has run, and the inverse the host forms in double is the better one. Where such a shader draws later in the frame the host reads them and logs, for the first six, how far the game's eye is from the derived one and how far `mW2P * mP2W` is from the identity (`DM_CAMERA_BLOCK check ...`): a wrong offset in the table shows there at once. A line that is not a row gets one red line with its number; with no `mW2P` row the switch is off.
+
+The game's values stay in the recipe's file, not in the host: the host knows the form of the table and of a perspective matrix, nothing of Three Houses.
+
+### What was checked
+
+- The arithmetic, in `t_remix_halfres_ao` (`t_camera`): over 60 frames of a drifting camera 3e4 from the world's origin, with matrices rounded to floats as the game holds them, `reproj` applied in floats lands within 0.0004 pixel at 3840x2160 of last frame's own matrix and within 0.086 pixel of last frame's exact camera (points 1 m to 200 m away); the same product multiplied out in single precision is off by 0.46 pixel. The still camera, the cut rules, a frame gap, 64 bytes that are no camera's, the table's parser, and Metal's layout of the struct (a kernel returns every field) are checked there too.
+- On the game's own bytes, read from the remix track's constant-buffer dumps (two exploration frames, 8550 and 8642), with this header: the eye derived from the dumped `mW2P` (block 0, byte 0 of vertex shader `63fa4780c099d9cb`) is 0.004 cm from the dumped `vEye`, and `mW2P` times the dumped `mP2W` is within 7e-5 of the identity (character deferred light, block 0, bytes 80 and 2000). Not a test in this repository: the dumps are the game's.
+- In the host, in `t_remix_ao_host temporal` (below): the capture from a draw's uniform block, the binding, a fragment shader reading buffer 26.
+
+Not run in the game. Open: whether battle maps and cutscenes use the same shaders and offsets (the table has every G-buffer vertex shader of the shader map; only exploration frames were dumped), and the cut rule's numbers.
+
+## History for the half-size pass: DM_HALF_RES_TEMPORAL
+
+`DM_HALF_RES_TEMPORAL=1`, with `DM_HALF_RES_AO=1` and `DM_CAMERA_BLOCK=1` (without either it is ignored with one log line). Hook H2 of the same spec, for the pass the host already has. Off by default: nothing is allocated, the kernel is not loaded.
+
+With it the half-size pass has a fifth dispatch (`nxr_ao_temporal` in `dm/gfx/msl/nxr_ao.metal`) and two more targets, `RGBA16Float` at the half size, written in turn: each frame reads the one the frame before wrote.
+
+| Step | What |
+|---|---|
+| Noise | The occlusion's per-texel noise gets another phase each frame (the same sequence in every run), so the frames do not all make the same error |
+| Where the point was | Each texel's surface point is taken to last frame's screen by the camera block's `reproj` (not at all under a still camera: the same texel) |
+| Is it the same surface | Of the four texels around that place, those count whose depth key last frame is within `depthtol` (3%) of the depth the point had, widened by how much the surface's distance changes from one texel to the next here (the smaller side on each axis, so a floor at a low angle keeps its history and a silhouette beside the texel does not widen it) |
+| Clip | Last frame's value is pulled into mean +- `gamma` (1.25) deviations of this frame's 3x3; moved a whole box width, it loses `forget` (0.5) of its frames |
+| Mean | A running mean: the new frame weighs 1 / (frames + 1), never less than 1 / (`frames` + 1) with `frames` 16 |
+
+Slot 5 then holds this frame's accumulated result: R the visibility and G this frame's key as before, so `nxr_half_ao_read` reads it unchanged, and B the frames accumulated. Slot 6 holds last frame's result (R, its key in G: last frame's half-size depth, B), for a shader that accumulates something of its own with `temporal_reproject.metal`; it is the stand-in until a frame has one before it. A frame restarts at one frame, everywhere, when there is no usable history: the first frame, the scene depth's size changed (the targets are made again), no camera this frame, or the block says a cut. The four settings are `DM_HALF_RES_AO_TUNE`'s `frames`, `gamma`, `depthtol`, `forget`.
+
+Checked, all with Metal validation on ([the table below](#what-is-and-is-not-checked)): the kernel alone on a ground under a drifting camera with a noisy signal fixed to the ground, where 14 frames leave 12% of one frame's noise and the same frames with no reprojection are six times further off; depth changes and cuts restart it; and in the host itself, on frames with draws.
+
+Not done: the general kernel hook of the spec (`DM_NXR_HALF_KERNEL`, a kernel of the recipe's own with the G-buffer normal and the lit scene as inputs). The history here is the host's own occlusion's. Last frame's full-size depth is not kept either: slot 6's G channel is last frame's depth at the half size, which is what a half-size history is tested against.
 
 ## DM_CTL presses held in polls
 
@@ -533,6 +613,12 @@ The branch `worktree-nxremix-p6-host` (from `nxremix-gbuf`) adds, for [Half-reso
 | `dm/gfx/msl/nxr_ao.metal` | New: the three kernels, built into the host's shader library | Never loaded |
 | `dm/gfx/nvn/nvn_remix_ao.h`, `nvn_remix_ao.metal` | New: the settings, targets and constants (plain C, shared with the test); the fragment module (not compiled into the host) | Not called |
 | `dm/gfx/tests` | `t_remix_halfres_ao.m`, `t_remix_ao_host.m` and their build rules | Tests only |
+| `nvn_mtl.m` `draw_`, before the occlusion's hook | `nxr_cam_draw`: with `DM_CAMERA_BLOCK`, the frame's first draw of a named vertex shader gives the camera; a later draw of a fragment shader with a check row logs it | One untaken branch on `g_nxr_cam_on` |
+| `nvn_remix.inc` `nxr_ft_textures`, `nxr_ready`, `nxr_pass_open`, `nxr_ao_run`, `nxr_ao_pass` | The four switches; the ring of camera blocks and the zero block at fragment buffer 26; the history targets, the fifth dispatch, slots 5 and 6 | Untaken branches inside the `DM_EXPOSE_SCENE_DEPTH` and `DM_HALF_RES_AO` paths |
+| `NvShader` | One byte and three pointers: the camera table's rows of the shader | Unused fields |
+| `g_red_once` | 182 to 184 (three new red lines) | Unused entries |
+| `dm/gfx/nvn/nvn_remix_cam.h` | New: the table, the block and its arithmetic (plain C, shared with the tests) | Not called |
+| `dm/gfx/msl/nxr_ao.metal`, `nvn_remix_ao.h` | `nxr_ao_temporal` and its constants; the occlusion's noise phase (0 without the history) | Not loaded |
 | `hle_nvn.c` `dm_gfx_quit_begin`, `nvn_remix.inc` | The exit's override coverage goes through a pointer (`dm_gfx_quit_hook`) the hooks set, not a weak symbol, which warned in every test that compiles both files as one unit | One null test at exit |
 | `dm/host/hle_hid.c` `fill_at`, the `GetNpadState` / `GetNpadStates` take-overs | Reads are grouped into rounds by call site; a latched press edge goes to every read of a round. This one is not behind a switch | One uncontended lock per read; with one reading place per update, the states read are the ones read before |
 | `dm/host/hle_hid.c` `ctl_main`, `ctl_poll_step` | `<keys>~p<n>`; `frame` logs the polls | A line nobody writes |
@@ -608,8 +694,10 @@ cd dm/gfx/tests && ./t_remix_grass /tmp/grass.png
 | `scripts/regress.py check --games` (AGENTS.md asks for it on a host change) | Not run, for the same reason. Owed before this goes anywhere near `main` |
 | iOS | Not built |
 | Half-resolution occlusion: the host (`worktree-nxremix-p6-host`) | Builds and links, with and without `CHAIN_PIN`, `--check-tables` passes; its pass hook and dispatches run in `t_remix_ao_host` (below). The whole build prints no warning now: the 60 it printed in code these branches did not write (encoder variables and parameters declared with Metal 3's protocols and given Metal 4's encoders, an ownership qualifier on three return types, a deprecated format name, an unused variable, a frame-address builtin) are gone by declarations alone, no code path changed. Not run in a game |
-| Half-resolution occlusion: `t_remix_halfres_ao` (Metal validation on, Apple M2 Pro) | Passes, 51 checks. Unset is off, reads nothing else, allocates nothing on the device and leaves the slot count; the targets are exactly half at 1920x1080, 2560x1440, 3200x1800, 3840x2160 and 1281x721 (641x361), made one after the other and run each time; the far plane and a flat wall are open, the crease of a floor and a wall reads 0.54 against 0.94 on the open floor; the half-size result read at full size is within 0.02 of the same kernels at full size on average; across a depth edge that lies between two half-size texels, a side of visibility 0.2 and a side of 1 keep their values through a 4-tap blur and the full-size read to within 0.002, and mix by more than 0.2 when there is no depth edge; the stand-in reads 1 |
+| Half-resolution occlusion: `t_remix_halfres_ao` (Metal validation on, Apple M2 Pro) | Passes (51 checks of its 85 are these). Unset is off, reads nothing else, allocates nothing on the device and leaves the slot count; the targets are exactly half at 1920x1080, 2560x1440, 3200x1800, 3840x2160 and 1281x721 (641x361), made one after the other and run each time; the far plane and a flat wall are open, the crease of a floor and a wall reads 0.54 against 0.94 on the open floor; the half-size result read at full size is within 0.02 of the same kernels at full size on average; across a depth edge that lies between two half-size texels, a side of visibility 0.2 and a side of 1 keep their values through a 4-tap blur and the full-size read to within 0.002, and mix by more than 0.2 when there is no depth edge; the stand-in reads 1 |
 | Half-resolution occlusion in the host: `t_remix_ao_host` (Metal validation on, Apple M2 Pro) | Passes, 17 checks. `nvn_mtl.m` itself, with `DM_EXPOSE_SCENE_DEPTH=1 DM_HALF_RES_AO=1`, on synthetic frames: the scene depth is the two-target pass's; the occlusion is computed once a frame, for the first pass after it and not for the next; slot 5 then holds the result and not the stand-in; the targets are 128x72 for a 256x144 depth and 161x91 for 322x182, made again when the depth's size changes; every texel the host's dispatches wrote reads back as an open visibility with that frame's depth key (0.5, 0.25, 0.75); a frame with no scene depth has the stand-in; `DM_HALF_RES_AO_FS`: only a named shader's draw asks, and only without a current result |
+| Camera block and history: `t_remix_halfres_ao` (85 checks in all, Metal validation on) | `t_camera` and `t_temporal`, as the two sections above give them: reprojection within 0.0004 pixel at 3840x2160 of the held matrix and 0.086 of the exact camera, 0.46 in single precision; the 160 bytes as Metal lays them out; history targets exactly half at five sizes, none made when unset; 14 frames of a drifting camera leave 0.0088 mean error against 0.0749 for one frame and 0.0534 with no reprojection; counts go up one a frame to 16 up to the horizon; a depth change or a cut restarts them |
+| Camera block and history in the host: `t_remix_ao_host temporal` (Metal validation on, Apple M2 Pro) | Passes, 20 checks. `nvn_mtl.m` itself with the four switches on, on eleven synthetic frames with draws: the matrix is read at byte 16 of the scene draw's uniform block; fragment buffer 26 holds, byte for byte, the block `nxr_cam_block` makes of each frame's matrix and the last, in another ring slot each frame; a draw's fragment shader reads its flags and the two textures; the history targets are written in turn and the frames accumulated go 1 to 6 while the camera drifts and stands still; a cut, another scene depth size (targets made again at 161x91) and a frame with no camera each restart it; a frame with no named draw has zeros in buffer 26; the table's `vEye` and `mP2W` rows are read and logged |
 | Half-resolution occlusion: GPU time, `t_remix_halfres_ao`, 3840x2160, median of 9, four repeats a command buffer | Occlusion at full size 5.1 ms (6.4 ms with the blur); at half size the key, occlusion and blur 1.6 ms, the full-size read 0.4 ms: 2.0 ms in all, 2.6 times faster than the full-size occlusion alone, on an idle GPU; with another process drawing, 8.4 ms against 4.3 ms (2.0 times). A synthetic depth (a floor, a wall, relief); the game's frame has not been timed |
 | Rounds of reads and `~p<n>`: `t_hid` | Passes, 682 checks (602 before), also under the thread sanitizer (`t_hid_tsan`). `t_detclock_model`: the game's limiter and `DM_DETCLOCK`'s clock as a model, a light menu making three moves or more of a 0.08 s press, a 3D scene one, `~p1` one in both. A tap between two updates is read by both reading places of the next update and by neither after; one between an update's two reads is one press of two updates; one reading place reads as before; `~p1` forty times is forty triggers and no repeat in KTGL's counters over 80 updates with no frame presented; `~p3` is one press, `~p20` a trigger and two repeats; a frame-counted press whose frame no update read in reaches the buttons |
 | The Save List with this host | Not run. This track does not launch the game |
