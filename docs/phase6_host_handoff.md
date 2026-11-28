@@ -5,14 +5,16 @@ For the lead of the remix track. Everything here was built and tested offline; n
 ## The host
 
 ```
-make -C dm/host GAME=010055D009F78000 dmhost
-/Users/willvarner/dev/nxnative/.claude/worktrees/nxremix-p6-host/dm/host/gen/010055D009F78000/dmhost
+make -C dm/host GAME=010055D009F78000 CHAIN_PIN=ac039319bdb1:2 dmhost
+/Users/willvarner/dev/nxnative/.claude/worktrees/nxremix-p6-host/dm/host/gen/010055D009F78000/dmhost-ac039319bdb1
 ```
 
-Built from this branch's head, on top of `nxremix-gbuf` (`5ec33c0e`), with the same chain pin for the installed Fire Emblem: Three Houses app (`ac039319bdb1`). It is a drop-in for the `nxremix-gbuf` host: with none of the new switches set, the only change a run sees is the input fix below.
+**The path has a new last part.** The chain pin for the installed Fire Emblem: Three Houses app (`ac039319bdb1`, with that chain's 2-bit rounding word) used to be written into `dmsh_chain.h` and `dmsh_abi.h` by hand on the `nxremix` branches; it is a build option now (`CHAIN_PIN`, `dm/gfx/nvn/dmsh_pin.h`), so the committed tree has upstream's chain and its tests pass. The pinned host is built and is at the path above. `make -C dm/host GAME=010055D009F78000 dmhost` without `CHAIN_PIN` builds `gen/010055D009F78000/dmhost`, the tree's own chain (`3ed4ea8baaaa`), which does **not** load the installed app's libraries (it says so in one red line): do not point the runner at that one.
+
+Built from this branch's head, on top of `nxremix-gbuf` (`5ec33c0e`). It is a drop-in for the `nxremix-gbuf` host: with none of the new switches set, the only change a run sees is the input fix below.
 
 ```
-~/dev/nx-remix/tools/nxr.py start --host /Users/willvarner/dev/nxnative/.claude/worktrees/nxremix-p6-host/dm/host/gen/010055D009F78000/dmhost
+~/dev/nx-remix/tools/nxr.py start --host /Users/willvarner/dev/nxnative/.claude/worktrees/nxremix-p6-host/dm/host/gen/010055D009F78000/dmhost-ac039319bdb1
 ```
 
 ## 1. Half-resolution ambient occlusion
@@ -89,20 +91,21 @@ python3 dm/tools/tests/test_docs.py
 
 | Check | Result |
 |---|---|
-| `dmhost` for `010055D009F78000` | Builds and links, `--check-tables` passes |
+| `dmhost` for `010055D009F78000`, with `CHAIN_PIN=ac039319bdb1:2` and without | Both build and link, `--check-tables` passes; the pinned one holds `ac039319bdb1` and not the tree's chain |
 | Compiler warnings | None: a full rebuild prints no warning. The 60 it printed before, all in code these branches did not write, are fixed by declarations alone (`nvn_mtl.m`, `nvn_geometry.inc`, `nvn_wline.inc`, `nvn_remix.inc`'s `nxr_grass_bind`, `hle_sdk16.c`) |
 | `t_remix_halfres_ao`, Metal validation on | 51 checks pass |
 | `t_remix_ktx2`, `t_remix_ktx2_mtl`, `t_remix_grass` | 3,831, 682 and 18 checks pass |
 | `dm/host/tests` (`make run`) | All pass; `t_hid` 677 checks (602 before), also under the thread sanitizer |
 | `test_docs`, `test_env_switches`, `test_gfx_tests_makefile`, `test_lint_c`, `test_architecture`, `test_dmsh_abi`, `test_host_msl`, `test_player_env`, `test_nsp_env_checks` | Pass |
-| `test_nsp_chain` | 4 header tests fail, as on `nxremix-gbuf`, and are left failing on purpose: they check that `dmsh_chain.h` is the chain of this tree, and the branch pins it to the installed app's (`ac039319bdb1`) so that this host loads that app's shader libraries. Unpinning passes them and breaks the host for the installed app |
+| `test_nsp_chain`, `t_rop_round` | Pass (they failed on the branches below this one: the hand-written pin) |
+| All of `dm/tools/tests`, each file on its own as CI runs them (174 files, with `capstone`, `lz4` and `zstandard` in a scratch environment: the system Python has none) | 172 pass. The other two did not run for want of their setup, and touch nothing here: `test_make_shared_fonts` needs `fontTools`, `test_uepak_v8` needs `DM_GAME` set. `test_residency_naming` failed on the upstream base too (a start-up probe's command buffer, PR #3348); fixed here in one line |
 | A run of the game; `scripts/regress.py check --games` | Not done: this track launches nothing |
 
 ## Before any of this goes upstream
 
 Reviewed: the diff from `6c3f27a1` (the upstream commit the `nxremix` branches start from; the local `main` branch is 129 commits older) to this branch's head.
 
-- **Drop the chain pin** (`dm/gfx/nvn/dmsh_chain.h`, `dmsh_abi.h`): it is for the installed app only, and it is what fails `test_nsp_chain` and `t_rop_round`.
+- The chain pin is out of the tree's headers (a build option now). Whether `CHAIN_PIN` itself belongs upstream is a question for the PR: it is small, off by default, and only useful to someone running a checkout against an older install.
 - **Run `scripts/regress.py check --games`.** The input change is the one piece that is not behind a switch: every game's `GetNpadState` goes through it. With one reading place per update it reads as before (the existing 602 `t_hid` checks are unchanged); games that read from several call sites per update now see a latched tap at each of them.
 - The hooks have been run in a game only up to `DM_EXPOSE_SCENE_GBUF`; `DM_HALF_RES_AO` and `~p<n>` have not.
 - iOS is not built for any of it.
