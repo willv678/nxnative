@@ -734,6 +734,42 @@ static void t_ctl_polls(void) {
     CHECK(short_moves == 1 && k.trig + k.rep == 3, "polls: a hold in seconds is one move over 2 updates and three over 18");
     rounds_reset();
 }
+// Why one 0.08 s press was three rows on Three Houses' Save List and one on its map, as a model of what was read: KTGL's limiter (main+0x5be430) lets an update go when
+// 166,833 units of 100 ns have passed on the system tick since the last, and at once when fewer than two ticks have (main+0x5be47c); DM_DETCLOCK moves the tick only at a
+// present, by its step. The model runs the main thread against presents `present_us` of wall time apart, each update costing `update_us`, with Down held for `hold_us` from
+// the middle of the run, read as the game reads it (two places an update), and returns the moves KTGL's counters make of it (trigger + repeats). poll: the press as ~p1
+static int detclock_moves(unsigned update_us, unsigned hold_us, int detclock, int poll, int *updates_per_present_x10) {
+    const uint64_t step = 16666667, present_us = 17600, tick_hz = 19200000, target = 166833;
+    rounds_reset(); ktgl k = {0}; key_step d = {0}; d.btn = DM_BTN_DOWN;
+    uint64_t wall = 0, last_tick = 0, updates = 0, t_press = 40 * present_us, t_end = 80 * present_us; int pressed = 0, released = 0;
+    #define TICK(w) ((detclock ? ((w) / present_us) * step : (w) * 1000) * tick_hz / 1000000000ull)
+    while (wall < t_end) {
+        for (;;) {   // the limiter: out at once when under two ticks passed, else when the target has
+            uint64_t el = (TICK(wall) - last_tick) * 10000000ull;
+            if (tick_hz > el || el / tick_hz >= target) break;
+            wall += 50;   // a yield
+        }
+        last_tick = TICK(wall);
+        if (!poll) { if (!pressed && wall >= t_press) { script_set(DM_BTN_DOWN, 0, 0, 0, 0); pressed = 1; } if (pressed && !released && wall >= t_press + hold_us) { script_set(0, 0, 0, 0, 0); released = 1; } }
+        else if (!pressed && wall >= t_press) { ctl_poll_add(&d, 1); pressed = 1; }
+        game_update(&k, DM_BTN_DOWN); updates++; wall += update_us;
+    }
+    #undef TICK
+    script_set(0, 0, 0, 0, 0); ctl_poll_cancel(); game_update(&k, DM_BTN_DOWN);
+    if (updates_per_present_x10) *updates_per_present_x10 = (int)(updates * 10 * present_us / t_end);
+    return k.trig + k.rep;
+}
+static void t_detclock_model(void) {
+    int upp;
+    CHECK(detclock_moves(500, 80000, 0, 0, &upp) == 1 && upp >= 9 && upp <= 11, "model: on the wall clock a light menu updates once a present, and 0.08 s is one move");
+    int menu = detclock_moves(500, 80000, 1, 0, &upp);
+    CHECK(upp > 100 && menu >= 3, "model: under DM_DETCLOCK a light menu runs updates back to back in every other present's interval, and 0.08 s is three moves or more");
+    int scene = detclock_moves(15000, 80000, 1, 0, &upp);
+    CHECK(upp <= 10 && scene == 1, "model: a 3D scene, whose update fills the interval, takes the same press as one move");
+    CHECK(detclock_moves(500, 200000, 1, 0, NULL) > menu, "model: a 0.2 s hold on the menu is more moves still");
+    CHECK(detclock_moves(500, 0, 1, 1, NULL) == 1 && detclock_moves(15000, 0, 1, 1, NULL) == 1 && detclock_moves(500, 0, 0, 1, NULL) == 1, "model: ~p1 is one move on the menu and in the scene, with DM_DETCLOCK and without");
+    rounds_reset();
+}
 static void t_rec(void) {
     g_mode = 1; dm_pad_players(1);
     dm_input_set(0, 0, 0, 0, 0); dm_pad_set(0, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0); game_reads();
@@ -2071,6 +2107,7 @@ int main(void) {
     t_ctl_frames();
     t_read_rounds();
     t_ctl_polls();
+    t_detclock_model();
     {   // Nmouse with no device (SDK 21's forms): the pointer range is kept, the merged handle 0 takes settings, the standard mouse and the handle queries report nothing
         int w = 0, h = 0; uint64_t std = 7; uint32_t npad = 9;
         h_hid_NmouseInitT(NULL, 0, 1920, 1080, 1); h_hid_NmouseGetRange(&w, &h);
