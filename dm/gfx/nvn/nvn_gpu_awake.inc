@@ -93,6 +93,7 @@ static void gpu_awake_frame(uint64_t f) {   // each frame, from mtl_set_frame
     double busy = gpu * 1e6 / (double)(now - t0); t0 = now; gpu = 0;
     if (busy >= AWAKE_BUSY && !atomic_exchange(&g_awake_busy, 1)) dispatch_async(awake_q(), ^{ awake_look(busy, f); atomic_store(&g_awake_busy, 0); });
 }
+#define NVN_GPU_AWAKE_HERE 1
 void mtl_gpu_awake_stuck(void) {   // from the frame step (hle_nvn.c fstep_stuck), which spaces the calls out
     if (!awake_mode() || !awake_allowed()) return;
     static int n; if (n++ < 20) MLOG("GPU awake: the clock is down and the frame step with it; %llu s of low-priority work to raise it", AWAKE_WAKE_NS / 1000000000ull);

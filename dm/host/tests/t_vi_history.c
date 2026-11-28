@@ -10,6 +10,9 @@ uint64_t dm_nvn_frame_count(void) { return g_count; }
 void mtl_present_progress(uint64_t *q, uint64_t *d) { *q = g_in; *d = g_done; }
 double mtl_presented_time(uint64_t n) { return n < 64 ? g_pt[n] : 0; }
 void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }
+static int g_hdr_on, g_hdr_req; static uint16_t g_hdr_peak;   // the present's HDR answer (nvn_mtl.m mtl_hdr_vi) and DM_HDR (mtl_hdr_requested): SDR and off until set
+int mtl_hdr_vi(uint16_t *peak) { *peak = g_hdr_on ? g_hdr_peak : 0; return g_hdr_on; }
+int mtl_hdr_requested(void) { return g_hdr_req; }
 uint64_t guest_ns(void) { return g_gns; }
 uint64_t now_ns(void) { return g_hns; }
 int dm_sdk_ounce(void) { return 0; }

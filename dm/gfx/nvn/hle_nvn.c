@@ -3165,7 +3165,9 @@ static int fstep_kmax(int c, const char **why) {
 // Stuck at a longer hold because macOS lowered the GPU clock: each frame's GPU work takes FSTEP_GPU_SLOW times what it took at the shortest hold, for a second. The failed probes'
 // ratio (nvn_fgpu.ratio_at) says such a scene does not fit, which is right only while the clock is down, so this goes by the reference. The clock is raised by work the game does not
 // have (nvn_gpu_awake.inc). A scene that is only heavier looks the same: each try waits twice as long as the one before, up to 8 minutes, until 10 s at the shortest hold
+#ifndef NVN_GPU_AWAKE_HERE   // a test that compiles nvn_mtl.m in the same file has the real one
 __attribute__((weak)) void mtl_gpu_awake_stuck(void) {}
+#endif
 static void fstep_stuck(int kmin) {
     static int slow, good; static uint64_t next, wait = 15000000000ull;
     if (g_fs.k <= kmin) { slow = 0; if (++good >= 600) { wait = 15000000000ull; next = 0; } return; }
