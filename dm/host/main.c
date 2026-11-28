@@ -2,6 +2,7 @@
 #include "dm.h"
 #include "front.h"
 #include "../gfx/nvn/dmsh_chain.h"
+#include "../gfx/nvn/dmsh_pin.h"   // CHAIN_PIN (Makefile): the chain this host was built to load, when not the tree's
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdatomic.h>
 #include <sys/resource.h>

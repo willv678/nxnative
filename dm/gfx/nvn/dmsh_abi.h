@@ -183,9 +183,7 @@
 // DMSH_BLEND_ROUND_BITS bits per colour output from bit 0, DMSH_ROUND_* the target's channel widths; 0 = stored as Apple converts it (blended, 32-bit or packed float, sRGB, signed, another width, or a GPU whose hardware already converts 16-bit float targets toward zero)
 #define DMSH_BLEND_BUFFER 28
 #define DMSH_BLEND_ZERO_BITS 2
-// NXRemix branch pin, not for upstream: 2, the layout of chain ac039319bdb1 (before PR #3348 widened it to 3 for DMSH_ROUND_F16), whose libraries the installed
-// Fire Emblem: Three Houses app carries (dmsh_chain.h). DMSH_ROUND_F16 does not fit 2 bits, so the host never sends it (nvn_mtl.m rop_class); those libraries have no such class
-#define DMSH_BLEND_ROUND_BITS 2
+#define DMSH_BLEND_ROUND_BITS 3
 #define DMSH_ROUND_8 1                   // 8 bits a channel (255)
 #define DMSH_ROUND_16 2                  // 16 bits a channel (65535)
 #define DMSH_ROUND_10_2 3                // 10 bits rgb, 2 bits alpha (1023, 3)

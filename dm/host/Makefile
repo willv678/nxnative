@@ -81,9 +81,16 @@ HOST_SRC = $(SRC) $(GFX)
 ifneq ($(filter ../%,$(filter-out ../gfx/%,$(HOST_SRC))),)
 $(error host sources outside dm/host and dm/gfx need an object rule: $(filter ../%,$(filter-out ../gfx/%,$(HOST_SRC))))
 endif
-OBJ_DIR = gen/$(GAME)/obj
+# CHAIN_PIN=<version>[:<blend round bits>]: a host that loads another chain's shader libraries (dm/gfx/nvn/dmsh_pin.h), for a checkout run against an installed app whose
+# libraries an older chain built. Its objects and binary have their own names, gen/<id>/obj-<version> and gen/<id>/dmhost-<version>, so neither build is taken for the other
+CHAIN_PIN_V = $(firstword $(subst :, ,$(CHAIN_PIN)))
+CHAIN_PIN_BITS = $(word 2,$(subst :, ,$(CHAIN_PIN)))
+ifneq ($(CHAIN_PIN),)
+HOST_CFLAGS += -DDM_CHAIN_PIN='"$(CHAIN_PIN_V)"' $(if $(CHAIN_PIN_BITS),-DDM_CHAIN_PIN_ROUND_BITS=$(CHAIN_PIN_BITS))
+endif
+OBJ_DIR = gen/$(GAME)/obj$(if $(CHAIN_PIN),-$(CHAIN_PIN_V))
 HOST_OBJ = $(foreach s,$(HOST_SRC),$(if $(filter ../gfx/%,$(s)),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o,$(OBJ_DIR)/host/$(s).o))   # the line's order: the link lays code out in it
-HOST_BIN = gen/$(GAME)/dmhost
+HOST_BIN = gen/$(GAME)/dmhost$(if $(CHAIN_PIN),-$(CHAIN_PIN_V))
 $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
