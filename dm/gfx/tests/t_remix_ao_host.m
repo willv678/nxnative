@@ -101,7 +101,7 @@ static int temporal_main(void) {
     static const char rows[] = "# shader key\tstage\tuniform block\tbyte offset\tuniform\n00a49b8c9ac64535\tvs\t0\t16\tmW2P\nf54830a75e07e14a\tps\t0\t96\tvEye\nf54830a75e07e14a\tps\t0\t944\tmP2W\n";
     if (write(fd, rows, sizeof rows - 1) < 0) return 2; close(fd);
     setenv("DM_NVN_SHMAP", shmap, 1); setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_HALF_RES_AO", "1", 1); setenv("DM_CAMERA_BLOCK", "1", 1); setenv("DM_CAMERA_BLOCK_TABLE", table, 1); setenv("DM_HALF_RES_TEMPORAL", "1", 1);
-    unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_CAMERA_BLOCK_CUT"); setenv("DM_HALF_RES_AO_TUNE", "forget=0", 1);   // no share of the history dropped for a clip: the count is the frames a point was seen
+    unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_HALF_RES_SSGI"); unsetenv("DM_EXPOSE_SCENE_GBUF"); unsetenv("DM_CAMERA_BLOCK_CUT"); setenv("DM_HALF_RES_AO_TUNE", "forget=0", 1);   // no share of the history dropped for a clip: the count is the frames a point was seen
     mtl_init();
     CHECK(g_nxr_cam_on && g_nxr_temporal && g_nxr_ao_on && g_nxr_camt.n == 3, "the switches are on and the table has its three rows");
     NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -176,10 +176,119 @@ static int temporal_main(void) {
     return g_fail != 0;
 }
 
+// ---------- DM_HALF_RES_SSGI (./t_remix_ao_host ssgi) ----------
+// The frames of temporal_main with a lit pass between the scene's and the reader's: one RGBA16Float target as large as the scene depth, cleared to a colour. The host must
+// take that target as the lit scene when the reader's pass opens, gather the bounce there (nxr_gi_run: two dispatches after the occlusion's), and bind the result in
+// fragment texture slot 7, which the reader's fragment function reads. The scene is a flat wall facing the camera, which no ray comes back to: the bounce is 0 everywhere,
+// and what is checked is the host's side: which texture is taken, when it runs and when not, the targets and their turns, the history's count, the slots, the stand-ins
+static float gi_count(int *differ, int *lit) {   // the frames accumulated at the middle of the result this frame wrote, how many texels of its middle half differ, and how many texels hold a bounce
+    id<MTLTexture> t = g_nxr_gi_t[1 + g_nxr_gi_cur]; NSUInteger w = t.width, h = t.height;
+    id<MTLBuffer> b = [g_dev newBufferWithLength:w * h * 8 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = cl_cb(); id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:w * 8 destinationBytesPerImage:w * h * 8];
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    const _Float16 *px = b.contents; float mid = (float)px[(h / 2 * w + w / 2) * 4 + 3]; *differ = 0; *lit = 0;
+    for (NSUInteger y = h / 4; y < h * 3 / 4; y++) for (NSUInteger x = w / 4; x < w * 3 / 4; x++) *differ += fabsf((float)px[(y * w + x) * 4 + 3] - mid) > 0.02f;
+    for (NSUInteger i = 0; i < w * h; i++) *lit += px[i * 4] != 0 || px[i * 4 + 1] != 0 || px[i * 4 + 2] != 0 || !isfinite((float)px[i * 4 + 3]);
+    return roundf(mid * 64) / 64;
+}
+static int ssgi_main(void) {
+    crash_install();
+    char shmap[] = "/tmp/t_remix_ao_host.shmap.XXXXXX", table[] = "/tmp/t_remix_ao_host.camera.XXXXXX"; int fd = mkstemp(shmap); if (fd < 0) return 2; close(fd);
+    fd = mkstemp(table); if (fd < 0) return 2;
+    static const char rows[] = "00a49b8c9ac64535\tvs\t0\t16\tmW2P\n";
+    if (write(fd, rows, sizeof rows - 1) < 0) return 2; close(fd);
+    setenv("DM_NVN_SHMAP", shmap, 1); setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_EXPOSE_SCENE_GBUF", "1", 1); setenv("DM_HALF_RES_AO", "1", 1); setenv("DM_CAMERA_BLOCK", "1", 1); setenv("DM_CAMERA_BLOCK_TABLE", table, 1);
+    setenv("DM_HALF_RES_SSGI", "1", 1); setenv("DM_HALF_RES_SSGI_TUNE", "forget=0", 1); unsetenv("DM_HALF_RES_TEMPORAL"); unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_HALF_RES_AO_TUNE"); unsetenv("DM_CAMERA_BLOCK_CUT");
+    mtl_init();
+    CHECK(g_nxr_gi_on && g_nxr_ao_on && g_nxr_cam_on && !g_nxr_temporal && g_nxr_gic.rays == 2 && g_nxr_gic.forget == 0, "the switches are on, DM_HALF_RES_TEMPORAL is not, and the settings are taken");
+    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct V { float4 p [[position]]; };\n"
+        "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
+        "struct G { float4 a [[color(0)]]; float4 b [[color(1)]]; };\n"
+        "fragment G gfs(V in [[stage_in]]) { G o; o.a = float4(0.25); o.b = float4(0.5, 0.5, 0, 0); return o; }\n"   // b: the wall's normal, octahedral
+        "constexpr sampler ls(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+        "fragment float4 rfs(V in [[stage_in]], texture2d<float> ao [[texture(5)]], texture2d<float> prev [[texture(6)]], texture2d<float> gi [[texture(7)]]) {\n"
+        "    float4 g = gi.sample(ls, (in.p.xy * 0.5 + 0.25) / float2(gi.get_width(), gi.get_height()), level(0));\n"   // nvn_remix_gi.metal's tap
+        "    return float4(gi.get_width() > 1 ? 0.5 : 0.25, g.w / 16.0, (ao.get_width() > 1 ? 0.5 : 0.0) + (prev.get_width() > 1 ? 0.25 : 0.0), 0.5 + g.x); }\n" options:nil error:&e];
+    CHECK(lib != nil, "the test's shaders compile (%s)", e.localizedDescription.UTF8String ?: ""); if (!lib) return 1;
+    prog_t *scene = program(lib, "vs", "gfs", "00a49b8c9ac64535", "aaaaaaaaaaaaaaaa", 98411), *reader = program(lib, "vs", "rfs", "bbbbbbbbbbbbbbbb", "cccccccccccccccc", 98412);
+    CHECK(scene && reader, "the two programs are made"); if (!scene || !reader) return 1;
+    tex_t ga = mk(NVN_FORMAT_RGBA8, 256, 144), gb = mk(NVN_FORMAT_RGBA8, 256, 144), lit = mk(NVN_FORMAT_RGBA16F, 256, 144), small = mk(NVN_FORMAT_RGBA16F, 64, 36), ldr = mk(NVN_FORMAT_RGBA8, 256, 144), out = mk(NVN_FORMAT_RGBA8, 256, 144), dep = mk(NVN_FORMAT_DEPTH32F, 256, 144);
+    tex_t ga2 = mk(NVN_FORMAT_RGBA8, 322, 182), gb2 = mk(NVN_FORMAT_RGBA8, 322, 182), lit2 = mk(NVN_FORMAT_RGBA16F, 322, 182), out2 = mk(NVN_FORMAT_RGBA8, 322, 182), dep2 = mk(NVN_FORMAT_DEPTH32F, 322, 182);
+    tex_t *all[] = {&ga, &gb, &lit, &small, &ldr, &out, &dep, &ga2, &gb2, &lit2, &out2, &dep2}; for (int i = 0; i < 12; i++) mtl_tex_init(all[i]);
+    size_t usz = 64 << 10; uint8_t *ub = NULL; if (posix_memalign((void **)&ub, (size_t)getpagesize(), usz)) return 2; memset(ub, 0, usz); mtl_pool_add(ub, usz);
+    // One frame: the scene's pass (a wall 25 m away) with the camera's matrix in its draw's uniform block (cam 0: no scene draw, so no camera); the lit pass (what 0: none,
+    // 1: the RGBA16Float target of the depth's size, 2: that and then a quarter-size RGBA16Float pass and an RGBA8 one of the depth's size, neither of which is a lit
+    // scene); the reader's pass. big: the other size
+    #define GFRAME(n, cam, ex, what, big) do { mtl_set_frame(n); chain c = {{0}, 0}; \
+        pass(&c, 2, (big) ? &ga2 : &ga, (big) ? &gb2 : &gb, (big) ? &dep2 : &dep, 0.01f); \
+        if (cam) { cam_matrix(ex, 0.3, (float *)(ub + 16)); p_bind_buf bb = {0, 0, (uint64_t)(uintptr_t)ub, 256}; memcpy(emit(&c, OP_BIND_UBO, sizeof bb), &bb, sizeof bb); draw3(&c, scene, (big) ? 322 : 256, (big) ? 182 : 144); } \
+        if (what) pass(&c, 1, (big) ? &lit2 : &lit, NULL, NULL, -1); \
+        if ((what) == 2) { pass(&c, 1, &small, NULL, NULL, -1); pass(&c, 1, &ldr, NULL, NULL, -1); } \
+        pass(&c, 1, (big) ? &out2 : &out, NULL, NULL, -1); draw3(&c, reader, (big) ? 322 : 256, (big) ? 182 : 144); emit(&c, OP_END, 0); state_reset(); submit(c.p); } while (0)
+    uint8_t px[4]; int differ, litn; float cnt;
+    // frame 1
+    GFRAME(1, 1, 0.0, 1, 0); pixel(&out, 128, 72, px); cnt = gi_count(&differ, &litn);
+    id<MTLTexture> lit_mt = tex_mtl(&lit);
+    CHECK(g_nxr_lit == lit_mt || g_nxr_lit.parentTexture == lit_mt || lit_mt.parentTexture == g_nxr_lit, "frame 1: the lit scene the host took is the RGBA16Float target of the pass between the scene's and the reader's (%lux%lu, Metal format %lu)", (unsigned long)g_nxr_lit.width, (unsigned long)g_nxr_lit.height, (unsigned long)g_nxr_lit.pixelFormat);
+    CHECK(g_nxr_gi_runs == 1 && g_nxr_ao_runs == 1 && g_nxr_gi_valid && !g_nxr_gi_stale, "one run in the frame, after the occlusion's one, when the reader's pass opened: not when the lit pass opened, there being no lit scene yet (%llu runs, %llu of the occlusion)", (unsigned long long)g_nxr_gi_runs, (unsigned long long)g_nxr_ao_runs);
+    int fmt_ok = 1; for (int i = 0; i < NXR_GI_TARGETS; i++) fmt_ok = fmt_ok && g_nxr_gi_t[i] && g_nxr_gi_t[i].width == 128 && g_nxr_gi_t[i].height == 72 && g_nxr_gi_t[i].pixelFormat == (i < 3 ? MTLPixelFormatRGBA16Float : MTLPixelFormatR16Float);
+    CHECK(fmt_ok, "five targets of half the scene depth's size, three RGBA16Float and two R16Float");
+    CHECK(g_nxr_cur[NXR_SLOT_HALF_GI - 1] == g_nxr_gi_t[1 + g_nxr_gi_cur].gpuResourceID._impl && g_nxr_cur[NXR_SLOT_HALF_GI - 1] != g_nxr_fb_rid[6] && g_nxr_cur[NXR_SLOT_HALF_PREV - 1] == g_nxr_fb_rid[5] && g_nxr_fb_rid[5], "fragment texture slot 7 holds the result; slot 6, whose switch is off, its stand-in");
+    CHECK(px[0] == 128 && px[2] == 128, "the reader's draw sees a texture in slot 7 and the occlusion in slot 5, slot 6 a stand-in (pixel %u %u %u)", px[0], px[1], px[2]);
+    CHECK(cnt == 1 && !differ && !litn && px[1] == 16 && px[3] == 128, "the result holds one frame everywhere and no bounce: a wall facing the camera sends none back (count %g, %d texels differ, %d lit; pixel %u %u)", cnt, differ, litn, px[1], px[3]);
+    // frames 2 to 5: the camera drifts; the pairs are written in turn and the count goes up
+    int ok_swap = 1, ok_count = 1, ok_pix = 1, cur = g_nxr_gi_cur;
+    for (int f = 2; f <= 5; f++) {
+        GFRAME(f, 1, 3.0 * (f - 1), 1, 0); pixel(&out, 128, 72, px); cnt = gi_count(&differ, &litn);
+        ok_swap = ok_swap && g_nxr_gi_cur == (cur ^ 1) && g_nxr_gi_prev_ok; cur = g_nxr_gi_cur;
+        ok_count = ok_count && cnt == (float)f && !differ && !litn; ok_pix = ok_pix && px[0] == 128 && abs((int)px[1] - 16 * f) <= 1;
+        if (!ok_count || !ok_pix) printf("  frame %d: count %g, %d differ, %d lit, pixel %u %u\n", f, cnt, differ, litn, px[0], px[1]);
+    }
+    CHECK(ok_swap, "frames 2 to 5: the result and the kept key are written in turn, each frame reading the other");
+    CHECK(ok_count && ok_pix, "the frames accumulated go 2, 3, 4, 5 over the middle of the picture, and the reader's tap sees them: last frame's result is found where the camera block says the point was");
+    CHECK(g_nxr_gi_runs == 5 && g_nxr_ao_runs == 5, "one run a frame (%llu, %llu of the occlusion)", (unsigned long long)g_nxr_gi_runs, (unsigned long long)g_nxr_ao_runs);
+    // frame 6: a quarter-size float pass and an 8-bit one after the lit pass: neither is taken
+    GFRAME(6, 1, 15.0, 2, 0); cnt = gi_count(&differ, &litn);
+    CHECK((g_nxr_lit == lit_mt || g_nxr_lit.parentTexture == lit_mt || lit_mt.parentTexture == g_nxr_lit) && cnt == 6, "frame 6: a quarter-size float target and an 8-bit one drawn after the lit pass are not the lit scene (count %g)", cnt);
+    uint64_t runs6 = g_nxr_gi_runs;
+    CHECK(runs6 >= 6 && runs6 <= 8, "with DM_HALF_RES_AO_FS not set it is gathered before each pass that may read it, while the lit scene is unchanged only the first (%llu runs so far)", (unsigned long long)runs6);
+    // frame 7: no lit pass: nothing to gather from, the slot holds the stand-in
+    GFRAME(7, 1, 18.0, 0, 0); pixel(&out, 128, 72, px);
+    CHECK(g_nxr_gi_runs == runs6 && !g_nxr_lit && !g_nxr_gi_valid && g_nxr_cur[NXR_SLOT_HALF_GI - 1] == g_nxr_fb_rid[6] && px[0] == 64 && px[3] == 128, "frame 7, no lit pass: no run, and slot 7 holds the 1x1 stand-in of no bounce (pixel %u %u)", px[0], px[3]);
+    // frame 8: a frame was missed, so there is no history; frame 9 accumulates again
+    GFRAME(8, 1, 21.0, 1, 0); cnt = gi_count(&differ, &litn);
+    CHECK(g_nxr_gi_runs == runs6 + 1 && cnt == 1 && !differ, "frame 8, after a frame with no run: the history starts again at one frame (count %g)", cnt);
+    GFRAME(9, 1, 24.0, 1, 0); cnt = gi_count(&differ, &litn);
+    CHECK(cnt == 2 && !differ, "frame 9: and accumulates from there (count %g)", cnt);
+    // frame 10: another scene depth size: the targets are made again, no history
+    GFRAME(10, 1, 27.0, 1, 1); cnt = gi_count(&differ, &litn); pixel(&out2, 160, 90, px);
+    CHECK(g_nxr_gi_t[0].width == 161 && g_nxr_gi_t[0].height == 91 && g_nxr_gi_t[4].width == 161 && cnt == 1 && !differ && !litn && px[0] == 128, "frame 10, a 322x182 scene depth: the targets are made again at 161x91 and hold one frame (count %g)", cnt);
+    GFRAME(11, 1, 30.0, 1, 1); cnt = gi_count(&differ, &litn);
+    CHECK(cnt == 2 && !differ, "frame 11: and accumulate from there (count %g)", cnt);
+    // frame 12: no camera this frame: the bounce is still gathered (normals from the depth), with no history
+    GFRAME(12, 0, 0.0, 1, 1); cnt = gi_count(&differ, &litn);
+    CHECK(g_nxr_gi_valid && cnt == 1 && !differ && !litn, "frame 12, no camera: gathered with the depth's normals, the history that frame alone (count %g)", cnt);
+    // DM_HALF_RES_AO_FS: a named shader's draw asks for a run while the lit scene changed since the last one, and not otherwise
+    { NvShader *fs = [NvShader new]; strlcpy(fs->key, "765f636b8206e97c", sizeof fs->key); NvProg *pr = [NvProg new]; pr->sh[1] = fs;
+      g_nxr_aoc.nfs = 1; strlcpy(g_nxr_aoc.fs[0], "765f636b", sizeof g_nxr_aoc.fs[0]);
+      g_nxr_ao_valid = 1; g_nxr_ao_stale = 0; g_nxr_gi_valid = 1; g_nxr_gi_stale = 0; g_nxr_lit_open = nil; g_nxr_ao_want = 0;
+      CHECK(g_nxr_depth && g_nxr_lit && !nxr_ao_draw(pr) && !g_nxr_ao_want, "DM_HALF_RES_AO_FS: with a current occlusion and a current bounce a named shader's draw asks for nothing");
+      g_nxr_gi_stale = 1; CHECK(!nxr_ao_draw(pr) && g_nxr_ao_want, "with the lit scene drawn into since, it asks for a run"); g_nxr_ao_want = 0; g_nxr_gi_stale = 0;
+      g_nxr_lit_open = g_nxr_lit; CHECK(!nxr_ao_draw(pr) && g_nxr_ao_want, "and with a pass that drew a lit scene just ended"); g_nxr_ao_want = 0; g_nxr_lit_open = nil;
+      id<MTLTexture> keep = g_nxr_lit; g_nxr_lit = nil; g_nxr_gi_valid = 0; CHECK(!nxr_ao_draw(pr) && !g_nxr_ao_want, "with no lit scene in the frame it asks for nothing: no pass is ended for a bounce that cannot be gathered"); g_nxr_lit = keep;
+      g_nxr_aoc.nfs = 0; }
+    unlink(shmap); unlink(table);
+    printf("t_remix_ao_host ssgi: %d checks, %d failed (Metal validation %s, %s)\n", g_checks, g_fail, getenv("MTL_DEBUG_LAYER") ? "on" : "off", g_dev.name.UTF8String);
+    return g_fail != 0;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc > 1 && !strcmp(argv[1], "temporal")) return temporal_main();
+    if (argc > 1 && !strcmp(argv[1], "ssgi")) return ssgi_main();
     crash_install();
-    setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_HALF_RES_AO", "1", 1); unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_HALF_RES_AO_TUNE"); unsetenv("DM_CAMERA_BLOCK"); unsetenv("DM_HALF_RES_TEMPORAL");
+    setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_HALF_RES_AO", "1", 1); unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_HALF_RES_AO_TUNE"); unsetenv("DM_CAMERA_BLOCK"); unsetenv("DM_HALF_RES_TEMPORAL"); unsetenv("DM_HALF_RES_SSGI");
     char shmap[] = "/tmp/t_remix_ao_host.shmap.XXXXXX"; int fd = mkstemp(shmap); if (fd < 0) return 2; close(fd); setenv("DM_NVN_SHMAP", shmap, 1);
     mtl_init();
     CHECK(g_nxr_ao_on && g_nxr_depth_on && g_nxr_any, "the switches are on");

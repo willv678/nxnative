@@ -168,7 +168,7 @@ static void geo_mesh_ft_change(void);   // nvn_geometry.inc
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip, g_vbuf_copies, g_vbuf_copy_bytes;   // copies: vertex streams at addresses not 4-byte aligned (vbuf_unaligned)
 static id<MTL4ArgumentTable> g_present_args;
 // nvn_remix.inc: the opt-in scene depth, texture dump and texture override hooks (DM_EXPOSE_SCENE_DEPTH, DM_TEX_DUMP_DIR, DM_TEX_OVERRIDE_DIR). All three flags are 0 unless one is set
-static int g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on, g_nxr_bind_on, g_nxr_grass_on, g_nxr_ao_on, g_nxr_cam_on;   // grass_on: DM_SHELL_GRASS with a grass.tsv (nxr_grass_draw); bind_on: nxr_bind is called (an override folder, or DM_CTL texdump_scene collecting a frame)
+static int g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on, g_nxr_bind_on, g_nxr_grass_on, g_nxr_ao_on, g_nxr_cam_on, g_nxr_gi_on;   // grass_on: DM_SHELL_GRASS with a grass.tsv (nxr_grass_draw); bind_on: nxr_bind is called (an override folder, or DM_CTL texdump_scene collecting a frame)
 static int nxr_ft_textures(void);
 static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count);
 static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[4], const tex_t *tx, int reg);
@@ -3524,7 +3524,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static int g_red_once[185];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static int g_red_once[190];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
