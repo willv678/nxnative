@@ -198,6 +198,7 @@ check_t_remix_ao_host: t_remix_ao_host
 	MTL_DEBUG_LAYER=1 ./t_remix_ao_host
 	MTL_DEBUG_LAYER=1 ./t_remix_ao_host temporal
 	MTL_DEBUG_LAYER=1 ./t_remix_ao_host ssgi
+	MTL_DEBUG_LAYER=1 ./t_remix_ao_host grass
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h

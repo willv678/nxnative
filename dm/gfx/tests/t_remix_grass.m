@@ -7,7 +7,11 @@
 //   - a flipped viewport (up_y = 1) gives the same picture upside down;
 //   - a shell is seen only where its ground would be (the slope-scaled depth bias, nxr_grass_slope): a ground with a floor laid 5 cm over it gets no blade through the
 //     floor, whichever is drawn first, and with `stand 1` (the root's depth) it gets a carpet of them, which is what a game run showed;
-//   - no blades where the tagged texture is not the albedo's (the register mask) or the weight is 0, fewer at half weight.
+//   - no blades where the tagged texture is not the albedo's (the register mask) or the weight is 0, fewer at half weight;
+//   - DM_SHELL_GRASS_CULL (nvn_remix_grass.h): the number of shells a draw gets falls with its nearest view depth and never rises, is all of them up to the near
+//     distance and none from the far one; the box around a draw's vertices and its least clip w are right for 32-bit and 16-bit positions, with and without indices; and
+//     under a fragment shader that fades its blades with distance by the same rule, a ground drawn with only the shells the rule keeps is the same picture, byte for
+//     byte, as with all of them, at every distance, while one shell fewer than the rule keeps is not.
 // ./t_remix_grass [out.png] also saves the ground's picture.
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -21,12 +25,15 @@ static int g_checks, g_fail;
 #define CHECK(c, ...) do { g_checks++; if (!(c)) { g_fail++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static const char *k_harness =
-    "struct U { float4x4 mvp; float weight; float cover; };\n"
+    "struct U { float4x4 mvp; float weight; float cover; float lod_near, lod_far, lod_keep, lod_slope; };\n"
     "struct V { float4 p [[position]]; float2 uv; };\n"
     "vertex V vs(uint id [[vertex_id]], constant U& u [[buffer(0)]], const device float4 *verts [[buffer(1)]]) {\n"
     "    float4 a = verts[id]; V o; o.p = u.mvp * float4(a.xyz, 1.0); o.uv = a.xz * 0.5; return o; }\n"   // a texture 2 units wide
     "fragment float4 fs(V in [[stage_in]], constant U& u [[buffer(0)]], constant nxr_grass_params& g [[buffer(27)]]) {\n"
     "    bool kill; float k = nxr_grass(g, in.uv, 1.0, in.p, nxr_grass_weight(g, 3u) * u.weight, kill);\n"   // the albedo is the texture of register 3
+    "    if (u.lod_far > 0.0 && g.mode == 2u) {\n"   // a module that fades with distance, as nx-remix's foliage_v2.metal: none from lod_far, shorter from lod_near
+    "        float dist = 1.0 / in.p.w, nk = 1.0 - smoothstep(min(u.lod_near, u.lod_far - 1e-3), u.lod_far, dist);\n"
+    "        if (dist >= u.lod_far || g.shift_lo >= g.reach * (u.lod_keep + u.lod_slope * nk)) kill = true; }\n"
     "    if (kill) discard_fragment();\n"
     "    if (u.cover > 0.0) return float4(0.5, 0.5, 0.5, 0.25);\n"
     "    float2 c = floor(in.uv * 2.0); float chk = abs(fmod(c.x + c.y, 2.0));\n"
@@ -45,10 +52,12 @@ static simd_float4x4 view(simd_float3 eye, float pitch) {   // looking along -z,
 }
 
 typedef struct { int base, blade; int top_base, top_blade, bot_base, bot_blade; uint8_t *px; } shot;
-typedef struct { simd_float4x4 mvp; float weight, cover, pad[2]; } uni;
+typedef struct { simd_float4x4 mvp; float weight, cover, near, far, keep, slope, pad[2]; } uni;
 // What the draws below vary, beside the surface: stand (grass.tsv's, 1 = the root's depth), the weight the shader passes, the registers with a tagged texture, and a floor
 // 5 cm over the ground and larger than it (cover 1: drawn before the ground and its shells, 2: after)
-static struct { float stand, weight; uint32_t tex; int cover; } T = {0.1f, 1, 1u << 3, 0};
+// lod: the fragment shader's distance rule (far 0: none); keep: how many of the shells are drawn (-1: all), as the host's DM_SHELL_GRASS_CULL leaves them
+static struct { float stand, weight; uint32_t tex; int cover; nxr_grass_lod lod; int keep; } T = {0.1f, 1, 1u << 3, 0, {0, 0, 1, 0}, -1};
+static int g_shells;   // the shells the last draw() drew
 // One surface (two triangles), drawn as the host draws a grass draw. mode0: with the constants that say none, and no shells. flipped: under a viewport of negative height
 static shot draw(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, id<MTLDepthStencilState> ds, simd_float4x4 mvp, const float (*quad)[4], int mode0, int flipped, int layers, int *last_shift) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
@@ -58,7 +67,7 @@ static shot draw(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLRenderPipelineS
     id<MTLTexture> dt = [dev newTextureWithDescriptor:td];
     float verts[6][4]; static const int ix[6] = {0, 1, 2, 0, 2, 3}; for (int i = 0; i < 6; i++) memcpy(verts[i], quad[ix[i]], sizeof verts[i]);
     id<MTLBuffer> vb = [dev newBufferWithBytes:verts length:sizeof verts options:MTLResourceStorageModeShared];
-    uni un[2] = {{mvp, T.weight, 0, {0, 0}}, {mvp, 1, 1, {0, 0}}};
+    uni un[2] = {{mvp, T.weight, 0, T.lod.near, T.lod.far, T.lod.keep, T.lod.slope, {0, 0}}, {mvp, 1, 1, 0, 0, 0, 0, {0, 0}}};
     id<MTLBuffer> ub = [dev newBufferWithBytes:un length:sizeof un options:MTLResourceStorageModeShared];
     static const float cq[4][4] = {{-5, 0.05f, -0.5f, 0}, {5, 0.05f, -0.5f, 0}, {5, 0.05f, -9, 0}, {-5, 0.05f, -9, 0}}; float cverts[6][4]; for (int i = 0; i < 6; i++) memcpy(cverts[i], cq[ix[i]], sizeof cverts[i]);
     id<MTLBuffer> cvb = [dev newBufferWithBytes:cverts length:sizeof cverts options:MTLResourceStorageModeShared];
@@ -78,7 +87,8 @@ static shot draw(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLRenderPipelineS
         [en setVertexBuffer:cvb offset:0 atIndex:1]; [en setFragmentBuffer:nb offset:0 atIndex:NXR_BUF_GRASS]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6]; } while (0)
     if (T.cover == 1) COVER();
     [en setVertexBuffer:ub offset:0 atIndex:0]; [en setFragmentBuffer:ub offset:0 atIndex:0]; [en setVertexBuffer:vb offset:0 atIndex:1];
-    for (int j = 0; j <= (mode0 ? 0 : n); j++) {
+    g_shells = mode0 ? 0 : T.keep >= 0 && T.keep < n ? T.keep : n;
+    for (int j = 0; j <= g_shells; j++) {
         MTLViewport v = {0, 0, W, H, 0, 1};
         if (flipped) { v.originY += v.height; v.height = -v.height; }
         v.originY += (double)up * shift[j];   // nxr_grass_viewport
@@ -182,6 +192,63 @@ int main(int argc, char **argv) { @autoreleasepool {
     // fewer layers reach as far: the moves end at the same pixel
     int l4 = 0, l32 = 0; shot a = draw(dev, q, ps, ds, cam, ground, 0, 0, 4, &l4), b = draw(dev, q, ps, ds, cam, ground, 0, 0, 32, &l32);
     CHECK(l4 == last && l32 >= last && a.blade > 0 && b.blade >= g.blade * 9 / 10, "layers: 4 end %d pixels up with %d blade pixels, 10 end %d with %d, 32 end %d with %d", l4, a.blade, last, g.blade, l32, b.blade);
+    // ---------- DM_SHELL_GRASS_CULL ----------
+    {   // the rule: all the shells up to the near distance, never more further away, none from the far distance
+        int shift[NXR_GRASS_MAX_LAYERS + 1], n = nxr_grass_shifts(10, 64.8f, shift), prev = n, rises = 0, steps = 0; nxr_grass_lod fol = {1200, 2500, 0.55f, 0.60f}, cut = {1200, 2500, 1, 0}, none = {0, 0, 1, 0};
+        CHECK(n == 10 && nxr_grass_keep(n, shift, 64.8f, 0, &fol) == n && nxr_grass_keep(n, shift, 64.8f, 1200, &fol) == n && nxr_grass_keep(n, shift, 64.8f, -50, &fol) == n, "up to the near distance, and for a draw that reaches behind the camera, every shell is drawn");
+        for (double z = 0; z <= 3000; z += 5) { int k = nxr_grass_keep(n, shift, 64.8f, z, &fol); rises += k > prev; steps += k < prev; prev = k; }
+        CHECK(!rises && steps >= 3 && prev == 0, "between the two the count only falls with the distance, in %d steps, to none", steps);
+        CHECK(nxr_grass_keep(n, shift, 64.8f, 2499, &fol) > 0 && nxr_grass_keep(n, shift, 64.8f, 2500, &fol) > 0 && nxr_grass_keep(n, shift, 64.8f, 2501, &fol) == 0 && nxr_grass_keep(n, shift, 64.8f, 1e9, &fol) == 0, "from the far distance on, none; at it, rounded towards drawing, still some");
+        int k24 = nxr_grass_keep(n, shift, 64.8f, 2499, &fol); float lim = 64.8f * 0.55f;
+        CHECK(k24 < n && (float)shift[k24 - 1] < lim * 1.01f && (float)shift[k24] >= lim, "just short of it, the shells whose lower move is under reach * keep (%d of %d: moves under %.1f pixels)", k24, n, lim);
+        CHECK(nxr_grass_keep(n, shift, 64.8f, 2499, &cut) == n && nxr_grass_keep(n, shift, 64.8f, 2501, &cut) == 0, "with no keep and slope (a module that only has a far distance): all of them up to it, then none");
+        CHECK(nxr_grass_keep(n, shift, 64.8f, 1e9, &none) == n && nxr_grass_keep(n, shift, 64.8f, (double)NAN, &fol) == n, "with no rule, or a draw whose distance is not known, every shell is drawn");
+    }
+    {   // the box around a draw's vertices, and its least clip w
+        float vf[8][4] = {{9, 9, 9, 0}, {-1, 0, -4, 0}, {2, 0.5f, -4, 0}, {2, 0, -7, 0}, {-1, 0.25f, -7, 0}, {50, 50, 50, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+        uint16_t ix[7] = {0, 1, 2, 0xffff, 2, 3, 0}; uint32_t ix32[6] = {0, 1, 2, 0, 2, 3}; float lo[3], hi[3]; int64_t a, b;
+        nxr_grass_vsrc v = {(const uint8_t *)vf, sizeof vf, 16, 0};
+        int r1 = nxr_grass_bounds(&v, ix, 2, 7, 1, lo, hi, &a, &b);
+        CHECK(!r1 && lo[0] == -1 && lo[1] == 0 && lo[2] == -7 && hi[0] == 2 && hi[1] == 0.5f && hi[2] == -4 && a == 1 && b == 4, "16-bit indices with a base vertex and a restart index: the box of vertices 1 to 4 (%g %g %g .. %g %g %g)", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+        float lo2[3], hi2[3]; int r2 = nxr_grass_bounds(&v, ix32, 4, 6, 1, lo2, hi2, &a, &b), r3 = nxr_grass_bounds(&v, NULL, 0, 4, 1, lo, hi, &a, &b);
+        CHECK(!r2 && !r3 && !memcmp(lo, lo2, 12) && !memcmp(hi, hi2, 12) && a == 1 && b == 4, "the same box from 32-bit indices and from a draw with none");
+        _Float16 vh[5][4]; for (int i = 0; i < 5; i++) for (int k = 0; k < 4; k++) vh[i][k] = (_Float16)vf[i][k];
+        nxr_grass_vsrc h16 = {(const uint8_t *)vh, sizeof vh, 8, 1}; int r4 = nxr_grass_bounds(&h16, ix, 2, 7, 1, lo2, hi2, &a, &b);
+        CHECK(!r4 && !memcmp(lo, lo2, 12) && !memcmp(hi, hi2, 12) && nxr_grass_half(0x3c00) == 1 && nxr_grass_half(0xc000) == -2 && nxr_grass_half(0x0001) > 0 && isinf(nxr_grass_half(0x7c00)), "and from 16-bit float positions");
+        nxr_grass_vsrc shrt = {(const uint8_t *)vf, 16 * 3 + 8, 16, 0}; float nanv[2][4] = {{0, 0, 0, 0}, {0, NAN, 0, 0}}; nxr_grass_vsrc nv = {(const uint8_t *)nanv, sizeof nanv, 16, 0};
+        CHECK(nxr_grass_bounds(&shrt, ix, 2, 7, 1, lo2, hi2, &a, &b) == -1 && nxr_grass_bounds(&nv, NULL, 0, 2, 0, lo2, hi2, &a, &b) == -1 && nxr_grass_bounds(&v, NULL, 0, 0, 0, lo2, hi2, &a, &b) == -1 && nxr_grass_bounds(&v, NULL, 0, 2, -1, lo2, hi2, &a, &b) == -1,
+              "a vertex past the end of the bound range, a position that is not finite, a draw of no vertices, a vertex before the stream: no box");
+        // the least clip w: under the camera of the pictures above, never more than any vertex's, and exactly the least corner's
+        float m[16]; memcpy(m, &cam, 64); double least = 1e30, corner = 1e30;
+        for (int i = 1; i <= 4; i++) { simd_float4 c = simd_mul(cam, simd_make_float4(vf[i][0], vf[i][1], vf[i][2], 1)); if (c.w < least) least = c.w; }
+        for (int i = 0; i < 8; i++) { simd_float4 c = simd_mul(cam, simd_make_float4(i & 1 ? hi[0] : lo[0], i & 2 ? hi[1] : lo[1], i & 4 ? hi[2] : lo[2], 1)); if (c.w < corner) corner = c.w; }
+        double w = nxr_grass_box_w(m, NULL, lo, hi);
+        CHECK(w <= least + 1e-5 && fabs(w - corner) < 1e-5 && w > 3, "the least clip w of the box (%.4f) is its nearest corner's (%.4f) and no more than any vertex's (%.4f)", w, corner, least);
+        float l2w[12] = {1, 0, 0, 0.5f, 0, 1, 0, 0, 0, 0, 1, -3}, lo3[3] = {lo[0] - 0.5f, lo[1], lo[2] + 3}, hi3[3] = {hi[0] - 0.5f, hi[1], hi[2] + 3};   // the same box in a local space, and the matrix that puts it back
+        CHECK(fabs(nxr_grass_box_w(m, l2w, lo3, hi3) - w) < 1e-4, "the same through a local-to-world matrix (three rows of a 3x4)");
+        float bad[16]; memcpy(bad, m, 64); bad[7] = NAN; CHECK(isnan(nxr_grass_box_w(bad, NULL, lo, hi)), "a matrix that is not finite gives no distance");
+    }
+    {   // the pictures: a fragment shader that fades its blades between 4 and 9 units of view depth, strips of ground further and further away
+        nxr_grass_lod lod = {4, 9, 0.55f, 0.60f}; T.lod = lod; float m[16]; memcpy(m, &cam, 64);
+        static const float z0[] = {1.5f, 3.0f, 4.5f, 6.0f, 7.5f, 9.0f, 11.0f}; int kept[7], total[7], same = 0, fewer = 0, half = 0, any = 0, prev = 99, mono = 1, blades_near = 0; double zs[7];
+        for (int i = 0; i < 7; i++) {
+            float gq[4][4] = {{-3, 0, -z0[i], 0}, {3, 0, -z0[i], 0}, {3, 0, -z0[i] - 2.5f, 0}, {-3, 0, -z0[i] - 2.5f, 0}}, lo[3], hi[3]; int64_t a, b;
+            nxr_grass_vsrc v = {(const uint8_t *)gq, sizeof gq, 16, 0}; nxr_grass_bounds(&v, NULL, 0, 4, 0, lo, hi, &a, &b); zs[i] = nxr_grass_box_w(m, NULL, lo, hi);
+            int shift[NXR_GRASS_MAX_LAYERS + 1], n = nxr_grass_shifts(10, 0.05f * H, shift); total[i] = n; kept[i] = nxr_grass_keep(n, shift, 0.05f * H, zs[i], &lod);
+            T.keep = -1; shot all = draw(dev, q, ps, ds, cam, (const float (*)[4])gq, 0, 0, 10, NULL); int drawn_all = g_shells;
+            T.keep = kept[i]; shot cut = draw(dev, q, ps, ds, cam, (const float (*)[4])gq, 0, 0, 10, NULL);
+            same += !memcmp(all.px, cut.px, W * H * 4) && drawn_all == n && g_shells == kept[i]; if (i == 0) blades_near = all.blade;
+            if (kept[i] > 0) { T.keep = kept[i] - 1; shot less = draw(dev, q, ps, ds, cam, (const float (*)[4])gq, 0, 0, 10, NULL); fewer += memcmp(all.px, less.px, W * H * 4) != 0; free(less.px);
+                T.keep = kept[i] / 2; shot hf = draw(dev, q, ps, ds, cam, (const float (*)[4])gq, 0, 0, 10, NULL); half += memcmp(all.px, hf.px, W * H * 4) != 0; free(hf.px); any++; }
+            mono = mono && kept[i] <= prev; prev = kept[i]; free(all.px); free(cut.px);
+        }
+        T.keep = -1; T.lod = (nxr_grass_lod){0, 0, 1, 0};
+        printf("shells drawn of %d, by the strip's nearest view depth:", total[0]); for (int i = 0; i < 7; i++) printf(" %.1f: %d", zs[i], kept[i]); printf("\n");
+        CHECK(same == 7, "at every distance the ground with only the shells the rule keeps is the picture with all of them, byte for byte (%d of 7 are)", same);
+        CHECK(kept[0] == total[0] && blades_near > 1000 && zs[0] < 4, "close up (nearest view depth %.1f, under the near distance) every shell is drawn, and it has blades (%d pixels)", zs[0], blades_near);
+        CHECK(mono && kept[6] == 0 && zs[6] > 9 && kept[4] > 0 && kept[4] < total[4] && kept[5] <= kept[4], "the count falls with the distance and never rises: %d of %d at %.1f, %d at %.1f, none at %.1f", kept[4], total[4], zs[4], kept[5], zs[5], zs[6]);
+        CHECK(half == any && any == 6 && fewer >= 1, "the comparison can fail: half the shells the rule keeps is another picture at each of the %d distances that keep any, and one shell fewer at %d of them (the top shells hold few blade tips)", any, fewer);
+    }
     printf("t_remix_grass: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0;
 } }

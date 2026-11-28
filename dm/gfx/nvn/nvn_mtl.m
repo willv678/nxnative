@@ -8089,7 +8089,7 @@ static void shmap_read(void) {
     id<MTLLibrary> xlib; int xlib_state;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn
     uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, layer_out, viewport_mask; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     NSDictionary *rtMetadata;   // immutable RT runtime/catalog JSON, present only for the universal RT library
-    uint8_t nxr_cam_seen; const void *nxr_cam[3];   // DM_CAMERA_BLOCK: the table's row of this shader for each kind (nvn_remix_cam.h), looked up once (a bit a kind)
+    uint8_t nxr_cam_seen; const void *nxr_cam[6];   // DM_CAMERA_BLOCK: the table's row of this shader for each kind (nvn_remix_cam.h NXR_CAM_KINDS), looked up once (a bit a kind)
     uint8_t nxr_ao;   // DM_HALF_RES_AO_FS: 0 not looked up yet, 1 this fragment shader is not named, 2 it is (nvn_remix.inc nxr_ao_draw)
     uint64_t nxr_pbr[4];   // DM_TEX_OVERRIDE_DIR: the normal and roughness maps of the textures in its argument block (nvn_remix.inc nxr_bind), 0 for none; [2]: DM_SHELL_GRASS, the grass.tsv entry of one of them (an NxrGrass, kept for the run); [3]: a bit for the texture register of each that has an entry
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;

@@ -27,13 +27,15 @@ typedef struct {
 _Static_assert(sizeof(nxr_camera) == 160, "the camera block");
 
 // The table: `<shader key> <vs|ps> <uniform block> <byte offset> <name>` a line, fields separated by tabs or blanks, `#` a comment. Names: mW2P (the world-to-clip matrix,
-// which the block is made of), and two the host only checks itself against where a later shader has them: mP2W (its inverse) and vEye (the camera's place)
-enum { NXR_CAM_W2P, NXR_CAM_P2W, NXR_CAM_EYE, NXR_CAM_KINDS };
+// which the block is made of), and two the host only checks itself against where a later shader has them: mP2W (its inverse) and vEye (the camera's place).
+// For DM_SHELL_GRASS_CULL (nvn_remix_grass.h), of a vertex shader: mL2W (its local-to-world matrix, 48 bytes: three rows of a 3x4), and where its vertices' position is:
+// aPos (in local space: the shader has an mL2W row) or aPosW (in world space already), whose third field is the vertex attribute's location and whose fourth is 0
+enum { NXR_CAM_W2P, NXR_CAM_P2W, NXR_CAM_EYE, NXR_CAM_L2W, NXR_CAM_APOS, NXR_CAM_APOSW, NXR_CAM_KINDS };
 typedef struct { char key[20]; uint8_t stage, block, kind; uint32_t off; } nxr_cam_row;   // stage: 0 vertex, 1 fragment
 typedef struct { nxr_cam_row *row; int n; } nxr_cam_table;
 // 0, or the number of lines that were not taken (the first one's number in *bad_line). Rows are added to t (realloc)
 static inline int nxr_cam_table_parse(const char *text, nxr_cam_table *t, int *bad_line) {
-    static const char *const names[NXR_CAM_KINDS] = {"mW2P", "mP2W", "vEye"};
+    static const char *const names[NXR_CAM_KINDS] = {"mW2P", "mP2W", "vEye", "mL2W", "aPos", "aPosW"};
     int bad = 0, ln = 0; if (bad_line) *bad_line = 0;
     while (*text) {
         const char *end = strchr(text, '\n'); size_t n = end ? (size_t)(end - text) : strlen(text); char line[256]; ln++;
@@ -44,7 +46,7 @@ static inline int nxr_cam_table_parse(const char *text, nxr_cam_table *t, int *b
         if (k < 1) continue;
         int stage = !strcmp(st, "vs") ? 0 : !strcmp(st, "ps") ? 1 : -1, kind = -1;
         for (int i = 0; i < NXR_CAM_KINDS; i++) if (!strcmp(name, names[i])) kind = i;
-        if (k != 5 || stage < 0 || kind < 0 || block > 15 || off > (1u << 20) || strlen(key) != 16 || strspn(key, "0123456789abcdef") != 16) { if (!bad++ && bad_line) *bad_line = ln; continue; }
+        if (k != 5 || stage < 0 || kind < 0 || block > (kind >= NXR_CAM_APOS ? 31u : 15u) || (kind >= NXR_CAM_APOS && (stage != 0 || off != 0)) || off > (1u << 20) || strlen(key) != 16 || strspn(key, "0123456789abcdef") != 16) { if (!bad++ && bad_line) *bad_line = ln; continue; }
         nxr_cam_row *r = realloc(t->row, (size_t)(t->n + 1) * sizeof *r); if (!r) return bad + 1;
         t->row = r; r += t->n++; memset(r, 0, sizeof *r); memcpy(r->key, key, 17); r->stage = (uint8_t)stage; r->block = (uint8_t)block; r->kind = (uint8_t)kind; r->off = off;
     }

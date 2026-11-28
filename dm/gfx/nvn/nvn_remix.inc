@@ -24,6 +24,9 @@
 //   DM_SHELL_GRASS=1           with DM_TEX_OVERRIDE_DIR and its grass.tsv: a G-buffer draw that binds a texture the file names is drawn again DM_SHELL_GRASS_LAYERS times, each
 //                              a few pixels further up the screen, with the layer's constants in fragment buffer NXR_BUF_GRASS (Shell grass, below)
 //
+//     DM_SHELL_GRASS_CULL=1    with it, DM_CAMERA_BLOCK's table and grass.tsv's `lod` row: a grass draw whose nearest point is far away gets fewer shells, none past the
+//                              far distance (Fewer shells far away, below)
+//
 // The slots are direct texture bindings of the fragment stage's argument table (g_ft), which the translated shaders do not use: they read every texture through their argument
 // block. A shader edited outside the chain declares `depth2d<float> d [[texture(1)]]`, `texture2d<float> n [[texture(2)]]`, `texture2d<float> r [[texture(3)]]` on its entry
 // point and samples them with a constexpr sampler. A slot always holds a texture once the first render pass has opened: a 1x1 stand-in when there is nothing to expose, so
@@ -81,7 +84,7 @@ static _Atomic int g_nxr_ovs_req; static char g_nxr_ovs_path[1024]; static pthre
 @interface NxrGrass : NSObject { @public float height, density; unsigned seen; } @end
 @implementation NxrGrass @end
 static NSMutableDictionary<NSNumber *, NxrGrass *> *g_nxr_grass; static char g_nxr_gkey;
-static void nxr_grass_start(void); static void nxr_grass_ready(void);
+static void nxr_grass_start(void); static void nxr_grass_ready(void); static void nxr_grass_cull_start(void);
 static void nxr_ovrstats_exit(void);
 @interface NxrOv : NSObject { @public id<MTLTexture> albedo, normal, rough; uint64_t n_rid, r_rid; id<MTLTexture> var_t[4]; uint64_t var_key[4]; int nvar;
                               uint64_t hash, first_frame, epoch; uint8_t bound; } @end   // bound: a fragment binding drew it; first_frame: the frame of that; epoch: the ovrstats window it was last bound in
@@ -172,6 +175,7 @@ static int nxr_ft_textures(void) {
         }
     }
     nxr_cam_start();
+    nxr_grass_cull_start();   // DM_SHELL_GRASS_CULL: needs the camera table
     e = getenv("DM_HALF_RES_TEMPORAL");
     if (e && atoi(e) != 0) {
         if (!g_nxr_ao_on || !g_nxr_cam_on) MLOG("DM_HALF_RES_TEMPORAL=%s: ignored (it needs DM_HALF_RES_AO=1 and DM_CAMERA_BLOCK=1 with its table)", e);
@@ -972,6 +976,8 @@ static void nxr_cam_draw(NvProg *pr) {
 //   targets <n>      the fewest colour targets a pass has for its draws to get shells (default 3)
 //   flip 1           move the shells down the target instead (a game whose scene is drawn upside down)
 //   fs <key prefix>  a fragment shader that calls nxr_grass. With no such row every fragment shader is taken to
+//   lod <near> <far> [<keep> [<slope>]]   DM_SHELL_GRASS_CULL: the view depths, in the game's world units, between which the fragment shader's blades fade and past which
+//                    it draws none, and how its tallest blade shortens between them (nvn_remix_grass.h; default keep 1, slope 0: only the far distance)
 static struct { int layers, targets, flip, nfs; float height, density, reach, wind, ao, stand; char fs[512][20]; } g_nxr_gc = {10, 3, 0, 0, 0.03f, 160, 0.03f, 0.12f, 0.45f, 0.1f, {{0}}};
 static uint64_t g_nxr_goff, g_nxr_gblk, g_nxr_gblk_pass;   // the GPU address of the constants that say none, and of the block of the draw whose shells are being drawn ([0] the draw's own, [j] shell j's), in the frame arena of the pass it was made in
 static nxr_grass_params g_nxr_gpar[NXR_GRASS_MAX_LAYERS + 1];   // that block's content
@@ -980,6 +986,7 @@ static __unsafe_unretained NxrGrass *g_nxr_ghit;        // the draw draw_ just e
 static int g_nxr_gshell, g_nxr_gshift[NXR_GRASS_MAX_LAYERS + 1], g_nxr_gn;   // the shell being drawn (0: none), each shell's move in pixels ([0] is 0), and how many this draw has
 static float g_nxr_gup = -1;                            // which way along the target's y the screen's up is, for the draw being encoded
 static uint64_t g_nxr_gdraws, g_nxr_gshells;
+static int g_nxr_gcull, g_nxr_gkeep; static nxr_grass_lod g_nxr_glod; static uint64_t g_nxr_gcut, g_nxr_gcut_draws, g_nxr_gmeasured;   // DM_SHELL_GRASS_CULL; how many of this draw's g_nxr_gn shells are drawn; grass.tsv's lod row; shells not drawn, the draws they were of, and draws measured
 
 static void nxr_grass_start(void) {
     const char *e = getenv("DM_SHELL_GRASS"); if (!e || !atoi(e)) return;
@@ -1001,6 +1008,8 @@ static void nxr_grass_start(void) {
         else if (n > 1 && !strcmp(k, "stand")) g_nxr_gc.stand = v < 0 ? 0 : v > 1 ? 1 : v;
         else if (n > 1 && !strcmp(k, "targets")) g_nxr_gc.targets = atoi(a);
         else if (n > 1 && !strcmp(k, "flip")) g_nxr_gc.flip = atoi(a) != 0;
+        else if (n > 1 && !strcmp(k, "lod")) { nxr_grass_lod l = {0, 0, 1, 0}; int m = sscanf(line, "%*s %f %f %f %f", &l.near, &l.far, &l.keep, &l.slope);
+            if (m >= 2 && l.near >= 0 && l.far > l.near && l.keep >= 0 && l.slope >= 0) g_nxr_glod = l; else if (bad++ < 4) MLOG("[RED] DM_SHELL_GRASS: %s line %d: lod <near> <far> [<keep> [<slope>]] with 0 <= near < far; no rule", path, ln); }
         else if (n > 1 && !strcmp(k, "fs")) { if (g_nxr_gc.nfs < (int)(sizeof g_nxr_gc.fs / sizeof g_nxr_gc.fs[0])) strlcpy(g_nxr_gc.fs[g_nxr_gc.nfs++], a, sizeof g_nxr_gc.fs[0]); else if (bad++ < 4) MLOG("[RED] DM_SHELL_GRASS: %s line %d: more fs rows than the %d this host keeps; draws of %s get no shells", path, ln, (int)(sizeof g_nxr_gc.fs / sizeof g_nxr_gc.fs[0]), a); }
         else if (bad++ < 4) MLOG("[RED] DM_SHELL_GRASS: %s line %d is not a row this host knows (%s)", path, ln, k);
     }
@@ -1044,6 +1053,84 @@ static void nxr_grass_bias(float bi[3]) {
     bi[1] += S.ds.df == NVN_DEPTH_FUNC_GREATER || S.ds.df == NVN_DEPTH_FUNC_GEQUAL ? -s : s;
     bi[2] = 0;   // the game's clamp is for its own offset: it would cut the shell's short
 }
+// ---------- Fewer shells far away (DM_SHELL_GRASS_CULL) ----------
+// The rule and its arithmetic are nvn_remix_grass.h's. What the host adds is the draw's nearest view depth, measured before its shells are drawn, from what the draw
+// itself binds and the camera table (nvn_remix_cam.h) says about its vertex shader:
+//   - `<key> vs <location> 0 aPos` (or aPosW): which vertex attribute is the position. Three 32-bit or 16-bit floats in a per-vertex stream; anything else is not measured;
+//   - `<key> vs <block> <offset> mL2W`: the shader's local-to-world matrix, for aPos. A shader that picks its matrix per vertex (a palette, skinning) has no such
+//     single matrix: it gets no aPos row and its draws are not measured;
+//   - the mW2P row DM_CAMERA_BLOCK reads.
+// The box around the vertices the draw reads is taken once per mesh (the stream, the indices, the counts) and kept, with three of its vertices hashed to notice another
+// mesh at the same place; its least clip w under mW2P * mL2W is the nearest view depth any fragment of the draw can have (clip w is the view depth of a perspective
+// camera, the distance 1 / gl_FragCoord.w a fragment module tests). Read from memory as the draw's deferred updates leave it, and only where no write is pending on the
+// GPU or in this submission. Every doubt keeps all the shells: no row, an instanced or indirect draw, another format, memory that cannot be read now. The log says why
+// the first time each reason is met, and names the first draws that lose shells.
+// Not seen in a run. What a run has to show first: the `measured` share in the DM_SHELL_GRASS lines, and that no lawn near the camera loses its blades.
+static struct { uint64_t va, ia, check; uint32_t stride, count, kind; int32_t first; float lo[3], hi[3]; uint8_t have; } g_nxr_gbox[512];
+static int nxr_mem_now(uint64_t a, uint64_t n) {   // n bytes at a hold, to the CPU, what a draw encoded now reads
+    uint64_t end = a + n; if (!n || end < a || nvn_sparse_gen() || !nvn_host_readable(a, n)) return 0;
+    return !(pend_hits(a, n) || g_sbw_over || sbw_hits(a, end) || hw_sub_hits(a, end) || gw_live(a, end));
+}
+static void nxr_grass_cull_start(void) {
+    const char *e = getenv("DM_SHELL_GRASS_CULL"); if (!e || !atoi(e)) return;
+    int nk[NXR_CAM_KINDS] = {0}; for (int i = 0; i < g_nxr_camt.n; i++) nk[g_nxr_camt.row[i].kind]++;
+    if (!g_nxr_grass_on || !g_nxr_cam_on) { MLOG("DM_SHELL_GRASS_CULL=%s: ignored (it needs DM_SHELL_GRASS=1 with its grass.tsv and DM_CAMERA_BLOCK=1 with its table)", e); return; }
+    if (!(g_nxr_glod.far > 0)) { MLOG("[RED] DM_SHELL_GRASS_CULL: grass.tsv has no `lod <near> <far>` row, so there is no distance to cut at; every shell is drawn"); return; }
+    if (!nk[NXR_CAM_APOS] && !nk[NXR_CAM_APOSW]) { MLOG("[RED] DM_SHELL_GRASS_CULL: the camera table names no vertex shader's position attribute (aPos or aPosW rows), so no draw can be measured; every shell is drawn"); return; }
+    g_nxr_gcull = 1;
+    MLOG("DM_SHELL_GRASS_CULL: a grass draw whose nearest view depth is %g world units or more gets no shells, and from %g on only those whose lower move is under reach * (%g + %g * nearness); measured for the %d vertex shaders with an aPos row (%d mL2W rows) and the %d with an aPosW row",
+         g_nxr_glod.far, g_nxr_glod.near, g_nxr_glod.keep, g_nxr_glod.slope, nk[NXR_CAM_APOS], nk[NXR_CAM_L2W], nk[NXR_CAM_APOSW]);
+}
+// The nearest view depth of the draw being encoded. 1, or 0 with *why saying why it is not known
+static int nxr_grass_zmin(NvShader *vs, const p_draw *dw, const p_draw_idx *di, double *z, const char **why) {
+    const nxr_cam_row *rp = nxr_cam_row_of(vs, 0, NXR_CAM_APOS), *rw = rp ? NULL : nxr_cam_row_of(vs, 0, NXR_CAM_APOSW), *rm = nxr_cam_row_of(vs, 0, NXR_CAM_W2P), *rl = rp ? nxr_cam_row_of(vs, 0, NXR_CAM_L2W) : NULL;
+    if (!rp && !rw) { *why = "its vertex shader has no aPos or aPosW row in the camera table"; return 0; }
+    if (!rm || (rp && !rl)) { *why = rm ? "its vertex shader has an aPos row and no mL2W row" : "its vertex shader has no mW2P row"; return 0; }
+    if ((dw ? dw->instances : di->instances) > 1) { *why = "it is instanced"; return 0; }
+    int a = (rp ? rp : rw)->block; if (a >= S.nattr || a >= 32) { *why = "the position attribute is not bound"; return 0; }
+    int f = S.attr[a].fmt, st = S.attr[a].stream, cls = f >= 0x01 && f <= 0x30 ? (f - 1) % 12 : -1, comps = cls < 0 ? 0 : (f - 1) / 12 + 1;
+    if ((cls != 9 && cls != 4) || comps < 3 || st >= 16 || !S.stream[st].stride || S.stream[st].divisor) { *why = "its position is not three 32-bit or 16-bit floats in a per-vertex stream"; return 0; }
+    uint64_t va = S.vbuf[st].address + S.attr[a].offset, vsz = S.vbuf[st].size > S.attr[a].offset ? S.vbuf[st].size - S.attr[a].offset : 0; uint32_t stride = S.stream[st].stride, count = (uint32_t)(dw ? dw->count : di->count);
+    int isz = di ? 1 << di->itype : 0, eb = cls == 4 ? 6 : 12; uint64_t ia = di ? di->ibuf : 0; int64_t first = dw ? dw->first : di->base_vertex;
+    if (!S.vbuf[st].address || !count || count > (1u << 22) || (di && ((unsigned)di->itype > 2 || !ia || (ia & (uint64_t)(isz - 1))))) { *why = "it has no vertices the host can read, or more than 4 million"; return 0; }
+    if (di && !nxr_mem_now(ia, (uint64_t)count * (uint64_t)isz)) { *why = "its indices cannot be read now (a write to them is pending)"; return 0; }
+    nxr_grass_vsrc v = {(const uint8_t *)(uintptr_t)va, vsz, stride, cls == 4};
+    const void *idx = di ? (const void *)(uintptr_t)ia : NULL;
+    // three of its vertices: the first, the middle and the last it reads
+    uint8_t smp[36] = {0}; uint32_t at[3] = {0, count / 2, count - 1};
+    for (int k = 0; k < 3; k++) { int64_t i = first + (idx ? nxr_grass_index(idx, isz, at[k]) : (int64_t)at[k]);
+        if (idx && i < first) continue;   // a restart index
+        uint64_t off = (uint64_t)i * stride; if (i < 0 || off + (uint64_t)eb > vsz || !nxr_mem_now(va + off, (uint64_t)eb)) { *why = "its vertices cannot be read now (outside the bound range, or a write to them is pending)"; return 0; }
+        memcpy(smp + 12 * k, v.base + off, (size_t)eb); }
+    uint64_t check = nxr_xxh64(smp, sizeof smp, 0); uint32_t kind = (uint32_t)f | (uint32_t)isz << 8;
+    uint64_t hk[5] = {va, ia, (uint64_t)stride << 32 | count, (uint64_t)kind << 32 | (uint32_t)first, vsz}; __typeof__(&g_nxr_gbox[0]) b = &g_nxr_gbox[nxr_xxh64((const uint8_t *)hk, sizeof hk, 0) & 511];
+    if (!(b->have && b->va == va && b->ia == ia && b->check == check && b->stride == stride && b->count == count && b->kind == kind && b->first == (int32_t)first)) {
+        float lo[3], hi[3]; int64_t vlo = 0, vhi = 0;
+        if (nxr_grass_bounds(&v, idx, isz, count, first, lo, hi, &vlo, &vhi)) { *why = "a vertex it reads lies outside the bound range, or its position is not finite"; return 0; }
+        if (!nxr_mem_now(va + (uint64_t)vlo * stride, (uint64_t)(vhi - vlo) * stride + (uint64_t)eb)) { *why = "its vertices cannot be read now (outside the bound range, or a write to them is pending)"; return 0; }
+        b->have = 1; b->va = va; b->ia = ia; b->check = check; b->stride = stride; b->count = count; b->kind = kind; b->first = (int32_t)first; memcpy(b->lo, lo, sizeof lo); memcpy(b->hi, hi, sizeof hi);
+    }
+    float m[16], l[12];
+    if (!nxr_cam_read(rm, m, sizeof m) || (rl && !nxr_cam_read(rl, l, sizeof l))) { *why = "its mW2P or mL2W is not bound where the camera table says"; return 0; }
+    *z = nxr_grass_box_w(m, rl ? l : NULL, b->lo, b->hi);
+    if (!(*z == *z)) { *why = "its matrices are not finite"; return 0; }
+    return 1;
+}
+// From nxr_grass_bind, for a draw that gets g_nxr_gn shells: how many of them are drawn
+static void nxr_grass_cull(const p_draw *dw, const p_draw_idx *di) {
+    __unsafe_unretained NvShader *vs = S.prog ? prog_get(S.prog)->sh[0] : nil; double z = 0; const char *why = "it has no vertex shader";
+    if (!vs || !nxr_grass_zmin(vs, dw, di, &z, &why)) {
+        static const char *seen[12]; static int ns; int i = 0; while (i < ns && seen[i] != why) i++;
+        if (i == ns && ns < 12) { seen[ns++] = why; MLOG("DM_SHELL_GRASS_CULL: a grass draw is not measured and keeps every shell: %s (vertex shader %s; the first such draw, frame %llu)", why, vs ? vs->key : "-", (unsigned long long)atomic_load(&g_cur_frame)); }
+        return;
+    }
+    g_nxr_gmeasured++;
+    int keep = nxr_grass_keep(g_nxr_gn, g_nxr_gshift, g_nxr_gpar[0].reach, z, &g_nxr_glod);
+    if (keep < g_nxr_gn) { g_nxr_gcut += (uint64_t)(g_nxr_gn - keep); g_nxr_gcut_draws++;
+        if (!(g_nxr_gcut_draws & (g_nxr_gcut_draws - 1))) MLOG("DM_SHELL_GRASS_CULL: draw #%llu with fewer shells (frame %llu, vertex shader %s): nearest view depth %.1f, %d of %d shells drawn; %llu shells not drawn in this run, %llu draws measured",
+            (unsigned long long)g_nxr_gcut_draws, (unsigned long long)atomic_load(&g_cur_frame), vs->key, z, keep, g_nxr_gn, (unsigned long long)g_nxr_gcut, (unsigned long long)g_nxr_gmeasured); }
+    g_nxr_gkeep = keep;
+}
 static void nxr_grass_block(void) {
     __strong id<MTLBuffer> ab; arena_at at = arena_take((size_t)(g_nxr_gn + 1) * sizeof(nxr_grass_params), &ab);
     memcpy(at.cpu, g_nxr_gpar, (size_t)(g_nxr_gn + 1) * sizeof(nxr_grass_params)); g_nxr_gblk = at.gpu; g_nxr_gblk_pass = g_pass.serial;
@@ -1063,6 +1150,7 @@ static void nxr_grass_bind(id en, NvShader *fs, const p_draw *dw, const p_draw_i
     for (int j = 0; j <= n; j++) g_nxr_gpar[j] = (nxr_grass_params){.mode = j ? 2 : 1, .shift_hi = (float)g_nxr_gshift[j], .shift_lo = j ? (float)g_nxr_gshift[j - 1] : 0, .up_y = g_nxr_gup,
         .height = g->height > 0 ? g->height : g_nxr_gc.height, .density = g->density > 0 ? g->density : g_nxr_gc.density, .reach = reach,
         .frame = (float)(atomic_load(&g_cur_frame) & 0xfffff), .wind = g_nxr_gc.wind, .ao = g_nxr_gc.ao, .layer = (float)j / (float)(n ? n : 1), .tex = (uint32_t)fs->nxr_pbr[3]};
+    g_nxr_gkeep = n; if (__builtin_expect(g_nxr_gcull, 0) && n) nxr_grass_cull(dw, di);   // DM_SHELL_GRASS_CULL: fewer of them for a draw far away
     nxr_grass_block(); g_nxr_ghit = g;
     nxr_grass_set(g_nxr_gblk);
 }
@@ -1074,7 +1162,7 @@ static void nxr_grass_draw(const p_draw *dw, const p_draw_idx *di) {
     draw_(dw, di);
     __unsafe_unretained NxrGrass *g = g_nxr_ghit; g_nxr_ghit = nil;
     if (!g || !g_enc || !g_nxr_gn) { if (g) nxr_grass_set(g_nxr_goff); return; }
-    int n = g_nxr_gn; uint64_t pass0 = g_stat_pass;
+    int n = g_nxr_gkeep < g_nxr_gn ? g_nxr_gkeep : g_nxr_gn; uint64_t pass0 = g_stat_pass;   // all of them, or the first ones of a draw far away (nxr_grass_cull)
     for (int j = 1; j <= n; j++) {
         g_nxr_gshell = j; g_nxr_gok = 0;
         draw_(dw, di);
@@ -1086,5 +1174,5 @@ static void nxr_grass_draw(const p_draw *dw, const p_draw_idx *di) {
     g_nxr_gdraws++;
     if (!(g_nxr_gdraws & (g_nxr_gdraws - 1)))   // the 1st, 2nd, 4th, 8th ...
         MLOG("DM_SHELL_GRASS: draw #%llu with shells (frame %llu, pass %llu%s, fragment shader %s, tagged textures in registers %#x): %d shells up to %d pixels, target %lux%lu; %llu shells in this run", (unsigned long long)g_nxr_gdraws, (unsigned long long)atomic_load(&g_cur_frame),
-             (unsigned long long)pass0, pass0 != g_stat_pass ? " and the next" : "", S.prog && prog_get(S.prog)->sh[1] ? prog_get(S.prog)->sh[1]->key : "-", (unsigned)g_nxr_gpar[0].tex, n, g_nxr_gshift[n], (unsigned long)g_pass.tw, (unsigned long)g_pass.th, (unsigned long long)g_nxr_gshells);
+             (unsigned long long)pass0, pass0 != g_stat_pass ? " and the next" : "", S.prog && prog_get(S.prog)->sh[1] ? prog_get(S.prog)->sh[1]->key : "-", (unsigned)g_nxr_gpar[0].tex, n, g_nxr_gshift[g_nxr_gn], (unsigned long)g_pass.tw, (unsigned long)g_pass.th, (unsigned long long)g_nxr_gshells);
 }

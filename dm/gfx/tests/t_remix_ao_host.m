@@ -284,11 +284,106 @@ static int ssgi_main(void) {
     return g_fail != 0;
 }
 
+// ---------- DM_SHELL_GRASS_CULL (./t_remix_ao_host grass) ----------
+// The host's own shell loop (draw -> nxr_grass_draw -> draw_) counted: a draw whose fragment shader is tagged as grass, in a pass with two colour targets and depth, with
+// a position stream and the matrices the camera table names bound as a game binds them, at three distances from the camera. The shells drawn are g_nxr_gshells; what is
+// expected is nvn_remix_grass.h's rule applied to the least clip w of the triangle's box, worked out here from the same bytes. Then the cases that must keep every shell:
+// the switch off, an instanced draw, a vertex shader with no row, a position format the host does not read
+static NxrGrass *g_tag;
+static void gdraw(chain *c, const prog_t *p, int w, int h, const void *vb, uint32_t vsz, uint32_t stride, uint32_t fmt, const void *ub, int instances, const void *ib) {
+    ds_st ds = {.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_LESS}; p_bind_state bs = {.kind = 5}; memcpy(bs.bytes, &ds, sizeof ds); memcpy(emit(c, OP_BIND_STATE, sizeof bs), &bs, sizeof bs);
+    va_st va = {.fmt = fmt, .offset = 0, .stream = 0}; p_bind_vattr ba = {.first = 0, .n = 2}; memcpy(&ba.st[1], &va, 4); memcpy(emit(c, OP_BIND_VATTR, sizeof ba), &ba, sizeof ba);   // location 1: the position
+    p_bind_vstream bv = {.first = 0, .n = 1}; bv.st[0] = (vs_st){stride, 0}; memcpy(emit(c, OP_BIND_VSTREAM, sizeof bv), &bv, sizeof bv);
+    p_bind_vbuf bb = {.first = 0, .n = 1}; bb.r[0] = (NVNbufferRange){(uint64_t)(uintptr_t)vb, vsz}; memcpy(emit(c, OP_BIND_VBUF, sizeof bb), &bb, sizeof bb);
+    p_bind_buf bu = {0, 0, (uint64_t)(uintptr_t)ub, 256}; memcpy(emit(c, OP_BIND_UBO, sizeof bu), &bu, sizeof bu);
+    p_viewports vp = {.n = 1}; vp.v[0][2] = (float)w; vp.v[0][3] = (float)h; memcpy(emit(c, OP_VIEWPORTS, sizeof vp), &vp, sizeof vp);
+    p_scissor sc = {0, 0, w, h}; memcpy(emit(c, OP_SCISSOR, sizeof sc), &sc, sizeof sc);
+    p_bind_program bp = {p, 3}; memcpy(emit(c, OP_BIND_PROGRAM, sizeof bp), &bp, sizeof bp);
+    if (ib) { p_draw_idx di = {.prim = 4, .itype = 1, .count = 3, .instances = instances, .ibuf = (uint64_t)(uintptr_t)ib}; memcpy(emit(c, OP_DRAW_IDX, sizeof di), &di, sizeof di); }
+    else { p_draw dr = {.prim = 4, .count = 3, .instances = instances}; memcpy(emit(c, OP_DRAW, sizeof dr), &dr, sizeof dr); }
+}
+static int grass_main(void) {
+    crash_install();
+    char shmap[] = "/tmp/t_remix_ao_host.shmap.XXXXXX", table[] = "/tmp/t_remix_ao_host.camera.XXXXXX", dir[] = "/tmp/t_remix_ao_host.ovr.XXXXXX", gpath[1100]; int fd = mkstemp(shmap); if (fd < 0) return 2; close(fd);
+    fd = mkstemp(table); if (fd < 0 || !mkdtemp(dir)) return 2;
+    static const char rows[] = "00a49b8c9ac64535\tvs\t0\t16\tmW2P\n00a49b8c9ac64535\tvs\t0\t80\tmL2W\n00a49b8c9ac64535\tvs\t1\t0\taPos\n"     // A: local positions and a local-to-world matrix
+                               "00b0000000000000\tvs\t0\t16\tmW2P\n00b0000000000000\tvs\t1\t0\taPosW\n"                                              // B: world positions
+                               "00c0000000000000\tvs\t0\t16\tmW2P\n";                                                                                    // C: no position row
+    if (write(fd, rows, sizeof rows - 1) < 0) return 2; close(fd);
+    snprintf(gpath, sizeof gpath, "%s/grass.tsv", dir); FILE *gf = fopen(gpath, "w"); if (!gf) return 2;
+    fputs("0123456789abcdef\ntargets 2\nreach 0.2\nlod 1200 2500 0.55 0.6   # as nx-remix's foliage_v2.metal, in centimetres\n", gf); fclose(gf);
+    setenv("DM_NVN_SHMAP", shmap, 1); setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_CAMERA_BLOCK", "1", 1); setenv("DM_CAMERA_BLOCK_TABLE", table, 1); setenv("DM_TEX_OVERRIDE_DIR", dir, 1);
+    setenv("DM_SHELL_GRASS", "1", 1); setenv("DM_SHELL_GRASS_CULL", "1", 1); unsetenv("DM_SHELL_GRASS_LAYERS"); unsetenv("DM_HALF_RES_AO"); unsetenv("DM_HALF_RES_SSGI"); unsetenv("DM_HALF_RES_TEMPORAL"); unsetenv("DM_EXPOSE_SCENE_GBUF"); unsetenv("DM_CAMERA_BLOCK_CUT");
+    mtl_init();
+    CHECK(g_nxr_grass_on && g_nxr_cam_on && g_nxr_gcull && g_nxr_glod.near == 1200 && g_nxr_glod.far == 2500 && g_nxr_glod.keep == 0.55f && g_nxr_glod.slope == 0.6f && g_nxr_camt.n == 6, "the switches are on, grass.tsv's lod row and the table's six rows are taken");
+    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct V { float4 p [[position]]; };\n"
+        "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1); return o; }\n"
+        "struct G { float4 a [[color(0)]]; float4 b [[color(1)]]; };\n"
+        "fragment G gfs(V in [[stage_in]]) { G o; o.a = float4(0.25); o.b = float4(0.5); return o; }\n" options:nil error:&e];
+    CHECK(lib != nil, "the test's shaders compile (%s)", e.localizedDescription.UTF8String ?: ""); if (!lib) return 1;
+    prog_t *pa = program(lib, "vs", "gfs", "00a49b8c9ac64535", "a1a1a1a1a1a1a1a1", 98421), *pb = program(lib, "vs", "gfs", "00b0000000000000", "b1b1b1b1b1b1b1b1", 98422), *pc = program(lib, "vs", "gfs", "00c0000000000000", "c1c1c1c1c1c1c1c1", 98423);
+    CHECK(pa && pb && pc, "the three programs are made"); if (!pa || !pb || !pc) return 1;
+    g_tag = [NxrGrass new]; prog_t *all_p[3] = {pa, pb, pc};
+    for (int i = 0; i < 3; i++) { NvShader *fs = prog_get(all_p[i])->sh[1]; fs->nxr_pbr[2] = (uint64_t)(uintptr_t)(__bridge void *)g_tag; fs->nxr_pbr[3] = 1; }   // as nxr_bind leaves a fragment shader that binds a texture grass.tsv names
+    tex_t ga = mk(NVN_FORMAT_RGBA8, 256, 144), gb = mk(NVN_FORMAT_RGBA8, 256, 144), dep = mk(NVN_FORMAT_DEPTH32F, 256, 144); tex_t *all[] = {&ga, &gb, &dep}; for (int i = 0; i < 3; i++) mtl_tex_init(all[i]);
+    size_t usz = 64 << 10; uint8_t *ub = NULL; if (posix_memalign((void **)&ub, (size_t)getpagesize(), usz)) return 2; memset(ub, 0, usz); mtl_pool_add(ub, usz);
+    float *vb = (float *)(ub + 8192); _Float16 *vh = (_Float16 *)(ub + 12288); uint16_t *ib = (uint16_t *)(ub + 16384); ib[0] = 0; ib[1] = 1; ib[2] = 2;
+    int shift[NXR_GRASS_MAX_LAYERS + 1]; float reach = 0.2f * 144; int n = nxr_grass_shifts(10, reach, shift);
+    const double yaw = 0.3, fx = -sin(yaw), fz = -cos(yaw), eye[3] = {30000, 150, -27000};   // cam_matrix's camera and the way it looks
+    static const float tri[3][3] = {{-50, 0, 0}, {50, 0, 0}, {0, 0, -100}};
+    // One frame: the G-buffer pass and one draw of program p whose triangle is d units in front of the camera. world: its vertices are in world space, else local with
+    // the place in mL2W. *want: the shells the rule gives it
+    #define GRASS(fno, prg, d, world, h16, inst, idx, want) do { mtl_set_frame(fno); chain c = {{0}, 0}; float *m = (float *)(ub + 16), *l = (float *)(ub + 80), lo[3], hi[3]; int64_t v0, v1; \
+        double tx = eye[0] + fx * (d), ty = eye[1], tz = eye[2] + fz * (d); cam_matrix(0.0, yaw, m); \
+        float l0[12] = {1, 0, 0, (float)((world) ? 0 : tx), 0, 1, 0, (float)((world) ? 0 : ty), 0, 0, 1, (float)((world) ? 0 : tz)}; memcpy(l, l0, sizeof l0); \
+        for (int i = 0; i < 3; i++) { float px[3] = {tri[i][0] + (float)((world) ? tx : 0), tri[i][1] + (float)((world) ? ty : 0), tri[i][2] + (float)((world) ? tz : 0)}; \
+            for (int k = 0; k < 3; k++) { vb[i * 4 + k] = px[k]; vh[i * 4 + k] = (_Float16)px[k]; } } \
+        nxr_grass_vsrc vs_ = {(const uint8_t *)((h16) ? (void *)vh : (void *)vb), 4096, (h16) ? 8 : 16, (h16) != 0}; nxr_grass_bounds(&vs_, NULL, 0, 3, 0, lo, hi, &v0, &v1); \
+        zmin = nxr_grass_box_w(m, (world) ? NULL : l, lo, hi); *(want) = nxr_grass_keep(n, shift, reach, zmin, &g_nxr_glod); \
+        pass(&c, 2, &ga, &gb, &dep, 1.0f); gdraw(&c, prg, 256, 144, (h16) ? (void *)vh : (void *)vb, 4096, (h16) ? 8 : 16, (h16) ? 0x1d : 0x22, ub, inst, (idx) ? ib : NULL); \
+        emit(&c, OP_END, 0); state_reset(); before = g_nxr_gshells; cut0 = g_nxr_gcut; submit(c.p); got = (int)(g_nxr_gshells - before); } while (0)
+    uint64_t before, cut0; int got, want; double zmin;
+    GRASS(1, pa, 600.0, 0, 0, 1, 0, &want);
+    CHECK(n == 10 && g_nxr_gdraws == 1 && got == n && want == n && zmin > 500 && zmin < 600 && g_nxr_gmeasured == 1, "6 m away (nearest view depth %.0f, under the near distance): the draw is measured and all %d shells are drawn (%d)", zmin, n, got);
+    GRASS(2, pa, 2000.0, 0, 0, 1, 0, &want); int mid = got;
+    CHECK(got == want && got > 0 && got < n && g_nxr_gkeep == got && g_nxr_gn == n && g_nxr_gcut - cut0 == (uint64_t)(n - got), "20 m away (%.0f): %d of %d shells, the first ones, as the rule has it (%d)", zmin, got, n, want);
+    GRASS(3, pa, 2300.0, 0, 0, 1, 0, &want);
+    CHECK(got == want && got > 0 && got <= mid, "23 m away (%.0f): %d, no more than at 20 m", zmin, got);
+    GRASS(4, pa, 2600.0, 0, 0, 1, 0, &want);
+    CHECK(got == 0 && want == 0 && zmin > 2500 && g_nxr_gdraws == 4, "26 m away (%.0f, past the far distance): no shell at all; the draw itself is still drawn (%d shells)", zmin, got);
+    GRASS(5, pa, 600.0, 0, 0, 1, 0, &want);
+    CHECK(got == n, "and back at 6 m all %d again: the box kept for the mesh is the mesh's, the distance each draw's own (%d)", n, got);
+    GRASS(6, pb, 2600.0, 1, 0, 1, 0, &want);
+    CHECK(got == 0 && want == 0, "a vertex shader whose positions are in world space (aPosW), 26 m away: none (%d; nearest view depth %.0f)", got, zmin);
+    GRASS(7, pb, 2000.0, 1, 0, 1, 1, &want);
+    CHECK(got == want && got == mid, "the same 20 m away with 16-bit indices: %d, as the draw without them", got);
+    GRASS(8, pa, 2000.0, 0, 1, 1, 0, &want);
+    CHECK(got == want && got == mid, "local positions as 16-bit floats, 20 m away: %d", got);
+    // what must keep every shell
+    uint64_t meas = g_nxr_gmeasured;
+    GRASS(9, pa, 2600.0, 0, 0, 2, 0, &want);
+    CHECK(got == n && g_nxr_gmeasured == meas, "an instanced draw 26 m away is not measured and keeps all %d shells (%d)", n, got);
+    GRASS(10, pc, 2600.0, 0, 0, 1, 0, &want);
+    CHECK(got == n && g_nxr_gmeasured == meas, "a draw whose vertex shader has no position row keeps all %d (%d)", n, got);
+    { mtl_set_frame(11); chain c = {{0}, 0}; cam_matrix(0.0, yaw, (float *)(ub + 16)); pass(&c, 2, &ga, &gb, &dep, 1.0f); gdraw(&c, pa, 256, 144, vb, 4096, 16, 0x16, ub, 1, NULL);   // 0x16: two 32-bit floats
+      emit(&c, OP_END, 0); state_reset(); before = g_nxr_gshells; submit(c.p); got = (int)(g_nxr_gshells - before); }
+    CHECK(got == n && g_nxr_gmeasured == meas, "a position that is not three floats is not read: all %d (%d)", n, got);
+    g_nxr_gcull = 0; uint64_t cut1 = g_nxr_gcut;
+    GRASS(12, pa, 2600.0, 0, 0, 1, 0, &want);
+    CHECK(got == n && g_nxr_gmeasured == meas && g_nxr_gcut == cut1, "with the switch off the draw 26 m away gets all %d shells and nothing is measured (%d)", n, got);
+    g_nxr_gcull = 1;
+    unlink(shmap); unlink(table); unlink(gpath); rmdir(dir);
+    printf("t_remix_ao_host grass: %d checks, %d failed (Metal validation %s, %s)\n", g_checks, g_fail, getenv("MTL_DEBUG_LAYER") ? "on" : "off", g_dev.name.UTF8String);
+    return g_fail != 0;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
+    if (argc > 1 && !strcmp(argv[1], "grass")) return grass_main();
     if (argc > 1 && !strcmp(argv[1], "temporal")) return temporal_main();
     if (argc > 1 && !strcmp(argv[1], "ssgi")) return ssgi_main();
     crash_install();
-    setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_HALF_RES_AO", "1", 1); unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_HALF_RES_AO_TUNE"); unsetenv("DM_CAMERA_BLOCK"); unsetenv("DM_HALF_RES_TEMPORAL"); unsetenv("DM_HALF_RES_SSGI");
+    setenv("DM_EXPOSE_SCENE_DEPTH", "1", 1); setenv("DM_HALF_RES_AO", "1", 1); unsetenv("DM_HALF_RES_AO_FS"); unsetenv("DM_HALF_RES_AO_TUNE"); unsetenv("DM_CAMERA_BLOCK"); unsetenv("DM_HALF_RES_TEMPORAL"); unsetenv("DM_HALF_RES_SSGI"); unsetenv("DM_SHELL_GRASS"); unsetenv("DM_SHELL_GRASS_CULL"); unsetenv("DM_TEX_OVERRIDE_DIR");
     char shmap[] = "/tmp/t_remix_ao_host.shmap.XXXXXX"; int fd = mkstemp(shmap); if (fd < 0) return 2; close(fd); setenv("DM_NVN_SHMAP", shmap, 1);
     mtl_init();
     CHECK(g_nxr_ao_on && g_nxr_depth_on && g_nxr_any, "the switches are on");
