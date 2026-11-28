@@ -463,6 +463,7 @@ static void test_sync_names(void) {
 
 // GL_TEXTURE_LOD_BIAS goes to the texture's sampler: a 4x4 texture drawn 1:1 into a 4x4 target samples level 0 (red), and with a bias of 1 level 1 (green).
 // Hardware check: sampler LOD-bias readback fails on CI's virtual Metal device.
+static int g_metal_biases = -1;   // whether this system's Metal applies a sampler's lodBias (test_lod_bias asks Metal alone)
 static void test_lod_bias(void) {
     NSError *err = nil; GLuint a; tex_t *ta;
     static const char *bsrc = "#include <metal_stdlib>\n using namespace metal;\n struct V { float4 p [[position]]; float2 uv; };\n"
@@ -477,19 +478,28 @@ static void test_lod_bias(void) {
     h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, red); h_glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, green);
     h_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST); h_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     ta = tex_of(a); assert(tex_make(ta, 0) && ta->levels == 2);
-    for (int bias = 0; bias <= 1; bias++) {
-        h_glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, (float)bias);
+    // Whether this system's Metal applies a sampler's lodBias at all, asked of Metal alone: macOS 27.3 (26C5035r) on an M2 Pro does not (a sampler made here with a bias
+    // of 1, or of any value from -2 to 2, reads the same level as one with none). The GL layer can only hand the bias to Metal, so there the picture is not checked;
+    // that the bias reaches the sampler is: a texture with a bias gets another sampler than one without
+    MTLSamplerDescriptor *probe = [MTLSamplerDescriptor new]; probe.mipFilter = MTLSamplerMipFilterNearest; probe.lodBias = 1;
+    id<MTLSamplerState> probe_s = [g_dev newSamplerStateWithDescriptor:probe]; int metal_biases = 0; id<MTLSamplerState> seen[2] = {nil, nil};
+    for (int bias = -1; bias <= 1; bias++) {
+        if (bias >= 0) h_glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, (float)bias);
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
         id<MTLTexture> rt = [g_dev newTextureWithDescriptor:td];
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = rt; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-        [e setRenderPipelineState:bpso]; [e setFragmentTexture:ta->tex atIndex:0]; [e setFragmentSamplerState:tex_sampler(ta, 0) atIndex:0];
+        if (bias >= 0) seen[bias] = tex_sampler(ta, 0);
+        [e setRenderPipelineState:bpso]; [e setFragmentTexture:ta->tex atIndex:0]; [e setFragmentSamplerState:bias < 0 ? probe_s : tex_sampler(ta, 0) atIndex:0];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
         uint32_t px[16]; [rt getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
-        assert(px[5] == (bias ? green[0] : red[0]));
+        if (bias < 0) { g_metal_biases = metal_biases = px[5] == green[0]; if (!metal_biases) printf("GL LOD bias: SKIP of the picture: Metal on this system ignores a sampler's lodBias (a plain Metal sampler with bias 1 reads level 0)\n"); continue; }
+        assert(!metal_biases || px[5] == (bias ? green[0] : red[0]));
+        assert(metal_biases || px[5] == red[0]);   // and then every bias reads level 0: if this fails the system has changed and the probe above is wrong
     }
+    assert(seen[0] && seen[1] && seen[0] != seen[1]);
     h_glDeleteTextures(1, &a);
 }
 
@@ -536,7 +546,8 @@ static void test_sampler_objects(int gpu) {
     // the texture's own parameters read level 0; the sampler bound to its unit (a mipmap filter, a bias of 1) level 1; unbound, level 0 again
     if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
     h_glBindSampler(2, s[0]); assert(S.units[2].samp == s[0] && !S.units[0].samp);
-    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == green);
+    assert(tex_sampler(ta, S.units[2].samp) != tex_sampler(ta, S.units[0].samp));   // the unit's sampler object makes another Metal sampler than the texture's own parameters
+    if (gpu) assert(g_metal_biases >= 0 && draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == (g_metal_biases ? green : red));   // level 1 by its bias, where Metal applies one (test_lod_bias)
     if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[0].samp)) == red);   // another unit keeps the texture's own
     h_glBindSampler(2, 0); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
     // a sampler's MAX_LOD below 1 keeps level 0 whatever the bias

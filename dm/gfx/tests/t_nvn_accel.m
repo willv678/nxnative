@@ -164,8 +164,15 @@ static void expect_two(unsigned stage,unsigned slot,float x0,float d0,float d1) 
     query(stage,slot,rays,hits,5);
 }
 
+static int accel_no_hw(void) {   // 1, with a line saying so, on a device this test cannot run on
+    if ([g_dev supportsFamily:MTLGPUFamilyApple9]) return 0;
+    printf("SKIP: %s has no hardware ray tracing (not in the Apple9 GPU family), which Metal 4's acceleration structures need\n", g_dev.name.UTF8String); return 1;
+}
 static int run(void) { @autoreleasepool {
     crash_install(); mtl_init();
+    // Metal 4 builds acceleration structures only on GPUs that trace rays in hardware (the Apple9 family: M3, A17 Pro and later). An earlier one reports supportsRaytracing,
+    // which is Metal 3's software path, and Metal 4's descriptor validation aborts on it ("this device does not support Metal 4 ray tracing"; seen on an M2 Pro)
+    if (accel_no_hw()) return 0;
     CHECK(g_dev.supportsRaytracing,"Metal device supports ray tracing");
     if (!g_dev.supportsRaytracing) return 1;
     calculate=as_proc("nvnDeviceCalculateAccelerationStructureMemoryRequirements");
