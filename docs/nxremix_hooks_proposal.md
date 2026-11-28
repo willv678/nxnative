@@ -353,7 +353,7 @@ GPU time on this M2 Pro, median of 11, four repeats a command buffer, in a run w
 | 3200x1800 | 0.36 to 0.42 ms | 0.34 ms | 0.10 ms | 0.80 to 0.86 ms | 2.8 to 3.2 ms | 1.02 to 1.09 ms |
 | 3840x2160 | 0.59 to 0.67 ms | 0.48 ms | 0.17 to 0.19 ms | 1.26 to 1.33 ms | 4.5 to 4.9 ms | 1.56 to 1.59 ms |
 
-The lower figure is a floor and a wall with a sunlit floor, the higher one a frame in which every ray that stays in the picture ends in a hit. Synthetic depth and colour; the game's frame has not been timed. With another process drawing the same test reads two to three times these (the occlusion's four dispatches then read 3 ms and more), which is why it prints them beside each other and holds the 1.5 ms budget only when they read under 1.75 ms.
+The lower figure is a floor and a wall with a sunlit floor, the higher one a frame in which every ray that stays in the picture ends in a hit. Synthetic depth and colour; the game's frame has not been timed. With another process drawing the same test reads two to three times these (the occlusion's four dispatches then read 3 ms and more), which is why every timing check of the test is taken only from the samples in which they read under their idle time for the size (1.75 ms at 3840x2160), measured on both sides of the judged passes, and is printed as not judged otherwise.
 
 What a run has to show first:
 
