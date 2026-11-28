@@ -110,6 +110,7 @@ Each step below stopped the boot before its fix:
 
 ## Found on this game
 
+- [HDR colors more saturated than Off, and Off after HDR](../../../docs/reference/rendering.md#hdr-colors-more-saturated-than-off-and-off-after-hdr): its mode menu's PQ window has colors outside BT.709 (77 % of its lit pixels moved by a ΔE_ITP above 10 when clipped at 0), which Game's HDR clipped. Resolved.
 - [Running-write hash collisions and page-set overflow taint conditional renders](../../../docs/reference/rendering.md#running-write-hash-collisions-and-page-set-overflow-taint-conditional-renders): random or sustained black 3D frames behind the HUD in wide views, the Freezer / Hilltop / Canyon layers, and the 3D overview map ([issue #2699](https://github.com/seedds/nxnative/issues/2699), [PR #3185](https://github.com/seedds/nxnative/pull/3185)).
 - [Half-float pair atomics in storage memory](../../../docs/reference/shaders.md#half-float-pair-atomics-in-storage-memory): the muck normal pass (`be71d8f78b52e62f`, `e5f7ed151822e560`) adds face normals with RED.ADD.F16x2, which the translator dropped. The normals stayed zero and melting muck in Layer 1400 drew black blots with a white bloom halo. Resolved.
 - [A display link tried again after a rescue stays silent](../../../docs/reference/frame-rate.md#a-display-link-tried-again-after-a-rescue-stays-silent): a 135 ms frame at each try of a link that stayed silent in fullscreen ([PR #3150](https://github.com/seedds/nxnative/pull/3150)).
