@@ -410,14 +410,19 @@ static void time_scene(uint32_t fw, uint32_t fh, int worst, double out[8]) {
     rig half = {0}, full = {0}; rig_make(&half, d, sc, g, 0); rig_make(&full, d, sc, g, 1);
     __strong id<MTLTexture> at[3]; nxr_ao_targets(dev, fw, fh, at);
     double tr[RUNS], tt[RUNS], rd[RUNS], all[RUNS], ft[RUNS], aot[RUNS]; g_reps = 4;
-    for (int i = -2; i < RUNS; i++) @autoreleasepool {   // two runs first, not counted
-        uint64_t nz = (uint64_t)(i + 2);
+    // A sample: the heavy pass first (what a composite pays: rays for every pixel), which also brings the GPU's clock up after a stretch of light work (the first scene of
+    // the whole test otherwise had its light passes at half speed and the reference, measured after the heavy one, at full); then the occlusion's chain on both sides of
+    // the passes that are judged, so that the reference saw what they saw. aot: the slower of the two (is the GPU quiet); aom: their mean (the ratio's reference)
+    double aom[RUNS];
+    for (int i = -4; i < RUNS; i++) @autoreleasepool {   // four samples first, not counted
+        uint64_t nz = (uint64_t)(i + 4);
+        double f = frame(&full, &call, &ao, 0, &cam, 0, nz, NXR_GI_TRACE, NXR_GI_TRACE + 1), o1 = ao_chain(d, at);
         double a = frame(&half, &c, &ao, i & 1, &cam, 1, nz, NXR_GI_TRACE, NXR_GI_TRACE + 1), b = frame(&half, &c, &ao, i & 1, &cam, 1, nz, NXR_GI_TEMPORAL, NXR_GI_PASSES), r; read_full(half.T[1 + (i & 1)], fw, fh, &r);
-        double f = frame(&full, &call, &ao, 0, &cam, 0, nz, NXR_GI_TRACE, NXR_GI_TRACE + 1), o = ao_chain(d, at);   // what a composite pays: rays for every pixel
-        if (i >= 0) { tr[i] = a; tt[i] = b; rd[i] = r; all[i] = a + b + r; ft[i] = f; aot[i] = o; }
+        double o2 = ao_chain(d, at);
+        if (i >= 0) { tr[i] = a; tt[i] = b; rd[i] = r; all[i] = a + b + r; ft[i] = f; aot[i] = o1 > o2 ? o1 : o2; aom[i] = (o1 + o2) / 2; }
     }
     g_reps = 1;
-    double ra[RUNS], rf[RUNS], rt[RUNS], idle = -1; int nidle = 0; for (int i = 0; i < RUNS; i++) if (aot[i] < quiet) { ra[nidle] = all[i] / aot[i]; rf[nidle] = all[i] / ft[i]; rt[nidle] = tr[i] / ft[i]; if (idle < 0 || all[i] < idle) idle = all[i]; nidle++; }
+    double ra[RUNS], rf[RUNS], rt[RUNS], idle = -1; int nidle = 0; for (int i = 0; i < RUNS; i++) if (aot[i] < quiet) { ra[nidle] = all[i] / aom[i]; rf[nidle] = all[i] / ft[i]; rt[nidle] = tr[i] / ft[i]; if (idle < 0 || all[i] < idle) idle = all[i]; nidle++; }
     qsort(ra, (size_t)nidle, sizeof(double), cmp_d); qsort(rf, (size_t)nidle, sizeof(double), cmp_d); qsort(rt, (size_t)nidle, sizeof(double), cmp_d);
     double *v[6] = {tr, tt, rd, all, ft, aot}; for (int k = 0; k < 6; k++) qsort(v[k], RUNS, sizeof(double), cmp_d);
     printf("  %ux%u %s: rays %.2f ms, blur and history %.2f ms at %ux%u; the full-size read %.2f ms; %.2f ms in all (fastest %.2f). The same rays at full size: %.2f ms. DM_HALF_RES_AO's four dispatches in the same runs: %.2f ms (fastest %.2f)\n",
