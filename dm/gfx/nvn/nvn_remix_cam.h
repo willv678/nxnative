@@ -53,7 +53,8 @@ static inline int nxr_cam_table_parse(const char *text, nxr_cam_table *t, int *b
     return bad;
 }
 static inline const nxr_cam_row *nxr_cam_find(const nxr_cam_table *t, const char *key, int stage, int kind) {
-    for (int i = 0; i < t->n; i++) if (t->row[i].stage == stage && t->row[i].kind == kind && !strcmp(t->row[i].key, key)) return &t->row[i];
+    // a live shader's key is the table's 16 digits and the library's suffix (`_b`, `_bx`, `_bf`): match its beginning, as DM_HALF_RES_AO_FS does
+    for (int i = 0; i < t->n; i++) if (t->row[i].stage == stage && t->row[i].kind == kind && !strncmp(t->row[i].key, key, 16) && (key[16] == 0 || key[16] == '_')) return &t->row[i];
     return NULL;
 }
 
