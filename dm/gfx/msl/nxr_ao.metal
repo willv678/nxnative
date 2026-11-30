@@ -93,6 +93,7 @@ kernel void nxr_ao_temporal(constant T &a [[buffer(0)]], uint2 g [[thread_positi
     p = float3(0.5 + 0.5 * n.x, 0.5 - 0.5 * n.y, 0.5 + 0.5 * n.z); }
   ok = ok && all(p.xy >= 0.0) && all(p.xy <= 1.0) && p.z > 0.0 && p.z <= 1.0;
   bool zero_vel = a.still != 0u || (ok && length((p.xy - uv) * size) < 0.25);
+  bool lock_tap = a.still != 0u || (ok && length((p.xy - uv) * size) < 0.08);
   float h = c.x, n = 0.0; int2 hi = int2(int(a.w) - 1, int(a.h) - 1);
   // How far the surface's distance changes from one texel to the next here, as a fraction of it: the smaller of the two sides on each axis, so that a silhouette beside the
   // texel does not count. History a texel away from where the point was may differ by that much and still be the same surface (a floor seen at a low angle)
@@ -102,14 +103,18 @@ kernel void nxr_ao_temporal(constant T &a [[buffer(0)]], uint2 g [[thread_positi
   float tol = a.depthtol + min(min(sx.x, sx.y) + min(sy.x, sy.y), 0.5);
   if (ok) {
     float kp = a.forward_z ? 1.0 - p.z : p.z;   // the key that point had
-    float2 f = p.xy * size - 0.5, b = floor(f), fr = f - b;
-    float acc = 0.0, cnt = 0.0, ws = 0.0;
-    for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {   // the four texels a bilinear tap reads, those that were this surface
-      float3 t = a.hist.read(uint2(clamp(int2(b) + int2(i, j), int2(0), hi)), 0).xyz;
-      if (t.y <= 0.0 || t.z <= 0.0 || abs(kp / t.y - 1.0) > tol) continue;
-      float w = (i ? fr.x : 1.0 - fr.x) * (j ? fr.y : 1.0 - fr.y) + 1e-4;
-      acc += t.x * w; cnt += t.z * w; ws += w; }
-    if (ws > 0.0) { h = acc / ws; n = min(cnt / ws, a.frames); } }
+    if (lock_tap) {
+      float3 t = a.hist.read(g, 0).xyz;
+      if (t.y > 0.0 && t.z > 0.0 && abs(kp / t.y - 1.0) <= tol) { h = t.x; n = min(t.z, a.frames); }
+    } else {
+      float2 f = p.xy * size - 0.5, b = floor(f), fr = f - b;
+      float acc = 0.0, cnt = 0.0, ws = 0.0;
+      for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {   // the four texels a bilinear tap reads, those that were this surface
+        float3 t = a.hist.read(uint2(clamp(int2(b) + int2(i, j), int2(0), hi)), 0).xyz;
+        if (t.y <= 0.0 || t.z <= 0.0 || abs(kp / t.y - 1.0) > tol) continue;
+        float w = (i ? fr.x : 1.0 - fr.x) * (j ? fr.y : 1.0 - fr.y) + 1e-4;
+        acc += t.x * w; cnt += t.z * w; ws += w; }
+      if (ws > 0.0) { h = acc / ws; n = min(cnt / ws, a.frames); } } }
   if (n > 0.0) {
     float m1 = 0.0, m2 = 0.0, k = 0.0;
     for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { float2 t = a.cur.read(uint2(clamp(int2(g) + int2(i, j), int2(0), hi)), 0).xy; if (t.y <= 0.0) continue; m1 += t.x; m2 += t.x * t.x; k += 1.0; }

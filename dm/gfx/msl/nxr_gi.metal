@@ -145,6 +145,7 @@ kernel void nxr_gi_temporal(constant T &a [[buffer(0)]], uint2 g [[thread_positi
     p = float3(0.5 + 0.5 * nd.x, 0.5 - 0.5 * nd.y, 0.5 + 0.5 * nd.z); }
   ok = ok && all(p.xy >= 0.0) && all(p.xy <= 1.0) && p.z > 0.0 && p.z <= 1.0;
   bool zero_vel = a.still != 0u || (ok && length((p.xy - uv) * size) < 0.25);
+  bool lock_tap = a.still != 0u || (ok && length((p.xy - uv) * size) < 0.08);
   // How far the surface's distance changes from one texel to the next, as a fraction of it, the smaller side on each axis so that a silhouette beside the texel does not
   // count: history a texel away from where the point was may differ by that much and still be the same surface (a floor seen at a low angle). From the four beside the
   // texel, or, where only the diagonal ones were read, from those: on a plane the larger of the two diagonals' changes is the sum of the two axes'
@@ -153,18 +154,23 @@ kernel void nxr_gi_temporal(constant T &a [[buffer(0)]], uint2 g [[thread_positi
   float3 h = blur; float n = 0.0;
   if (ok) {
     float kp = a.forward_z ? 1.0 - p.z : p.z;
-    float2 f = p.xy * size - 0.5, b = floor(f), fr = f - b, guv = (b + 1.0) / size;
-    // The keys of the four texels a bilinear tap reads, in one gather: (0,1) (1,1) (1,0) (0,0). Where all four were this surface, the tap itself (a texel among them
-    // that holds no history, which a surface's seldom does, then dims it by its share); else the ones that were, one by one
-    float4 pk = a.prevk.gather(nxr_gi_pt, guv, int2(0), component::x);
-    bool4 good = pk > float4(0.0) && abs(kp / max(pk, float4(1e-12)) - 1.0) <= float4(tol);
-    if (all(good)) { float4 t = a.hist.sample(nxr_gi_lin, p.xy, level(0)); if (t.w > 0.0) { h = t.xyz; n = min(t.w, a.frames); } }
-    else if (any(good)) {
-      float4 wq = float4((1.0 - fr.x) * fr.y, fr.x * fr.y, fr.x * (1.0 - fr.y), (1.0 - fr.x) * (1.0 - fr.y)) + 1e-4;
-      const int2 off[4] = {int2(0, 1), int2(1, 1), int2(1, 0), int2(0, 0)};
-      float3 acc = float3(0.0); float cnt = 0.0, hs = 0.0;
-      for (int i = 0; i < 4; i++) { if (!good[i]) continue; float4 t = a.hist.read(uint2(clamp(int2(b) + off[i], int2(0), hi)), 0); if (!(t.w > 0.0)) continue; acc += t.xyz * wq[i]; cnt += t.w * wq[i]; hs += wq[i]; }
-      if (hs > 0.0) { h = acc / hs; n = min(cnt / hs, a.frames); } } }
+    if (lock_tap) {
+      float pk = a.prevk.read(g, 0).x;
+      if (pk > 0.0 && abs(kp / max(pk, 1e-12) - 1.0) <= tol) {
+        float4 t = a.hist.read(g, 0); if (t.w > 0.0) { h = t.xyz; n = min(t.w, a.frames); } }
+    } else {
+      float2 f = p.xy * size - 0.5, b = floor(f), fr = f - b, guv = (b + 1.0) / size;
+      // The keys of the four texels a bilinear tap reads, in one gather: (0,1) (1,1) (1,0) (0,0). Where all four were this surface, the tap itself (a texel among them
+      // that holds no history, which a surface's seldom does, then dims it by its share); else the ones that were, one by one
+      float4 pk = a.prevk.gather(nxr_gi_pt, guv, int2(0), component::x);
+      bool4 good = pk > float4(0.0) && abs(kp / max(pk, float4(1e-12)) - 1.0) <= float4(tol);
+      if (all(good)) { float4 t = a.hist.sample(nxr_gi_lin, p.xy, level(0)); if (t.w > 0.0) { h = t.xyz; n = min(t.w, a.frames); } }
+      else if (any(good)) {
+        float4 wq = float4((1.0 - fr.x) * fr.y, fr.x * fr.y, fr.x * (1.0 - fr.y), (1.0 - fr.x) * (1.0 - fr.y)) + 1e-4;
+        const int2 off[4] = {int2(0, 1), int2(1, 1), int2(1, 0), int2(0, 0)};
+        float3 acc = float3(0.0); float cnt = 0.0, hs = 0.0;
+        for (int i = 0; i < 4; i++) { if (!good[i]) continue; float4 t = a.hist.read(uint2(clamp(int2(b) + off[i], int2(0), hi)), 0); if (!(t.w > 0.0)) continue; acc += t.xyz * wq[i]; cnt += t.w * wq[i]; hs += wq[i]; }
+        if (hs > 0.0) { h = acc / hs; n = min(cnt / hs, a.frames); } } } }
   float far = 0.0;
   if (n > 0.0 && kk > 1.5) {
     float3 mean = m1 / kk, dev = sqrt(max(m2 / kk - mean * mean, float3(0.0))), box = max(max(dev * a.gamma, a.floor_k * max(h, mean)), float3(1e-4)), d = h - mean, far3 = abs(d) / box;

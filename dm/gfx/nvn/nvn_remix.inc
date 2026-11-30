@@ -747,15 +747,19 @@ static uint64_t nxr_ao_run(void) {   // the result's resource ID, 0 when it cann
     int near_still = still;
     if (usable && !near_still) {
         float mr = 0; for (int i = 0; i < 16; i++) { float x = fabsf(g_nxr_cam_cur.reproj[i] - (i % 5 == 0 ? 1.0f : 0.0f)); if (x > mr) mr = x; }
-        if (mr < 1e-4f) near_still = 1;
+        if (mr < 5e-4f) near_still = 1;
     }
-    static uint64_t g_nxr_ao_noise_f; static uint32_t g_nxr_ao_still_n; static uint64_t g_nxr_ao_nf_at = ~0ull;
+    static uint64_t g_nxr_ao_noise_f; static uint32_t g_nxr_ao_still_n, g_nxr_ao_move_n; static uint64_t g_nxr_ao_nf_at = ~0ull;
     if (temporal) {
         if (g_nxr_ao_nf_at != f) {
             g_nxr_ao_nf_at = f;
-            if (near_still) {
+            if (!usable) { g_nxr_ao_still_n = 0; g_nxr_ao_move_n = 0; g_nxr_ao_noise_f = f; }
+            else if (near_still) {
+                g_nxr_ao_move_n = 0;
                 if (g_nxr_ao_still_n < (uint32_t)g_nxr_aoc.frames) { g_nxr_ao_still_n++; g_nxr_ao_noise_f = f; }
-            } else { g_nxr_ao_still_n = 0; g_nxr_ao_noise_f = f; }
+            } else if (g_nxr_ao_still_n > 0 && ++g_nxr_ao_move_n < 2u) {
+                /* Hold frozen noise across a single-frame idle camera micro-jitter spike. */
+            } else { g_nxr_ao_still_n = 0; g_nxr_ao_move_n = 0; g_nxr_ao_noise_f = f; }
         }
         plan[NXR_AO_GTAO].noise = nxr_ao_noise(g_nxr_ao_noise_f);
     }
@@ -857,14 +861,18 @@ static uint64_t nxr_gi_run(void) {   // the result's resource ID, 0 when it cann
     int near_still = still;
     if (usable && !near_still) {
         float mr = 0; for (int i = 0; i < 16; i++) { float x = fabsf(g_nxr_cam_cur.reproj[i] - (i % 5 == 0 ? 1.0f : 0.0f)); if (x > mr) mr = x; }
-        if (mr < 1e-4f) near_still = 1;
+        if (mr < 5e-4f) near_still = 1;
     }
-    static uint64_t g_nxr_gi_noise_f; static uint32_t g_nxr_gi_still_n; static uint64_t g_nxr_gi_nf_at = ~0ull;
+    static uint64_t g_nxr_gi_noise_f; static uint32_t g_nxr_gi_still_n, g_nxr_gi_move_n; static uint64_t g_nxr_gi_nf_at = ~0ull;
     if (g_nxr_gi_nf_at != f) {
         g_nxr_gi_nf_at = f;
-        if (near_still) {
+        if (!usable) { g_nxr_gi_still_n = 0; g_nxr_gi_move_n = 0; g_nxr_gi_noise_f = f; }
+        else if (near_still) {
+            g_nxr_gi_move_n = 0;
             if (g_nxr_gi_still_n < (uint32_t)g_nxr_gic.frames) { g_nxr_gi_still_n++; g_nxr_gi_noise_f = f; }
-        } else { g_nxr_gi_still_n = 0; g_nxr_gi_noise_f = f; }
+        } else if (g_nxr_gi_still_n > 0 && ++g_nxr_gi_move_n < 2u) {
+            /* Hold frozen noise and checker phase across a single-frame idle camera micro-jitter spike. */
+        } else { g_nxr_gi_still_n = 0; g_nxr_gi_move_n = 0; g_nxr_gi_noise_f = f; }
     }
     uint64_t t[NXR_GI_TARGETS]; for (int i = 0; i < NXR_GI_TARGETS; i++) t[i] = g_nxr_gi_t[i].gpuResourceID._impl;
     nxr_gi_plan_t plan;
