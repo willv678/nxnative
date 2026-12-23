@@ -41194,8 +41194,21 @@ static int up_mfx_encode(NvShader *cs) {
     NVNcopyRegion ir, orr;
     if (!in || !out || in == out || in.textureType != MTLTextureType2D || out.textureType != MTLTextureType2D || in.sampleCount != 1 || out.sampleCount != 1 ||
         fmt_int_or_ds(in.pixelFormat) || fmt_int_or_ds(out.pixelFormat) || mtl_fmt_block(out.pixelFormat) || !up_mfx_rect(v, in.width, in.height, &ir) || !up_mfx_rect(v + 4, out.width, out.height, &orr) ||
-        orr.width < ir.width || orr.height < ir.height || (orr.width == ir.width && orr.height == ir.height)) { g_up_mfx_kept++; return 0; }
+        orr.width < ir.width || orr.height < ir.height) {
+        static int once; if (!once++) MLOG("upscaler %s: %ux%u of %lux%lu → %ux%u of %lux%lu is not an upscale MetalFX draws; the game's shader runs", cs->key, v[2] + 1, v[3] + 1, (unsigned long)in.width, (unsigned long)in.height, v[6] + 1, v[7] + 1, (unsigned long)out.width, (unsigned long)out.height);
+        g_up_mfx_kept++; return 0;
+    }
     int srgb = cs->up_color == UP_COLOR_SRGB, root = cs->up_color == UP_COLOR_ROOT, same = cs->up_color == UP_COLOR_SAME;
+    if (orr.width == ir.width && orr.height == ir.height) {   // nothing to enlarge: a network with no colour transform is a copy of its input (one that reads or writes a curve keeps its shader)
+        if (!same || !(out.usage & MTLTextureUsageRenderTarget)) { g_up_mfx_kept++; return 0; }
+        rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+        ubd_land_compute();
+        int drawn = copy_t2t_draw(in, out, 0, 0, 0, 0, &ir, &orr, 0, 0);
+        args_dirty_all();
+        if (!drawn) { g_up_mfx_kept++; return 0; }
+        static int once; if (!once++) MLOG("upscaler %s: %dx%d → the same size, drawn as a copy", cs->key, ir.width, ir.height);
+        return 1;
+    }
     // UP_COLOR_SAME has no curve in code, so require a display-encoded 8-/10-bit UNORM format on input or output (and no sRGB hardware decode on input) to bound colour to [0, 1] perceptual
     if (same && (pf_srgb_linear(in.pixelFormat) != MTLPixelFormatInvalid || (!pf_unorm_color(in.pixelFormat) && !pf_unorm_color(out.pixelFormat)))) {
         static int once; if (!once++) MLOG("upscaler %s: input format %lu → output format %lu is not display-encoded UNORM colour; the game's shader runs", cs->key, (unsigned long)in.pixelFormat, (unsigned long)out.pixelFormat);
