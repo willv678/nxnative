@@ -40829,8 +40829,17 @@ static MTLViewport present_viewport(double pw, double ph, double dw, double dh) 
 // (vi::CreateLayer with a size, hle_vi.c).
 static _Atomic uint64_t g_layer_shape;   // w | h << 32, 0 = none
 void mtl_present_layer(uint32_t w, uint32_t h) { atomic_store(&g_layer_shape, (uint64_t)w | (uint64_t)h << 32); }
+// DM_PRESENT_SHAPE=<w>x<h> states the shape instead: a game modified to draw for another display (Xenoblade Chronicles at 2304x1440, 16:10) still opens the default layer, and the
+// Switch's stretch to 16:9 would squash its picture. 0 = unset or not a shape
+static uint64_t present_shape_env(const char *e) {
+    unsigned w = 0, h = 0; char rest;
+    return e && sscanf(e, "%ux%u%c", &w, &h, &rest) == 2 && w && h && w < 0x10000 && h < 0x10000 ? (uint64_t)w | (uint64_t)h << 32 : 0;
+}
 static void present_shape(double *w, double *h) {
-    uint64_t v = atomic_load(&g_layer_shape);
+    static uint64_t forced; static dispatch_once_t once;
+    dispatch_once(&once, ^{ const char *e = getenv("DM_PRESENT_SHAPE"); forced = present_shape_env(e);
+        if (e && *e && !forced) MLOG("[RED] DM_PRESENT_SHAPE=%s is not <width>x<height>; the game's own shape is kept", e); });
+    uint64_t v = forced ? forced : atomic_load(&g_layer_shape);
     *w = v ? (double)(uint32_t)v : 1920; *h = v ? (double)(v >> 32) : 1080;
 }
 // The valid source rectangle of a present (x, y, width, height; the crop of nvnWindowSetCrop, zero = the whole texture); 0 when it lies outside the texture
