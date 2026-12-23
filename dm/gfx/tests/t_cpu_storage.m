@@ -295,10 +295,14 @@ int main(void) {
         tex_t after = texture_at(&f, 7066, 0xa0000, 128, NVN_FORMAT_RGBA8, 0);
         CHECK("nothing of the older texture lands over the CPU's bytes, however many frames pass: a texture made there holds them", stored_red(&first) == 77 && first_red(resolve(&after)) == 77);
         mtl_tex_release(&after);
-        uint64_t before = g_gsb_stores;
-        gpu_clear(&image, 0.6f);   // a texture the rule leaves out (an image) drawn over it: its draw stays in its host texture
-        CHECK("an image's clear is not stored", g_gsb_stores == before && stored_red(&first) == 77);
+        gpu_clear(&image, 0.6f);   // an image in a CPU_CACHED pool, which the game reads with the CPU
+        CHECK("an image's clear is stored in a CPU_CACHED pool", stored_red(&image) == 153);
         mtl_tex_release(&image);
+        { fixture u; setup(&u, 7070, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, NVN_FORMAT_RGBA8, 0);
+          tex_t left = texture_at(&u, 7071, 0x40000, 128, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_IMAGE); fill(&left, left.mem, 77);
+          uint64_t before = g_gsb_stores; gpu_clear(&left, 0.6f);   // in another pool the rule leaves an image out: its draw stays in its host texture
+          CHECK("an image's clear in an uncached pool is not stored", g_gsb_stores == before && stored_red(&left) == 77);
+          mtl_tex_release(&left); teardown(&u); }
         // a texture smaller than a page
         mtl_tex_init(&f.t);
         gpu_clear(&f.t, 0.2f);
