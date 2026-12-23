@@ -12442,7 +12442,13 @@ void mtl_gsb_stats(uint64_t *n, uint64_t *bytes) { *n = g_gsb_stores; *bytes = g
 static int gsb_target(const tex_t *t) {
     if (!t || !t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY) return 0;
     if (tex_storage_dst(t)) return 1;
-    return tex_storage_ok(t, !fmt_compressed(t->d.format)) && !tex_cpu_written(t);
+    int unc = !fmt_compressed(t->d.format);
+    if (tex_storage_ok(t, unc)) return !tex_cpu_written(t);
+    // An uncompressed IMAGE texture is never taken from its storage (tex_storage_ok: a shader's image writes do not land there), but what a pass draws into one the game made in a
+    // CPU_CACHED pool is written there for the CPU: Xenoblade Chronicles: Definitive Edition draws its 320x180 save picture into one and untiles its storage itself
+    if (!unc || !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_CACHED)) return 0;
+    tex_t u = *t; u.d.flags &= ~NVN_TEXTURE_FLAGS_IMAGE;
+    return tex_storage_ok(&u, 1) && !tex_cpu_written(t);
 }
 // Whether the host texture holds the storage's bytes (not a format the host widens, a depth or multisample texture, or an uncompressed stand-in of a block-compressed format)
 static int gsb_host_ok(const tex_t *t, id<MTLTexture> mt) {
