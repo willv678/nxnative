@@ -323,8 +323,14 @@ static void mem_init_once(void) {
     // profile can give an iPhone (one reservation of at most 6 GB) crashed Trails in the Sky 1st Chapter at launch, Just Dance within a minute, and Xenoblade Chronicles 2 Switch 2
     // Edition (two 60 GB reservations) at start. It is address space, not memory: the application pool bounds what is mapped. DM_ALIAS_SIZE=<bytes> sets another size, the heap and
     // stacks as they are; the profile's value reproduces an iPhone's address space on the Mac (the NSP script's heap check)
+    size_t heap_extra = 0;
+    const char *apm = getenv("DM_APP_POOL_MB");
+    if (apm && atoi(apm) > 0) {
+        uint64_t want = (uint64_t)atoi(apm) << 20;
+        if (want > DM_GAME_APP_POOL) heap_extra = (size_t)((want - DM_GAME_APP_POOL + pg - 1) & ~(pg - 1));
+    }
     size_t alias = dm_alias_size_for(dm_sdk_ounce());
-    g_reserve = RESERVE - DM_GAME_MEM_ALIAS + alias;
+    g_reserve = RESERVE - DM_GAME_MEM_ALIAS + alias + heap_extra;
     g_as = mmap(NULL, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g_as == MAP_FAILED) {
 #if TARGET_OS_IPHONE
@@ -343,7 +349,7 @@ static void mem_init_once(void) {
     //   and resource loading then MapPhysicalMemory's into the alias region after the node area on demand. With a 1.25 GB alias region only about 256 MB was left there, and 3 MB-class layout archives (WipeCourseIn / WipeWarp)
     //   got no address, were skipped, and crashed on a null pointer when used (main +0x373e04). So alias = node area + 1.75 GB + slack; the heap needs only 1.47 GB, and 2.625 GB is plenty.
     // The alias and stack sizes come from the game profile (mem_alias / mem_stack, the Mac's alias region as above), the heap takes the rest of mem_reserve
-    g_heap  = g_as + 0x10000000; g_heap_cap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000;
+    g_heap  = g_as + 0x10000000; g_heap_cap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000 + heap_extra;
     g_stack = g_heap + g_heap_cap; g_stack_cap = DM_GAME_MEM_STACK;
     g_alias = g_stack + g_stack_cap; g_alias_cap = alias;
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
@@ -371,7 +377,16 @@ static void mem_init(void) {
 // and hands the whole block to its own StandardAllocator (main+0x32137a0) -- so heap size = pool − image footprint, it has only as much as the host reports.
 // Previously 3 GB was reported here and SetHeapSize never failed: the heap was about 150 MB smaller than on the real device, at the run entry peak the main heap had only about 18 MB left, and under high local load a timing shift made a 128 KB request return null,
 // which the guest writes to without a null check (CRASH main+0x1b36138, re-verified after merge with inv_tap).
-#define APP_POOL DM_GAME_APP_POOL   // game profile app_pool (Mario 0xCD500000)
+static uint64_t app_pool_bytes(void) {
+    static uint64_t p;
+    if (!p) {
+        p = DM_GAME_APP_POOL;
+        const char *e = getenv("DM_APP_POOL_MB");
+        if (e && atoi(e) > 0) { uint64_t w = (uint64_t)atoi(e) << 20; if (w > p) p = w; }
+    }
+    return p;
+}
+#define APP_POOL app_pool_bytes()   // game profile app_pool (Mario 0xCD500000), lifted by DM_APP_POOL_MB
 // Giant bss (modules with the patch area before the base, patch_nso.py FAR): the image bytes beyond the file part. Used memory was reported as "heap + 64 MB", where the 64 MB covers ordinary modules' code and data (Mario's two modules are about 74 MB together,
 // and the heap it opens = pool − 64 MB − 1.75 GB virtual address memory − 1 MB = 0x5be00000, as on hardware); Metroid Dread's main has about 1.8 GB of bss, the engine's static heap, which the Switch counts as used;
 // without it the game asks for pool − 64 MB = 3.15 GB of heap

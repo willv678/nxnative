@@ -52,6 +52,10 @@ for _d in [out] + ([IOSOUT] if IOSOUT else []):   # one chain version serves eve
 MAP = str(GAME.table('shader_map.tsv'))
 BF_WANT_FILE = str(GAME.table('bf_want.tsv'))
 BF_WANT = {line.strip() for line in open(BF_WANT_FILE) if line.strip() and not line.lstrip().startswith('#')} if os.path.exists(BF_WANT_FILE) else set()
+# A line `*` lists every fragment shader: a game whose areas each bring new decals that sample the G-buffer they write after ORDER_FRAGMENTS_TILED barriers (Xenoblade
+# Chronicles DE: the Colony 9 field, Satorl Marsh and Colony 6 each added 20-30 keys) gets the readable-tile version of all of them. The host still reads the tile only
+# under NVN's contract (fb_tile_plan); the cost is the extra variants' compile time and library size
+BF_ALL = '*' in BF_WANT
 XC = [*dmsh_chain.CROSS_MSL, '--msl-pad-fragment-output']   # MSL 3.2 (see dmsh_chain.CROSS_MSL)
 
 _cas = os.environ.get('DMSH_CAS') or cache_root   # a cache folder: this chain's own file over the folder's older generations (shader_cache.for_chain); a file: that one alone (regress.py's)
@@ -418,7 +422,7 @@ def ps_libraries(key, msl, full, bindings):
     src, info = dmsh_side.unit(full)
     typed = {'main0_u'} if re.search(r'\bfragment\s+main0_out_u\s+main0_u\s*\(', full) else set()
     side = (set(info['alpha'] + info['logic']) if src else set()) | typed
-    folded, fmeta = dmsh_fetch.fold(src or full, bindings, om_only_ok=key in BF_WANT)   # also without side entry points: main0_f then shares the compile with main0 alone
+    folded, fmeta = dmsh_fetch.fold(src or full, bindings, om_only_ok=BF_ALL or key in BF_WANT)   # also without side entry points: main0_f then shares the compile with main0 alone
     for unit, fetch in ([(folded, fmeta)] if folded else []) + ([(src or full, None)] if src or typed else []):
         names = ['_b'] + (['_bx'] if side else []) + (['_bf'] if fetch else [])
         groups = ([side] if side else []) + ([{'main0_f'}] if fetch else [])
@@ -848,6 +852,45 @@ def cross_msl(spv, msl):
     return subprocess.run([SPIRV_CROSS, *XC, spv, '--output', msl], capture_output=True, text=True)
 
 
+# Two game profile switches for Apple's M1 (game.tsv; shader_* keys are part of every shader's cache key). On the M1 Pro's compiler, a per-sample uniform branch (border_emu's dm_bs)
+# and the translator's NaN select on sample coordinates each keep a shader's samples from overlapping. Mario Kart World's cube prefilter (4744589bb8f9f7dd, 192 cube samples a pixel) took
+# 2.2 ms a chain as built and 0.67 ms with neither; with only one of them gone it was no faster (the branch kept: 2.1 ms) or slower (the select kept: 3.4 ms).
+#   shader_border_emu 0: no twin samplers. A sampler whose border colour Metal lacks keeps the nearest Metal colour; the host's "which Metal lacks" line names each one. Only for a game that
+#     never prints that line.
+#   shader_nan_coord fmax: the coordinate guard select(c, 0, isnan(c)) as fmax(c, -FLT_MAX) (see nan_coord_fmax)
+BORDER_EMU = GAME.get('shader_border_emu', '1') != '0'
+NAN_COORD_FMAX = GAME.get('shader_nan_coord', 'select') == 'fmax'
+#   shader_rog <key>[,<key>...]: those pixel shaders' read-write images get a raster order group (see rog_images)
+ROG_KEYS = {k.strip().lower() for k in GAME.get('shader_rog', '').split(',') if k.strip()}
+_ROG_DECL = re.compile(r'(texture\w*<[^>]*access::read_write>\s+\w+\s+\[\[(?:id|texture)\(\d+\))(\]\])')
+def rog_images(msl):
+    """Every read-write image of a pixel shader the profile lists (shader_rog) in raster order group 0: the accesses of fragments at one pixel then run in draw order inside a render
+    pass, so the host keeps the pass across the game's ORDER_FRAGMENTS barrier between such draws (nvn_mtl.m rog_pass). Only for shaders that read and write their images at their own
+    pixel, which the profile vouches for: Xenoblade Chronicles: Definitive Edition builds a per-pixel light list (a bit mask image) one light volume a draw, a barrier after each.
+    Returns the source and the number of images put in the group"""
+    n = [0]
+    def put(m): n[0] += 1; return m.group(1) + ', raster_order_group(0)' + m.group(2)
+    return _ROG_DECL.sub(put, msl), n[0]
+NAN_COORD = re.compile(r'select\((_\d+), (float[234])\(0\.0\), isnan\(\1\)\)')
+NAN_CUBE_TEX = re.compile(r'^\s*(?:texture|depth)cube(?:_array)?<[^>]*>\s+(\w+)\s*\[\[id\(', re.M)
+NAN_CUBE_USE = re.compile(r'spvDescriptorSet0\.(\w+)\.(?:sample|gather)\w*\([^,()]+, (?:(select\((_\d+), float[234]\(0\.0\), isnan\(\3\)\))|(_\d+)\b)')
+def nan_coord_fmax(msl):
+    """The translator's guard on float texture coordinates, select(c, 0, isnan(c)) (vendored Ryujinx Instructions.cs, its only Select of an IsNan, so nothing else matches), made cheap
+    for the M1 (shader_nan_coord fmax). Apple's max returns the operand that is not NaN, in fast math too, so fmax(c, -FLT_MAX) turns a NaN into -FLT_MAX instead of 0: the same texel
+    through clamp-to-edge, repeat and mirrored repeat (2D, 3D, array layers), the whole border colour instead of half of it through clamp-to-border. A cube direction keeps no guard (a
+    cube array keeps it on its layer): any operation on the direction, fmax, fmin, precise::fmax, per component or not, cost a cube-array prefilter (765844f5609bb11b) as much as the
+    select (64x64 pass 1.96 ms, 0.26 ms without), and fmax would not keep the guard's face anyway (a NaN axis becomes the negative one). An exact form costs as much as the select
+    (fmax(c, 0) + fmin(c, 0): 5.5 ms a chain on 4744589bb8f9f7dd)"""
+    body = re.search(r'struct spvDescriptorSetBuffer0\s*\{(.*?)\};', msl, re.S)
+    cubes = set(NAN_CUBE_TEX.findall(body.group(1))) if body else set()
+    inline, temps = set(), set()   # guards that are a cube sample's coordinate argument; temporaries a cube sample takes its coordinates from
+    for m in NAN_CUBE_USE.finditer(msl) if cubes else ():
+        if m.group(1) not in cubes: continue
+        if m.group(2): inline.add(m.start(2))
+        else: temps.add(m.group(4))
+    def cube(v, ty): return f'float4({v}.xyz, fmax({v}.w, -FLT_MAX))' if ty == 'float4' else v   # a cube array's coordinates end with the layer
+    tmp = {m.start(2) for m in re.finditer(r'(_\d+) = (select\((_\d+), float[234]\(0\.0\), isnan\(\3\)\))', msl) if m.group(1) in temps}
+    return NAN_COORD.sub(lambda m: cube(m.group(1), m.group(2)) if m.start() in inline or m.start() in tmp else f'fmax({m.group(1)}, {m.group(2)}(-FLT_MAX))', msl)
 def finish(key, w, j, c1):
     name, k = loc[key]
     msl = os.path.join(w, key + '.metal'); lib = os.path.join(out, key + '_b.metallib')
@@ -901,10 +944,13 @@ def finish(key, w, j, c1):
                  if not b['flags'] & 1 and b['cb_slot'] != abi.GMEM_MAP_CB_SLOT}   # BufferUsageFlags.Write (includes atomics)
     src = dmsh_wide.constant_reads(src, read_only, dmsh_chain.storage_constant_mode())
     src = dmsh_rewrite.tg_fence(src)   # warp-synchronous shared memory: the translator's dmsh_tg_fence() as a simdgroup-scope fence (see tg_fence)
-    src = dmsh_rewrite.border_emu(src)   # border colours Metal lacks (see border_emu)
+    if NAN_COORD_FMAX: src = nan_coord_fmax(src)   # the profile's switch (see nan_coord_fmax)
+    if BORDER_EMU: src = dmsh_rewrite.border_emu(src)   # border colours Metal lacks (see border_emu)
     if j['stage'] == 'ps': src = dmsh_rewrite.frag_z_snap(src)[0]   # gl_FragCoord.z against a depth of its own surface (see frag_z_snap)
     try: src = dmsh_rewrite.uniform_tests(src)   # a uniform word tested against constants read by a volatile load per test, so the front end folds no switch (see uniform_tests)
     except ValueError as e: return 'uniform tests rewrite failed', str(e)[:160], None
+    nrog = 0
+    if j['stage'] == 'ps' and key.lower() in ROG_KEYS: src, nrog = rog_images(src)   # the profile's raster order groups (see rog_images)
     blend0 = 0
     if j['stage'] == 'ps': src, blend0 = dmsh_rewrite.blend_zero(src)   # a zero blend weight makes 0 of a NaN colour, as NVIDIA's blender does; before the entry points that share main0's body (see blend_zero)
     open(msl, 'w').write(src)
@@ -989,7 +1035,7 @@ def finish(key, w, j, c1):
             **({'layer_out': True} if j['stage'] == 'vs' and dmsh_entry.layer_out(src) else {}),   # main0 writes the layer (see layer_out)
             **({'entry_discard': 'main0_discard'} if discard else {}),
             **({'entry_tf': 'main0_tf', 'tf_strides': [e['stride'] if e else 0 for e in j['tf']]} if j.get('tf') else {}),
-            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u', **{f'entry_u_{k}': True for k, v in dmsh_entry.typed_ops(fu).items() if v}} if fu else {}), **({'blend_zero': True} if blend0 else {}), **({'entries_lost': lost} if lost else {}),
+            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u', **{f'entry_u_{k}': True for k, v in dmsh_entry.typed_ops(fu).items() if v}} if fu else {}), **({'blend_zero': True} if blend0 else {}), **({'rog': True} if nrog else {}), **({'entries_lost': lost} if lost else {}),
             **({'first_store': [{'reg': next(b['reg'] for b in binds if b['msl_name'] == n), 'word': w, 'value': v} for n, w, v in first]} if first else {}),
             **({'tg_spill': spill} if spill else {}),
             **({'loop_sites': loop_sites} if j['stage'] == 'cs' and loop_sites else {}),
