@@ -134,6 +134,10 @@ To enroll a cut for any game's own module:
 - **Check:** `dm/tools/tests/test_exefs_patch.py` tests IPS/IPS32/pchtxt parsing, fail-closed validation, `code_words`, end-to-end `patch_nso.py` rewriting (mod `x18` rewritten, inline data preserved, `.data` writes and `adrp` shifted by `mod_layout`), and `build_ipa_from_nsp.py` option/fingerprint wiring.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (PR #3158, issue #2294).
 
+### Optional words chosen at launch
+
+`<module>.words.tsv` beside `<module>.patched.bin` lists 4-byte words a front end's choices turn on: `when`, offset, stock word, new word, note. `when` is `-` (always) or `NAME=value[,NAME=value]`, compared with the environment. `loader.c` `choose_words` writes them before the text is sealed; every row's stock word is checked first, and one that differs leaves the module as it was with a `[RED]` line. A packed app can so offer a picture shape or a render size as a setting (rows in its `launcher.json`) without a second, newly signed binary. `DM_PRESENT_SHAPE=auto` is resolved to `16x9` or `16x10` before the table is read. Check: `t_words`.
+
 ## Thread registers
 
 ### System register accesses through x18
