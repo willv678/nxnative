@@ -11,6 +11,10 @@
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
 #include "hle.h"
+#include "words.h"
+#if TARGET_OS_OSX
+#include <CoreGraphics/CoreGraphics.h>
+#endif
 #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 #if TARGET_OS_IPHONE
 #include <mach/mach.h>
@@ -1382,10 +1386,24 @@ static void map_image32(module_t *m, const char *dir) {
     LOG("%s (arm32): guest %#x +%#zx  tr %p +%#zx", m->name, gbase, imgsz, tr_base, tr_pad);
 }
 
+// <module>.words.tsv: optional words the environment chooses (words.h), written while the image is still a plain buffer. A table that does not fit is reported and none of it is used
+static void choose_words(const module_t *m, const char *dir, uint8_t *raw, size_t sz) {
+    char path[1024], err[160]; snprintf(path, sizeof path, "%s/%s.words.tsv", dir, m->name);
+    if (access(path, R_OK)) return;
+    size_t n; uint8_t *t = slurp(path, &n);
+    char *text = malloc(n + 1); if (!text) die("%s: out of memory", path);
+    memcpy(text, t, n); text[n] = 0; free(t);
+    int k = words_apply(raw, sz, text, err, sizeof err);
+    if (k < 0) LOG("[RED] %s: optional words not used: %s", m->name, err);
+    else LOG("%s: %d optional words written (%s.words.tsv)", m->name, k, m->name);
+    free(text);
+}
+
 static void map_image(module_t *m, const char *dir) {
     if (m->is_arm32) { map_image32(m, dir); return; }
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
     size_t sz; uint8_t *raw = slurp(path, &sz);
+    choose_words(m, dir, raw, sz);
     if (m->patch_off < 0) {
         // Patch area before the base: file = the first part of the image (text + ro + data) + patch area; bss and the key page are anonymous zero pages. The gap from the patch area's end to the base is left inaccessible (PROT_NONE)
         // With a back patch area (patch_nso.py TWO) the file ends with it, BACK_LEN bytes, copied to BACK_OFF in the image
@@ -1437,7 +1455,21 @@ static void init_rtld_manual_lookup(module_t *m) {
         *(void ***)(m->base + s->st_value) = &lookup;
 }
 
+// DM_PRESENT_SHAPE=auto: 16x10 when the main display is closer to that than to 16:9 (a MacBook's own screen), else 16x9. Resolved before the modules load: their optional words may follow it
+static void resolve_present_shape(void) {
+    const char *e = getenv("DM_PRESENT_SHAPE");
+    if (!e || strcmp(e, "auto")) return;
+    double w = 0, h = 0;
+#if TARGET_OS_OSX
+    CGRect r = CGDisplayBounds(CGMainDisplayID()); w = r.size.width; h = r.size.height;
+#endif
+    const char *shape = w > 0 && h > 0 && w / h < 1.69 ? "16x10" : "16x9";
+    setenv("DM_PRESENT_SHAPE", shape, 1);
+    LOG("picture shape %s for a main display of %.0fx%.0f (DM_PRESENT_SHAPE=auto)", shape, w, h);
+}
+
 void load_modules(const char *dir, const char **names, int n) {
+    resolve_present_shape();
     strlcpy(g_module_dir, dir, sizeof g_module_dir);
     // Map everything and parse the symbol tables first, then relocate all at once (cross-module symbols must all be in place first)
     // DM_BOOTPROF: breakdown of ① host loading (milliseconds), to set the upper bound for ③ pre-relocation / mmap
