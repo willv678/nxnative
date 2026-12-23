@@ -773,6 +773,9 @@ int main(int argc, char **argv) { @autoreleasepool {
             }
         }
         mtl_present_layer(4,3);present_shape(&sa,&sb);EXPECT("a sized layer gives its own shape",4*(int)sb,3*(int)sa);mtl_present_layer(0,0);
+        // DM_PRESENT_SHAPE: only <w>x<h> is a shape
+        EXPECT("DM_PRESENT_SHAPE=16x10",1,present_shape_env("16x10")==(16|10ull<<32));
+        {const char *bad[]={NULL,"","16","16x","0x10","16x0","16x10x","16:10","70000x1"};int n=0;for(int i=0;i<9;i++)n+=present_shape_env(bad[i])!=0;EXPECT("anything else is refused",0,n);}
         // The front end's layout and the mouse follow the same shape, not the crop's (front_picture_shape): a real present of the 5:4 crop
         tex_t st={.magic=MAGIC('T', 'E', 'X', 0), .serial =10002};st.d.width=TW;st.d.height=TH;st.d.depth=st.d.levels=1;st.d.format=NVN_FORMAT_RGBA8;st.d.target=NVN_TEXTURE_TARGET_2D;serial_put(st.serial,sw);
         win_t w3={.ntex=1};w3.tex[0]=(NVNtexture *)&st;set((NVNwindow *)&w3,crop54[0],crop54[1],crop54[2],crop54[3]);
