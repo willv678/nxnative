@@ -7535,7 +7535,7 @@ static void sp_store_wait(const tex_t *t) {
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); int nvn_sparse_dirty_info(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp, uint32_t out[5]); int nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n); int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n);
 static uint64_t g_up_cpu_count;   // CPU fallback uploads in pkg_upload_ (for DM_NVN_REUPLOADS=1 diagnostics)
 static int g_up_sparse_untracked;   // submit thread only: last sparse pkg_upload_ saw an untracked physical run
-// Texture packs (nvn_texpack.h). DM_NVN_TEXPACK=<file>: the first upload of a packaged 2D block-compressed texture whose level 0 is in the pack gives the pack's picture instead.
+// Texture packs (nvn_texpack.h). DM_NVN_TEXPACK=<file>: the first upload of a packaged 2D texture whose level 0 is in the pack gives the pack's picture instead.
 // A sampler's coordinates are normalized, so a larger picture fits; a texture the CPU writes again later is uploaded whole from its storage and leaves the pack's.
 // DM_NVN_TEXPACK_DUMP=<folder>: each such texture's level 0 bytes as <key>.bin, and a line in index.tsv, to make a pack from
 static nvn_texpack g_texpack; static const char *g_texpack_dump; static uint64_t g_texpack_used, g_texpack_bytes;
@@ -7550,9 +7550,9 @@ static id<MTLTexture> texpack_picture(const tex_t *t, id<MTLTexture> mt) {   // 
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, texpack_load);
     if ((!g_texpack.n && !g_texpack_dump) || !mt || !t->mem || t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 || (t->pool && nvn_sparse_pool(t->pool))
         || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return nil;
-    int bw = 0, bh = 0; if (!nvn_fmt_bpb(t->d.format, &bw, &bh) || bw < 4) return nil;
+    int bw = 0, bh = 0; if (!nvn_fmt_bpb(t->d.format, &bw, &bh)) return nil;
     int fits = nvn_texpack_fits(&g_texpack, t->d.width, t->d.height, (uint32_t)t->d.format, t->d.levels);
-    if (!fits && !g_texpack_dump) return nil;
+    if (!fits && (!g_texpack_dump || bw < 4)) return nil;   // a pack may replace uncompressed pictures too; the dump lists compressed ones only
     size_t n = t->d.levels > 1 ? (size_t)nvn_tex_level_offset(&t->d, 1) : (size_t)t->L.layer_size; if (!n || n > t->L.size) return nil;
     uint64_t key = nvn_texpack_key(t->mem, n);
     if (g_texpack_dump) {
@@ -7571,9 +7571,9 @@ static id<MTLTexture> texpack_picture(const tex_t *t, id<MTLTexture> mt) {   // 
     // The batch's own staging (up_alloc) is private to the GPU: the picture is copied into a buffer of its own, which the batch holds and retires (up_big_src does the same)
     id<MTLBuffer> stg = [g_dev newBufferWithBytes:g_texpack.base + e->off length:(NSUInteger)e->size options:MTLResourceStorageModeShared];
     if (!stg) { RED_ONCE(193, "texture pack: no %llu byte buffer; the game's own texture is used", (unsigned long long)e->size); defer_obj_release(r); return nil; }
-    up_begin(); size_t o = 0; res_add(stg); if (!g_up_keep) g_up_keep = [NSMutableArray array]; [g_up_keep addObject:stg];
+    up_begin(); size_t o = 0; const uint32_t bl = nvn_texpack_block(e->pixel_format); res_add(stg); if (!g_up_keep) g_up_keep = [NSMutableArray array]; [g_up_keep addObject:stg];
     for (uint32_t l = 0; l < e->levels; l++) {
-        uint32_t w = MAX(e->w >> l, 1u), h = MAX(e->h >> l, 1u); size_t row = (size_t)((w + 3) / 4) * 16, z = row * ((h + 3) / 4);
+        uint32_t w = MAX(e->w >> l, 1u), h = MAX(e->h >> l, 1u); size_t row = (size_t)((w + bl - 1) / bl) * 16, z = row * ((h + bl - 1) / bl);
         up_blit_add(stg, o, row, z, MTLSizeMake(w, h, 1), r, 0, l); o += z;
     }
     [g_up_texs addObject:r]; g_bp_up_bytes += e->size; if (!g_cb) up_flush();
@@ -36366,6 +36366,22 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
     return ps;
 }
 
+// DM_DLSS_SHARPEN=<0 to 1>: AMD's RCAS over what the temporal scaler wrote, for a game whose own passes do not sharpen it. The scaler writes a texture of its own (out_stage), and this
+// draw takes the place of the copy into the game's output, so what the game draws afterwards (its HUD) stays as it is. For outputs that hold display values of 0 to 1; 0 (default): none
+static float dlss_sharpen(void) { static float v = -1; if (v < 0) { const char *e = getenv("DM_DLSS_SHARPEN"); v = e ? strtof(e, NULL) : 0; v = v > 0 ? MIN(v, 1.f) : 0; if (v) MLOG("DM_DLSS_SHARPEN: %.2f", v); } return v; }
+static id<MTL4ArgumentTable> g_dlss_sharp_at;
+static id<MTLRenderPipelineState> dlss_sharp_pso(MTLPixelFormat pf) {
+    static id<MTLRenderPipelineState> ps[3]; static int failed; int k = pf == MTLPixelFormatRGBA8Unorm ? 0 : pf == MTLPixelFormatBGRA8Unorm ? 1 : pf == MTLPixelFormatRGB10A2Unorm ? 2 : -1;
+    if (k < 0) { static int once; if (!once++) MLOG("DM_DLSS_SHARPEN: not for an output of format %lu", (unsigned long)pf); return nil; }
+    if (failed || ps[k]) return failed ? nil : ps[k];
+    NSError *e = nil; id<MTLLibrary> lib = host_lib("copy", &e); MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 1; ad.maxBufferBindCount = 1;
+    if (!g_dlss_sharp_at) g_dlss_sharp_at = [g_dev newArgumentTableWithDescriptor:ad error:&e];
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs_rcas"]; pd.colorAttachments[0].pixelFormat = pf;
+    if (g_dlss_sharp_at && pd.vertexFunction && pd.fragmentFunction) ps[k] = dev_rps(pd, &e);
+    if (!ps[k]) { failed = 1; MLOG("[RED] DM_DLSS_SHARPEN: cannot create the pass: %s; the picture is not sharpened", e.localizedDescription.UTF8String); }
+    return ps[k];
+}
+
 // One scaler per network and input box, not one per network: a game with dynamic resolution renders into textures of a few sizes and steps between them every few
 // seconds, and each synchronous build stalls the replay about 80 ms (Xenoblade Chronicles DE, 0400FF500E34A001: 1280x720 to 960x540, 191 builds and 190 frames of
 // about 88 ms in 5 minutes of play). A kept scaler that becomes the network's current one again starts with a reset, as a new one does: its history is from another size.
@@ -36776,17 +36792,19 @@ static void dlss_eval(const p_dlss *c) {
         if (@available(macOS 27.0, iOS 27.0, *)) native_subout = 1;
     }
     int stage_out = 0;
+    id<MTLRenderPipelineState> sharp_ps = e && dlss_sharpen() > 0 && out.textureType == MTLTextureType2D && out.sampleCount == 1 ? dlss_sharp_pso(out.pixelFormat) : nil;
     if (e) {
         NSUInteger sow = e->sc.outputWidth, soh = e->sc.outputHeight;
         int dx = a.base[DLSS_OUTPUT][0], dy = a.base[DLSS_OUTPUT][1];
         int full = !dx && !dy && sow == out.width && soh == out.height;
-        if (!native_subout && !full) {
+        if (sharp_ps && !(dx >= 0 && dy >= 0 && (NSUInteger)dx + sow <= out.width && (NSUInteger)dy + soh <= out.height)) sharp_ps = nil;
+        if ((!native_subout && !full) || sharp_ps) {
             if (dx >= 0 && dy >= 0 && (NSUInteger)dx + sow <= out.width && (NSUInteger)dy + soh <= out.height &&
                 out.textureType == MTLTextureType2D && out.sampleCount == 1 && !mtl_fmt_block(out.pixelFormat)) {
                 if (!e->out_stage || e->out_stage.pixelFormat != out.pixelFormat || e->out_stage.width != sow || e->out_stage.height != soh) {
                     if (e->out_stage) defer_obj_release(e->out_stage);
                     MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat width:sow height:soh mipmapped:NO];
-                    od.storageMode = MTLStorageModePrivate; od.usage = e->sc.outputTextureUsage;
+                    od.storageMode = MTLStorageModePrivate; od.usage = e->sc.outputTextureUsage | (sharp_ps ? MTLTextureUsageShaderRead : 0);
                     e->out_stage = [g_dev newTextureWithDescriptor:od];
                     if (e->out_stage) { e->out_stage.label = @"DLSS staged output"; res_add(e->out_stage); res_commit(); }
                 }
@@ -36831,7 +36849,7 @@ static void dlss_eval(const p_dlss *c) {
     id<MTL4FXTemporalScaler> sc = e->sc;
     id<MTLTexture> sc_out = stage_out ? e->out_stage : out;
     MTLTextureUsage col_use = sc.colorTextureUsage | (keep_alpha ? MTLTextureUsageShaderRead : 0);
-    MTLTextureUsage out_use = (stage_out ? 0 : sc.outputTextureUsage) | (keep_alpha ? MTLTextureUsageRenderTarget : 0);
+    MTLTextureUsage out_use = (stage_out ? 0 : sc.outputTextureUsage) | (keep_alpha || sharp_ps ? MTLTextureUsageRenderTarget : 0);
     if ((col.usage & col_use) != col_use) col = tex_upgrade(c->tex[DLSS_COLOR], col, col_use, col.pixelFormat);
     if ((dep.usage & sc.depthTextureUsage) != sc.depthTextureUsage) dep = tex_upgrade(c->tex[DLSS_DEPTH], dep, sc.depthTextureUsage, dep.pixelFormat);
     if ((mot.usage & sc.motionTextureUsage) != sc.motionTextureUsage) mot = tex_upgrade(c->tex[DLSS_MOTION], mot, sc.motionTextureUsage, mot.pixelFormat);
@@ -36871,6 +36889,8 @@ static void dlss_eval(const p_dlss *c) {
             p[8] = sx + 0.5f; p[9] = sy + 0.5f; p[10] = sx + iw - 0.5f; p[11] = sy + ih - 0.5f;
         }
     }
+    id<MTLBuffer> sharp_pb = nil; size_t sharp_po = 0;
+    if (sharp_ps) { sharp_po = arena_alloc(16, &sharp_pb); float *p = (float *)((uint8_t *)sharp_pb.contents + sharp_po); p[0] = a.base[DLSS_OUTPUT][0]; p[1] = a.base[DLSS_OUTPUT][1]; p[2] = dlss_sharpen(); p[3] = 0; }
     int dlss_full = !a.base[DLSS_OUTPUT][0] && !a.base[DLSS_OUTPUT][1] && ow == out.width && oh == out.height;
     if (!dlss_full) ua_before_read(c->tex[DLSS_OUTPUT], out);
     fam_prepare_write(out, dlss_full);
@@ -36893,7 +36913,17 @@ static void dlss_eval(const p_dlss *c) {
         sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
         sc.reset = reset;
         [sc encodeToCommandBuffer:cb];
-        if (stage_out) {
+        if (sharp_ps) {
+            MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+            rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = dlss_full ? MTLLoadActionDontCare : MTLLoadActionLoad; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+            [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+            [en setArgumentTable:g_dlss_sharp_at atStages:MTLRenderStageFragment];
+            [g_dlss_sharp_at setTexture:sc_out.gpuResourceID atIndex:0]; [g_dlss_sharp_at setAddress:sharp_pb.gpuAddress + sharp_po atIndex:0];
+            [en setViewport:(MTLViewport){a.base[DLSS_OUTPUT][0], a.base[DLSS_OUTPUT][1], ow, oh, 0, 1}];
+            [en setScissorRect:(MTLScissorRect){(NSUInteger)a.base[DLSS_OUTPUT][0], (NSUInteger)a.base[DLSS_OUTPUT][1], ow, oh}];
+            [en setRenderPipelineState:sharp_ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; m4_end(en);
+        } else if (stage_out) {
             id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
             [ce copyFromTexture:sc_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)

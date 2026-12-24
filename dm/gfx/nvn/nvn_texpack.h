@@ -16,7 +16,7 @@ typedef struct { uint32_t magic, version, count, pad; } nvn_texpack_head;
 typedef struct {
     uint64_t key;
     uint32_t src_w, src_h, src_format, src_levels;   // the texture replaced: a hash is only worked out for one that fits an entry
-    uint32_t pixel_format, w, h, levels;             // MTLPixelFormat (a 16-byte 4x4 block format), and the size of level 0
+    uint32_t pixel_format, w, h, levels;             // MTLPixelFormat (a format of 16-byte blocks, nvn_texpack_block), and the size of level 0
     uint64_t off, size;
 } nvn_texpack_ent;
 _Static_assert(sizeof(nvn_texpack_ent) == 56, "texture pack entry");
@@ -30,8 +30,12 @@ static inline uint64_t nvn_texpack_key(const void *p, size_t n) {
     for (; i < n; i++) { h ^= s[i] * Q; h = (h << 11 | h >> 53) * P; }
     h ^= h >> 33; h *= Q; h ^= h >> 29; return h;
 }
-static inline uint64_t nvn_texpack_level_size(uint32_t w, uint32_t h, uint32_t level) {
-    uint32_t lw = w >> level ? w >> level : 1, lh = h >> level ? h >> level : 1; return (uint64_t)((lw + 3) / 4) * ((lh + 3) / 4) * 16;
+// Texels along a block's side: the square ASTC formats up to 6x6 (MTLPixelFormat, sRGB and LDR); 4 for the other 16-byte block formats (BC2, BC3, BC5, BC6H, BC7); 0: not one a pack may hold
+static inline uint32_t nvn_texpack_block(uint32_t f) {
+    switch (f) { case 188: case 206: return 5; case 190: case 208: return 6; case 186: case 204: case 132: case 133: case 134: case 135: case 142: case 143: case 150: case 151: case 152: case 153: return 4; } return 0;
+}
+static inline uint64_t nvn_texpack_level_size(uint32_t w, uint32_t h, uint32_t level, uint32_t block) {
+    uint32_t lw = w >> level ? w >> level : 1, lh = h >> level ? h >> level : 1; return (uint64_t)((lw + block - 1) / block) * ((lh + block - 1) / block) * 16;
 }
 // 0 = usable; otherwise what is wrong with the file (nothing of it is used then)
 static inline const char *nvn_texpack_check(const uint8_t *b, size_t len, nvn_texpack *o) {
@@ -40,9 +44,10 @@ static inline const char *nvn_texpack_check(const uint8_t *b, size_t len, nvn_te
     if (h.count > (len - sizeof h) / sizeof(nvn_texpack_ent)) return "cut short";
     const nvn_texpack_ent *e = (const nvn_texpack_ent *)(b + sizeof h);
     for (uint32_t i = 0; i < h.count; i++) {
+        uint32_t bl = nvn_texpack_block(e[i].pixel_format); if (!bl) return "a picture of an unknown format";
         uint64_t need = 0; if (!e[i].w || !e[i].h || e[i].w > 16384 || e[i].h > 16384 || !e[i].levels || e[i].levels > 15) return "a picture with no valid size";
         if ((e[i].w > e[i].h ? e[i].w : e[i].h) >> (e[i].levels - 1) == 0) return "a picture with too many levels";
-        for (uint32_t l = 0; l < e[i].levels; l++) need += nvn_texpack_level_size(e[i].w, e[i].h, l);
+        for (uint32_t l = 0; l < e[i].levels; l++) need += nvn_texpack_level_size(e[i].w, e[i].h, l, bl);
         if (need != e[i].size || e[i].off > len || e[i].size > len - e[i].off) return "a picture outside the file";
         if (i && e[i].key <= e[i - 1].key) return "keys out of order";
     }

@@ -22,6 +22,10 @@ int main(void) {
     e[1].key = 100; T(nvn_texpack_check(b, n, &p) != NULL, "a key twice"); e[1].key = 110;
     e[1].off = ~0ull - 8; T(nvn_texpack_check(b, n, &p) != NULL, "offset past the end"); build(b, 3, 100);
     e[2].levels = 5; T(nvn_texpack_check(b, n, &p) != NULL, "a level below 1x1"); build(b, 3, 100);
+    T(nvn_texpack_block(204) == 4 && nvn_texpack_block(206) == 5 && nvn_texpack_block(208) == 6 && nvn_texpack_block(190) == 6 && nvn_texpack_block(152) == 4 && !nvn_texpack_block(70), "texels along a block");
+    T(nvn_texpack_level_size(2048, 1024, 0, 6) == 342 * 171 * 16 && nvn_texpack_level_size(2048, 1024, 11, 6) == 16, "6x6 levels");
+    e[1].pixel_format = 208; T(!nvn_texpack_check(b, n, &p), "8x8 of 6x6 blocks: 4 + 1 + 1 + 1 too"); e[1].pixel_format = 70; T(nvn_texpack_check(b, n, &p) != NULL, "an uncompressed picture"); build(b, 3, 100);
+    e[1].off = e[0].off; T(!nvn_texpack_check(b, n, &p), "two textures share a picture"); build(b, 3, 100);
     e[0].w = 0; T(nvn_texpack_check(b, n, &p) != NULL, "no width"); build(b, 3, 100);
     b[4] = 9; T(nvn_texpack_check(b, n, &p) != NULL, "another version"); build(b, 3, 100); b[0] = 0; T(nvn_texpack_check(b, n, &p) != NULL, "not a pack");
     n = build(b, 0, 0); T(!nvn_texpack_check(b, n, &p) && !nvn_texpack_find(&p, 5), "an empty pack");
