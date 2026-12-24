@@ -97,8 +97,8 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 
 - **Symptom:** `[RED] memory pool … created at retry N`.
 - **Cause:** a memory pool created while the game maps and unmaps a large region was sometimes refused once by `newBufferWithBytesNoCopy`, then accepted.
-- **Fix:** `mtl_pool_add` retries up to 12 times with a short back-off and prints the red line; on a final failure it logs the VM regions around the pool.
-- **Found on:** [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md) (its 4 GB region).
+- **Fix:** `mtl_pool_add` retries up to 12 times with a short back-off and prints the red line; on a final failure it logs the VM regions around the pool. A chunk of a large pool (`big_new`), made during a draw's lookup, gets four tries over 15 ms; still refused, that draw is skipped (`[RED] vertex stream … is in no memory pool`) and the next lookup asks again.
+- **Found on:** [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md) (its 4 GB region); [Xenoblade Chronicles: Definitive Edition](../../dm/games/0400FF500E34A001/README.md) (a chunk, while a browser took half the GPU).
 
 ### Virtual memory pools mapped onto one physical pool
 
