@@ -2584,6 +2584,13 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, 
 // The Legend of Zelda: Breath of the Wild keeps about 1760 memory pools alive and every buffer binding of every draw looks one up; the old full scan took about 4% of the submit thread's samples (mtl_gpu_addr 222 / 6 s). Adding / removing pools invalidates the index, which is re-sorted when next used. Caller holds g_mu
 static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end, int reach) {   // caller holds g_mu: a new entry for [lo, end) of the pool, looked up for addresses in [lo, hi)
     id<MTLBuffer> buf = pool_buf(lo, end);
+    // Refused for a moment under memory pressure, as in pool_buf_made: Xenoblade Chronicles DE lost the draws of one frame this way. Only a few short tries: this is a lookup of a draw, and
+    // unlike a whole pool a chunk that stays refused is asked for again by the next lookup
+    for (int t = 0; !buf && t < 4; t++) {
+        usleep(1000u << t);
+        buf = pool_buf(lo, end);
+        if (buf) MLOG("[RED] memory pool %p: the zero-copy buffer over %#lx..%#lx was refused, created at retry %d", b->mem, (unsigned long)lo, (unsigned long)end, t + 1);
+    }
     if (!buf) { MLOG("[RED] memory pool %p: the zero-copy buffer over %#lx..%#lx was refused", b->mem, (unsigned long)lo, (unsigned long)end); return -1; }
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
