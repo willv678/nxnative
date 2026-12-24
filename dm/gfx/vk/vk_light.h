@@ -8,7 +8,7 @@
 // the finished scene. The point does not depend on how many draws the frame has.
 #define LIGHT_MAP 4096
 #define LIGHT_CASC 2   // two maps: the near one covers the play area finely, the far one the rest
-static struct { int on; float shadow, ao, radius, split, reach, soft, half, off, blob, dbg; } g_li = {.on = -1};
+static struct { int on; float shadow, ao, radius, split, reach, soft, half, sun, off, blob, dbg; } g_li = {.on = -1};
 static struct {
     int open, lit, have_light, mapped; uint64_t frame;   // open: the world is being drawn; mapped: the shadow maps hold this frame's casters so far
     float proj[16], sun[3], rows[LIGHT_CASC][16], size[LIGHT_CASC], span[LIGHT_CASC]; MTLViewport vp;   // size, span: a map's width and depth in the game's units
@@ -17,7 +17,7 @@ static struct {
 static void light_params(void) {   // read again now and then: DM_CTL's `env` line changes them while the game runs
     const char *e = getenv("DM_VK_LIGHT"); if (!e) e = "";
     struct { const char *k; float *v, d; } o[] = {{"shadow=", &g_li.shadow, 0.55f}, {"ao=", &g_li.ao, 1}, {"radius=", &g_li.radius, 40}, {"split=", &g_li.split, 1300}, {"reach=", &g_li.reach, 4500},
-                                                  {"soft=", &g_li.soft, 1}, {"half=", &g_li.half, -1}, {"off=", &g_li.off, 0}, {"blob=", &g_li.blob, 0}, {"dbg=", &g_li.dbg, 0}};
+                                                  {"soft=", &g_li.soft, 1}, {"half=", &g_li.half, -1}, {"sun=", &g_li.sun, 0.16f}, {"off=", &g_li.off, 0}, {"blob=", &g_li.blob, 0}, {"dbg=", &g_li.dbg, 0}};
     for (size_t i = 0; i < sizeof o / sizeof *o; i++) { const char *p = strstr(e, o[i].k); *o[i].v = p ? strtof(p + strlen(o[i].k), NULL) : o[i].d; }
 }
 static int light_on(void) {
@@ -26,7 +26,7 @@ static int light_on(void) {
 }
 static const char light_msl[] =
 "#include <metal_stdlib>\nusing namespace metal;\n"
-"struct U { float4 p[4]; float4 s[8]; float4 vp; float4 zr; float4 sun; float4 k; float4 k2; float4 c; };\n"   // p: projection rows; s: the rows of the sun's two maps; zr: viewport depth range, target size; k: shadow, corner shading, its radius, softness; k2: mask scale, -, -, dbg; c: the maps' widths and depths
+"struct U { float4 p[4]; float4 s[8]; float4 vp; float4 zr; float4 sun; float4 k; float4 k2; float4 c; };\n"   // p: projection rows; s: the rows of the sun's two maps; zr: viewport depth range, target size; k: shadow, corner shading, its radius, softness; k2: mask scale, sunlight added, -, dbg; c: the maps' widths and depths
 "struct VO { float4 pos [[position]]; };\n"
 "vertex VO li_vs(uint i [[vertex_id]]) { VO o; o.pos = float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); return o; }\n"
 "static float3 view_at(float2 px, float d, constant U &u) {\n"
@@ -46,8 +46,8 @@ static const char light_msl[] =
 "    float gap = bn > 0 ? (c.z - bs / bn) * u.c[m + 2] : 0; float r = max(clamp(gap * 0.07, 0.6, 14.0) * u.k.w, tx * 1.2) / u.c[m];\n"
 "    float sum = 0; for (int i = 0; i < 10; i++) { float f = sqrt((i + rot) / 10), t = i * 2.399963 + rot * 6.283185; sum += sm.sample_compare(cs, c.xy + float2(cos(t), sin(t)) * f * r, m, c.z); }\n"
 "    return m == 1 ? mix(1.0, sum / 10, in_) : sum / 10;\n  }\n  return 1;\n}\n"
-"fragment float2 li_mask(VO in [[stage_in]], depth2d<float> dt [[texture(0)]], depth2d_array<float> sm [[texture(1)]], constant U &u [[buffer(0)]]) {\n"
-"  int2 mp = int2(in.pos.xy), ip = int2(in.pos.xy * u.k2.x); float d = dt.read(uint2(ip)); if (abs(d - u.zr.x) < 1e-6) return float2(1);\n"
+"fragment float4 li_mask(VO in [[stage_in]], depth2d<float> dt [[texture(0)]], depth2d_array<float> sm [[texture(1)]], constant U &u [[buffer(0)]]) {\n"
+"  int2 mp = int2(in.pos.xy), ip = int2(in.pos.xy * u.k2.x); float d = dt.read(uint2(ip)); if (abs(d - u.zr.x) < 1e-6) return float4(1, 1, 0, 0);\n"
 "  float3 P = view_at(float2(ip) + 0.5, d, u);\n"
 "  float3 l = P - at(dt, ip - int2(1, 0), u), r = at(dt, ip + int2(1, 0), u) - P, a = P - at(dt, ip - int2(0, 1), u), b = at(dt, ip + int2(0, 1), u) - P;\n"
 "  float3 dx = abs(l.z) < abs(r.z) ? l : r, dy = abs(a.z) < abs(b.z) ? a : b; float3 N = normalize(cross(dy, dx)); if (dot(N, P) > 0) N = -N;\n"
@@ -59,14 +59,14 @@ static const char light_msl[] =
 "  }\n"
 "  ao = saturate(1 - u.k.y * 2.2 * ao / NS); float sh = 1, nl = dot(N, u.sun.xyz);\n"
 "  if (u.sun.w > 0 && nl > 0.02) sh = mix(1.0, sun_at(sm, P, N, saturate(nl), rot, u), smoothstep(0.02, 0.30, nl));\n"   // a face turned from the sun is dark by the game's own shading
-"  return float2(ao, sh);\n}\n"
+"  return float4(ao, sh, u.sun.w > 0 ? sh * smoothstep(0.05, 0.75, nl) : 0.0, 0);\n}\n"
 "fragment float4 li_apply(VO in [[stage_in]], depth2d<float> dt [[texture(0)]], texture2d<float> m [[texture(1)]], constant U &u [[buffer(0)]]) {\n"
-"  int2 ip = int2(in.pos.xy); float z0 = view_at(in.pos.xy, dt.read(uint2(ip)), u).z; float2 s = 0; float w = 0;\n"
+"  int2 ip = int2(in.pos.xy); float z0 = view_at(in.pos.xy, dt.read(uint2(ip)), u).z; float3 s = 0; float w = 0;\n"
 "  int k = int(u.k2.x); int2 mp = ip / k, lo = int2(u.vp.xy) / k, hi = int2(u.vp.xy + u.vp.zw) / k - 1;\n"
 "  for (int y = -2; y < 2; y++) for (int x = -2; x < 2; x++) { int2 q = clamp(mp + int2(x, y), lo, hi); float z = view_at(float2(q * k + k / 2) + 0.5, dt.read(uint2(q * k + k / 2)), u).z;\n"
-"    float g = max(1e-4, 1 - abs(z - z0) / (0.02 * abs(z0))); s += m.read(uint2(q)).xy * g; w += g; }\n"
+"    float g = max(1e-4, 1 - abs(z - z0) / (0.02 * abs(z0))); s += m.read(uint2(q)).xyz * g; w += g; }\n"
 "  s /= w; if (u.k2.w > 0) return u.k2.w > 1.5 ? float4(s.yyy, 1) : float4(s.xxx, 1); float3 sh = mix(float3(1 - u.k.x) * float3(0.92, 0.98, 1.12), float3(1), s.y); float3 ao = mix(float3(0.30, 0.27, 0.27), float3(1), s.x);\n"
-"  return float4(sh * ao, 1);\n}\n";
+"  return float4(0.5 * sh * ao * (1 + u.k2.y * s.z * float3(1.0, 0.86, 0.55)), 1);\n}\n";
 typedef struct { float p[16], s[32], vp[4], zr[4], sun[4], k[4], k2[4], c[4]; } light_u;
 static id<MTLLibrary> light_lib(void) {
     static id<MTLLibrary> lib; static int tried; NSError *err = nil;
@@ -76,7 +76,8 @@ static id<MTLLibrary> light_lib(void) {
 static id<MTLRenderPipelineState> light_pso(NSString *fn, MTLPixelFormat f, int mul) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new]; NSError *err = nil; id<MTLLibrary> lib = light_lib(); if (!lib) return nil;
     d.vertexFunction = [lib newFunctionWithName:@"li_vs"]; d.fragmentFunction = [lib newFunctionWithName:fn]; MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0]; c.pixelFormat = f;
-    if (mul) { c.blendingEnabled = YES; c.sourceRGBBlendFactor = MTLBlendFactorZero; c.destinationRGBBlendFactor = MTLBlendFactorSourceColor; c.sourceAlphaBlendFactor = MTLBlendFactorZero; c.destinationAlphaBlendFactor = MTLBlendFactorOne; }
+    // mul: colour = 2 x this x colour: the factor is written halved, so it can brighten too
+    if (mul) { c.blendingEnabled = YES; c.sourceRGBBlendFactor = MTLBlendFactorDestinationColor; c.destinationRGBBlendFactor = MTLBlendFactorSourceColor; c.sourceAlphaBlendFactor = MTLBlendFactorZero; c.destinationAlphaBlendFactor = MTLBlendFactorOne; }
     id<MTLRenderPipelineState> p = [g_dev newRenderPipelineStateWithDescriptor:d error:&err]; if (!p) LOG("[vk] [RED] light: %s: %s", fn.UTF8String, err.localizedDescription.UTF8String);
     return p;
 }
@@ -203,15 +204,15 @@ static void light_cast(rs_t *s, VkCommandBuffer cb, const chdr *stop) {
 static void light_apply(rs_t *s, const c_brp *next) {   // before a render pass begins
     if (!g_lf.open || g_lf.lit || g_lf.frame != g_frames || next->rp->depth >= 0) return;
     g_lf.lit = 1; end_blit(s); end_comp(s);
-    static id<MTLRenderPipelineState> pm, pa, pd; if (!pm) { pd = light_pso(@"li_apply", g_lf.color.pixelFormat, 0); pm = light_pso(@"li_mask", MTLPixelFormatRG8Unorm, 0); pa = light_pso(@"li_apply", g_lf.color.pixelFormat, 1); } if (!pm || !pa) return;
+    static id<MTLRenderPipelineState> pm, pa, pd; if (!pm) { pd = light_pso(@"li_apply", g_lf.color.pixelFormat, 0); pm = light_pso(@"li_mask", MTLPixelFormatRGBA8Unorm, 0); pa = light_pso(@"li_apply", g_lf.color.pixelFormat, 1); } if (!pm || !pa) return;
     NSUInteger w = g_lf.color.width, h = g_lf.color.height, k1 = g_li.half > 0 || (g_li.half < 0 && g_lf.vp.height > 1500) ? 2 : 1, mw = w / k1, mh = h / k1;   // above 1440p the mask is worked out at half size
     if (!g_lf.mask || g_lf.mask.width != mw || g_lf.mask.height != mh) {
-        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm width:mw height:mh mipmapped:NO];
+        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:mw height:mh mipmapped:NO];
         t.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; t.storageMode = MTLStorageModePrivate; g_lf.mask = [g_dev newTextureWithDescriptor:t]; if (!g_lf.mask) return;
     }
     light_u u; memcpy(u.p, g_lf.proj, 64); memcpy(u.s, g_lf.rows, sizeof u.s);
     float vp[4] = {g_lf.vp.originX, g_lf.vp.originY, g_lf.vp.width, g_lf.vp.height}, zr[4] = {g_lf.vp.znear, g_lf.vp.zfar, w, h}, sun[4] = {g_lf.sun[0], g_lf.sun[1], g_lf.sun[2], g_lf.mapped && g_li.shadow > 0},
-          k[4] = {g_li.shadow, g_li.ao, g_li.radius, g_li.soft}, k2[4] = {k1, 0, 0, g_li.dbg}, cw[4] = {g_lf.size[0], g_lf.size[1], g_lf.span[0], g_lf.span[1]};
+          k[4] = {g_li.shadow, g_li.ao, g_li.radius, g_li.soft}, k2[4] = {k1, g_li.sun, 0, g_li.dbg}, cw[4] = {g_lf.size[0], g_lf.size[1], g_lf.span[0], g_lf.span[1]};
     memcpy(u.vp, vp, 16); memcpy(u.zr, zr, 16); memcpy(u.sun, sun, 16); memcpy(u.k, k, 16); memcpy(u.k2, k2, 16); memcpy(u.c, cw, 16);
     for (int i = 0; i < 2; i++) {
         MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor]; d.colorAttachments[0].texture = i ? g_lf.color : g_lf.mask;
