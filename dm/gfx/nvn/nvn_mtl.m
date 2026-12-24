@@ -52,6 +52,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_present_history.h"
 #include "nvn_timestamp.h"
 #include "nvn_pso_ds.h"
+#include "nvn_texpack.h"
 #include "msl_image.h"
 #include "../../host/programs_tsv.h"
 #include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree, one for every game (beside this file, tools/dmsh_chain.py --header)
@@ -6863,7 +6864,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static _Atomic int g_red_once[207];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static _Atomic int g_red_once[208];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!atomic_fetch_add_explicit(&g_red_once[k], 1, memory_order_relaxed)) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -8201,6 +8202,50 @@ static void sp_store_wait(const tex_t *t) {
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); int nvn_sparse_dirty_info(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp, uint32_t out[5]); int nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n); int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n);
 static uint64_t g_up_cpu_count;   // CPU fallback uploads in pkg_upload_ (for DM_NVN_REUPLOADS=1 diagnostics)
 static int g_up_sparse_untracked;   // submit thread only: last sparse pkg_upload_ saw an untracked physical run
+// Texture packs (nvn_texpack.h). DM_NVN_TEXPACK=<file>: the first upload of a packaged 2D block-compressed texture whose level 0 is in the pack gives the pack's picture instead.
+// A sampler's coordinates are normalized, so a larger picture fits; a texture the CPU writes again later is uploaded whole from its storage and leaves the pack's.
+// DM_NVN_TEXPACK_DUMP=<folder>: each such texture's level 0 bytes as <key>.bin, and a line in index.tsv, to make a pack from
+static nvn_texpack g_texpack; static const char *g_texpack_dump; static uint64_t g_texpack_used, g_texpack_bytes;
+static void texpack_load(void) {
+    const char *f = getenv("DM_NVN_TEXPACK"); g_texpack_dump = getenv("DM_NVN_TEXPACK_DUMP"); if (g_texpack_dump && !*g_texpack_dump) g_texpack_dump = NULL;
+    if (!f || !*f) return;
+    const char *bad = nvn_texpack_open(f, &g_texpack);
+    if (bad) MLOG("[RED] texture pack %s: %s; the game's own textures are used", f, bad); else MLOG("texture pack: %u pictures (%s)", g_texpack.n, f);
+}
+static id<MTLTexture> texpack_picture(const tex_t *t, id<MTLTexture> mt) {   // mt: the texture just uploaded; nil = the pack has nothing for it
+    static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, texpack_load);
+    if ((!g_texpack.n && !g_texpack_dump) || !mt || !t->mem || t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 || (t->pool && nvn_sparse_pool(t->pool))
+        || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return nil;
+    int bw = 0, bh = 0; if (!nvn_fmt_bpb(t->d.format, &bw, &bh) || bw < 4) return nil;
+    int fits = nvn_texpack_fits(&g_texpack, t->d.width, t->d.height, (uint32_t)t->d.format, t->d.levels);
+    if (!fits && !g_texpack_dump) return nil;
+    size_t n = t->d.levels > 1 ? (size_t)nvn_tex_level_offset(&t->d, 1) : (size_t)t->L.layer_size; if (!n || n > t->L.size) return nil;
+    uint64_t key = nvn_texpack_key(t->mem, n);
+    if (g_texpack_dump) {
+        char p[1024]; snprintf(p, sizeof p, "%s/%016llx.bin", g_texpack_dump, (unsigned long long)key); int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            ssize_t w = write(fd, t->mem, n); close(fd); if (w != (ssize_t)n) unlink(p);
+            else { snprintf(p, sizeof p, "%s/index.tsv", g_texpack_dump); FILE *f = fopen(p, "a"); if (f) { unsigned th, td; nvn_tex_level_tiles(&t->d, 0, &th, &td);
+                fprintf(f, "%016llx\t%u\t%u\t%#x\t%u\t%zu\t%u\t%u\t%lu\t%llu\n", (unsigned long long)key, t->d.width, t->d.height, t->d.format, t->d.levels, n, th, t->d.gob_order, (unsigned long)mt.pixelFormat, (unsigned long long)t->serial); fclose(f); } }
+        }
+    }
+    const nvn_texpack_ent *e = fits ? nvn_texpack_find(&g_texpack, key) : NULL; if (!e || e->src_w != t->d.width || e->src_h != t->d.height || e->src_format != (uint32_t)t->d.format) return nil;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)e->pixel_format width:e->w height:e->h mipmapped:NO];
+    d.mipmapLevelCount = e->levels; d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead; d.swizzle = mt.swizzle;
+    id<MTLTexture> r = [g_dev newTextureWithDescriptor:d]; if (!r) { RED_ONCE(207, "texture pack: no %ux%u texture of Metal format %u; the game's own is used", e->w, e->h, e->pixel_format); return nil; }
+    r.label = [NSString stringWithFormat:@"pack %016llx", (unsigned long long)key]; res_add(r); tex_meta_set(r, t, TEX_META_PACKAGED, 0);
+    // The batch's own staging (up_alloc) is private to the GPU: the picture is copied into a buffer of its own, which the batch holds and retires (up_big_src does the same)
+    id<MTLBuffer> stg = [g_dev newBufferWithBytes:g_texpack.base + e->off length:(NSUInteger)e->size options:MTLResourceStorageModeShared];
+    if (!stg) { RED_ONCE(207, "texture pack: no %llu byte buffer; the game's own texture is used", (unsigned long long)e->size); defer_obj_release(r); return nil; }
+    up_begin(); size_t o = 0; res_add(stg); if (!g_up_keep) g_up_keep = [NSMutableArray array]; [g_up_keep addObject:stg];
+    for (uint32_t l = 0; l < e->levels; l++) {
+        uint32_t w = MAX(e->w >> l, 1u), h = MAX(e->h >> l, 1u); size_t row = (size_t)((w + 3) / 4) * 16, z = row * ((h + 3) / 4);
+        up_blit_add(stg, o, row, z, MTLSizeMake(w, h, 1), r, 0, l); o += z;
+    }
+    [g_up_texs addObject:r]; g_bp_up_bytes += e->size; if (!g_cb) up_flush();
+    g_texpack_used++; g_texpack_bytes += e->size; if (g_texpack_used <= 4 || g_texpack_used % 100 == 0) MLOG("texture pack: %llu pictures in use so far, %llu MB (ser=%llu %ux%u drawn from %ux%u)", (unsigned long long)g_texpack_used, (unsigned long long)(g_texpack_bytes >> 20), (unsigned long long)t->serial, t->d.width, t->d.height, e->w, e->h);
+    return r;
+}
 // reuse: a texture of the same description, idle on the GPU, to upload into instead of a new one; keep: usage the texture it replaces was upgraded to (tex_upgrade), which the new one
 // is made with: a texture drawn into and re-uploaded (a CPU write into one the game renders into) was made without render-target use again and upgraded at its next attachment, a
 // second texture and a copy of every level for each re-upload, and its spare (of other usage) was never reused
@@ -8211,6 +8256,7 @@ static id<MTLTexture> pkg_upload(const tex_t *t, uint64_t *stamp, id<MTLTexture>
     if (taken) *taken = 0;
     b2b_before_texture_upload(t);
     id<MTLTexture> r = pkg_upload_(t, stamp, reuse, keep, prev, span, since, taken);
+    if (r && stamp && !reuse && !prev && !keep) { id<MTLTexture> p = texpack_picture(t, r); if (p) { defer_obj_release(r); r = p; } }
     clock_gettime(CLOCK_MONOTONIC, &b); uint64_t d_ = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + b.tv_nsec - a.tv_nsec);
     atomic_fetch_add(&g_upload_ns, d_); g_up_total_ns += d_;
     return r;

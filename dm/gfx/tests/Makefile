@@ -294,6 +294,8 @@ t_ft_hash: t_ft_hash.c ../nvn/nvn_ft_hash.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_ft_hash.c
 t_aniso: t_aniso.c ../nvn/nvn_aniso.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_aniso.c
+t_texpack: t_texpack.c ../nvn/nvn_texpack.h
+	clang -O1 -Wall -Wextra -Werror -Wno-misleading-indentation -o $@ t_texpack.c
 t_aniso_replay: $(OBJ_DIR)/t/t_aniso_replay.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_aniso_replay
