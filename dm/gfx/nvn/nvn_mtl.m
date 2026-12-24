@@ -7541,7 +7541,8 @@ static int g_up_sparse_untracked;   // submit thread only: last sparse pkg_uploa
 static nvn_texpack g_texpack; static const char *g_texpack_dump; static uint64_t g_texpack_used, g_texpack_bytes;
 static void texpack_load(void) {
     const char *f = getenv("DM_NVN_TEXPACK"); g_texpack_dump = getenv("DM_NVN_TEXPACK_DUMP"); if (g_texpack_dump && !*g_texpack_dump) g_texpack_dump = NULL;
-    if (!f || !*f) return;
+    if (!f || !*f || !strcmp(f, "0")) return;
+    char p[1024]; if (!strchr(f, '/')) { const char *m = getenv("DM_NVN_SHMAP"), *e = m ? strrchr(m, '/') : NULL; if (e) { snprintf(p, sizeof p, "%.*s/%s", (int)(e - m), m, f); f = p; } }   // a bare name: beside the app's shader map
     const char *bad = nvn_texpack_open(f, &g_texpack);
     if (bad) MLOG("[RED] texture pack %s: %s; the game's own textures are used", f, bad); else MLOG("texture pack: %u pictures (%s)", g_texpack.n, f);
 }
