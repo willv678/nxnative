@@ -433,6 +433,40 @@ void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path) {
     while (done < n) { size_t k = n - done < sizeof buf ? (size_t)(n - done) : sizeof buf; if (!rd(a + done, buf, k)) break; fwrite(buf, 1, k, f); done += k; }
     fclose(f); LOG("DM_CTL: memdump %#llx: %llu of %llu bytes → %s", (unsigned long long)a, (unsigned long long)done, (unsigned long long)n, path);
 }
+// "track <seconds> <path> <place>..": samples up to 8 places in guest memory every millisecond on a thread of its own, so a held key does not stop it, and writes a line (seconds, then
+// four floats and their bits per place) when the first place changed: name a frame counter first for one line per game frame. A place is <main offset>[>offset]..: each > reads the
+// pointer there and adds the offset ("104e818>10>a0"). The chain is followed anew at each sample, so an object that is replaced is followed too
+typedef struct { double secs; char path[512]; int n; struct { uint64_t off[6]; int k; } place[8]; } track_job;
+static void *track_main(void *arg) {
+    track_job *j = arg; uint64_t base = 0; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) base = (uint64_t)(uintptr_t)g_mod[i].base;
+    FILE *f = base ? fopen(j->path, "w") : NULL; if (!f) { LOG("[RED] DM_CTL: track: cannot open %s", j->path); free(j); return NULL; }
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); uint32_t last = 0; int lines = 0;
+    for (;;) {
+        double t = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9; if (t > j->secs) break;
+        uint32_t w[8][4] = {{0}};
+        for (int p = 0; p < j->n; p++) {
+            uint64_t a = base + j->place[p].off[0]; int ok = 1;
+            for (int i = 1; ok && i < j->place[p].k; i++) { uint64_t q = 0; ok = rd(a, &q, sizeof q) && q; a = q + j->place[p].off[i]; }
+            if (ok) rd(a, w[p], sizeof w[p]);
+        }
+        if (!lines || w[0][0] != last) {
+            last = w[0][0]; lines++; fprintf(f, "%.4f", t);
+            for (int p = 0; p < j->n; p++) { float v[4]; memcpy(v, w[p], sizeof v); fprintf(f, "\t%g %g %g %g %08x %08x %08x %08x", v[0], v[1], v[2], v[3], w[p][0], w[p][1], w[p][2], w[p][3]); }
+            fputc('\n', f);
+        }
+        usleep(1000);
+    }
+    fclose(f); LOG("DM_CTL: track: %d lines → %s", lines, j->path); free(j); return NULL;
+}
+void dm_ctl_track(char *line) {
+    track_job *j = calloc(1, sizeof *j); char *save = NULL, *s = strtok_r(line, " ", &save), *p = strtok_r(NULL, " ", &save);
+    if (!j || !s || !p) { LOG("[RED] DM_CTL: track wants <seconds> <path> <place>.."); free(j); return; }
+    j->secs = atof(s); snprintf(j->path, sizeof j->path, "%s", p);
+    for (char *e; j->n < 8 && (e = strtok_r(NULL, " ", &save)); j->n++)
+        for (; *e && j->place[j->n].k < 6;) { j->place[j->n].off[j->place[j->n].k++] = strtoull(e, &e, 16); if (*e != '>') break; e++; }
+    pthread_t th; if (!j->n || pthread_create(&th, NULL, track_main, j)) { LOG("[RED] DM_CTL: track: no place given, or no thread"); free(j); return; }
+    pthread_detach(th);
+}
 // "cvari <main offset> <value>": the same for an int console variable
 void dm_ctl_cvar_i32(uint64_t off, int32_t v) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
