@@ -165,13 +165,14 @@ static void light_cast_ops(rs_t *q, VkCommandBuffer cb, const chdr *stop, int *d
                     if (!p->pd || p->sh_bad) break;
                     MTLRenderPipelineDescriptor *d = [p->pd copy]; NSError *err = nil; for (int i = 0; i < 8; i++) d.colorAttachments[i] = nil;
                     d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; d.stencilAttachmentPixelFormat = MTLPixelFormatInvalid; d.rasterSampleCount = 1; d.alphaToCoverageEnabled = NO;
+                    if (!p->cuts) d.fragmentFunction = nil;   // a solid shape: its colour shader would run for every texel of the map for nothing
                     p->pso_sh = [g_dev newRenderPipelineStateWithDescriptor:d error:&err];
                     if (!p->pso_sh) { p->sh_bad = 1; LOG("[vk] [RED] light: no shadow pipeline for %s: %s", p->keys, err.localizedDescription.UTF8String); break; }
                 }
                 float keep_m[16]; memcpy(keep_m, q->pc[ST_VERT] + 48, 64);
                 if (!light_same_view(keep_m)) break;
                 [q->re setRenderPipelineState:p->pso_sh]; memcpy(q->pc[ST_VERT] + 48, g_lf.rows[casc], 64);
-                bind_res(q, p, p->vs, ST_VERT); bind_res(q, p, p->fs, ST_FRAG); bind_push(q, p, p->vs, ST_VERT); bind_push(q, p, p->fs, ST_FRAG);
+                bind_res(q, p, p->vs, ST_VERT); bind_push(q, p, p->vs, ST_VERT); if (p->cuts) { bind_res(q, p, p->fs, ST_FRAG); bind_push(q, p, p->fs, ST_FRAG); }
                 memcpy(q->pc[ST_VERT] + 48, keep_m, 64); int ok = 1;
                 for (uint32_t i = 0; i < 14; i++) if (p->vb_mask >> i & 1) { VkBuffer b = q->vb[i]; if (!b || !b->mem) { ok = 0; break; } [q->re setVertexBuffer:mem_buf(b->mem) offset:b->off + q->vbo[i] atIndex:p->vb_slot[i]]; }
                 if (!ok) break;
@@ -184,7 +185,7 @@ static void light_cast_ops(rs_t *q, VkCommandBuffer cb, const chdr *stop, int *d
 }
 // Adds a command buffer's casters to the frame's shadow map; no encoder is open. stop: the command the replay is at (NULL: all of it)
 static void light_cast(rs_t *s, VkCommandBuffer cb, const chdr *stop) {
-    if (!g_lf.open || !g_lf.have_light || g_lf.frame != g_frames) return;
+    if (!g_lf.open || !g_lf.have_light || g_lf.frame != g_frames || (g_li.shadow <= 0 && g_li.sun <= 0)) return;
     if (!g_lf.map) {
         MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:LIGHT_MAP height:LIGHT_MAP mipmapped:NO];
         t.textureType = MTLTextureType2DArray; t.arrayLength = LIGHT_CASC; t.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; t.storageMode = MTLStorageModePrivate; g_lf.map = [g_dev newTextureWithDescriptor:t]; if (!g_lf.map) return;

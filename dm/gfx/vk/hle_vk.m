@@ -312,7 +312,7 @@ struct VkImage_T { __strong id<MTLTexture> tex; const fmt_t *f; VkFormat fmt; Vk
                   int swap; };   // one of a swap chain's images: the swap chain owns it
 struct VkImageView_T { __strong id<MTLTexture> tex; VkImage img; };
 struct VkSampler_T { __strong id<MTLSamplerState> s; __strong VkSamplerMetal *ref; };
-struct VkShaderModule_T { const shinfo *si; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d; };   // fn_d: the dual-source variant vk_<key>_d, looked up on first use
+struct VkShaderModule_T { const shinfo *si; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d, cuts; };   // fn_d: the dual-source variant vk_<key>_d, looked up on first use
 struct VkPipelineCache_T { int unused; };
 // A result is valid once the Metal command buffer that wrote it has completed (g_done >= ticket).
 // Timestamps use that command buffer's completion time in ns (timestampPeriod 1).
@@ -353,7 +353,7 @@ struct VkPipeline_T {
     int fan, restart;   // a triangle fan, drawn as a list (fan_arrays, fan_indexed), and its primitive restart
     int bias, dyn_bias, dyn_blend; float bias_c, bias_s, bias_cl; float blend[4]; uint32_t sref_f, sref_b;
     int db_en, dyn_db, dbk; float db[2];   // depth bounds test (nvn_dbnd.h): pipeline enable, dynamic flag, and static resolved state (DBND_*, bounds)
-    __strong MTLRenderPipelineDescriptor *pd; __strong id<MTLRenderPipelineState> pso_sh; int sh_bad;   // DM_VK_LIGHT: its description, and the depth-only variant made from it (vk_light.h)
+    __strong MTLRenderPipelineDescriptor *pd; __strong id<MTLRenderPipelineState> pso_sh; int sh_bad, cuts;   // DM_VK_LIGHT: its description, the depth-only variant made from it (vk_light.h), and whether its fragment shader decides which pixels exist
     int blend_on; uint8_t blend_src, blend_dst, wmask, ztest, zwrite, zfunc;   // attachment 0's blending and the depth test, for the trace and vk_light.h
     char keys[64]; int told;   // its shaders' keys, for the report of draws skipped (told: reported)
     uint32_t nviewport;
@@ -1132,6 +1132,10 @@ VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *
     VkShaderModule m = zalloc(sizeof *m);
     for (int i = 0; i < 8; i++) snprintf(m->key + 2 * i, 3, "%02x", h[i]);
     sh_capture(m->key, ci->pCode, ci->codeSize);
+    for (size_t i = 5, n = ci->codeSize / 4; i < n && ci->pCode[i] >> 16; i += ci->pCode[i] >> 16) {   // cuts: it can drop a fragment (OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation) or writes depth
+        uint32_t w = ci->pCode[i], op = w & 0xFFFF;
+        if (op == 252 || op == 4416 || op == 5380 || (op == 16 && w >> 16 > 2 && i + 2 < n && ci->pCode[i + 2] == 12)) { m->cuts = 1; break; }
+    }
     m->si = sh_find(m->key);
     @autoreleasepool {
         if (m->si && !m->si->geom_vp && g_lib) {
@@ -1232,7 +1236,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                     if (!m->tried_d) { m->tried_d = 1; m->fn_d = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", m->key]]; }
                     pthread_mutex_unlock(&mu);
                 }
-                pd.fragmentFunction = spec_fn(dual && m->fn_d ? m->fn_d : m->fn, st->pSpecializationInfo); p->fs = m->si;
+                pd.fragmentFunction = spec_fn(dual && m->fn_d ? m->fn_d : m->fn, st->pSpecializationInfo); p->fs = m->si; p->cuts = m->cuts;
                 lacking |= !pd.fragmentFunction;
             }
             else if (st->stage != VK_SHADER_STAGE_GEOMETRY_BIT || !geom_vp) RED1("shader stage %#x not implemented", st->stage);
@@ -2810,7 +2814,7 @@ static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence
     [cb encodeSignalEvent:g_ev value:v];
     if (fence) atomic_store(&fence->val, v);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
-        atomic_fetch_add(&g_gpu_ns, (uint64_t)((c.GPUEndTime - c.GPUStartTime) * 1e9));
+        { static double till; double a = fmax(c.GPUStartTime, till), b = c.GPUEndTime; if (b > a) { atomic_fetch_add(&g_gpu_ns, (uint64_t)((b - a) * 1e9)); till = b; } }   // buffers may overlap: time is counted once (the handlers run one at a time, in order)
         if (c.error) { static int k; if (k++ < 20) LOG("[vk] [RED] command buffer error (submission %llu): %s", (unsigned long long)v, c.error.localizedDescription.UTF8String); }
         uint64_t at = now_ns();
         const uint64_t *visibility = q->vis.contents;
@@ -2976,7 +2980,7 @@ static void frame_end(void) {
         VLOG("frame %llu: draws %llu (skipped %llu), dispatches %llu (skipped %llu), passes %llu, submits %llu, copies %llu (since the last record, %llu frames); pipelines so far %llu, buffer memory %.1f MB",
              (unsigned long long)f, (unsigned long long)(dr - pd), (unsigned long long)(sk - pq), (unsigned long long)(di - pdisp), (unsigned long long)(sd - psdisp),
              (unsigned long long)(pa - pp), (unsigned long long)(su - ps), (unsigned long long)(co - pc), (unsigned long long)(f <= 3 ? 1 : 300), (unsigned long long)g_n_pso, g_mem_bytes / 1048576.0);
-    if (f % 60 == 0) { double ms = atomic_exchange(&g_gpu_ns, 0) / 60e6; VLOG("frame %llu: GPU time %.2f ms a frame", (unsigned long long)f, ms); }
+    if (f % 60 == 0) { static uint64_t t0; uint64_t t1 = now_ns(); double ms = atomic_exchange(&g_gpu_ns, 0) / 60e6; VLOG("frame %llu: %.1f fps, GPU time %.2f ms a frame", (unsigned long long)f, t0 ? 60e9 / (t1 - t0) : 0, ms); t0 = t1; }
     if (f <= 3 || f % 300 == 0) { pd = dr; pp = pa; ps = su; pc = co; pdisp = di; pq = sk; psdisp = sd; }
     dm_guest_frame_tick();
 }
