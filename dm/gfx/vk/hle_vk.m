@@ -353,6 +353,8 @@ struct VkPipeline_T {
     int fan, restart;   // a triangle fan, drawn as a list (fan_arrays, fan_indexed), and its primitive restart
     int bias, dyn_bias, dyn_blend; float bias_c, bias_s, bias_cl; float blend[4]; uint32_t sref_f, sref_b;
     int db_en, dyn_db, dbk; float db[2];   // depth bounds test (nvn_dbnd.h): pipeline enable, dynamic flag, and static resolved state (DBND_*, bounds)
+    __strong MTLRenderPipelineDescriptor *pd; __strong id<MTLRenderPipelineState> pso_sh; int sh_bad;   // DM_VK_LIGHT: its description, and the depth-only variant made from it (vk_light.h)
+    int blend_on; uint8_t blend_src, blend_dst, wmask, ztest, zwrite, zfunc;   // attachment 0's blending and the depth test, for the trace and vk_light.h
     char keys[64]; int told;   // its shaders' keys, for the report of draws skipped (told: reported)
     uint32_t nviewport;
     MTLViewport vp0, *vp; VkRect2D sc0, *sc;   // static state, with heap storage only for multiple viewports
@@ -1200,6 +1202,7 @@ static void pipe_layout_hold(VkPipeline p, VkPipelineLayout layout) {
     p->pc_size = layout->pc_size; p->nset = layout->nset;
     for (uint32_t i = 0; i < p->nset; i++) if ((p->set[i] = layout->set[i])) atomic_fetch_add(&p->set[i]->refs, 1);
 }
+static int light_on(void);
 static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
     VkPipeline p = zalloc(sizeof *p);
     pipe_layout_hold(p, ci->layout);
@@ -1302,6 +1305,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             if (cb && i < cb->attachmentCount) {
                 const VkPipelineColorBlendAttachmentState *b = &cb->pAttachments[cb->attachmentCount > 1 ? i : 0];
                 ca.writeMask = write_mask(b->colorWriteMask);
+                if (!i) { p->wmask = (uint8_t)b->colorWriteMask; p->blend_on = b->blendEnable != 0; p->blend_src = (uint8_t)b->srcColorBlendFactor; p->blend_dst = (uint8_t)b->dstColorBlendFactor; }
                 if (b->blendEnable && f && f->kind == K_COLOR) {
                     ca.blendingEnabled = YES;
                     ca.sourceRGBBlendFactor = blend_f(b->srcColorBlendFactor); ca.destinationRGBBlendFactor = blend_f(b->dstColorBlendFactor); ca.rgbBlendOperation = (MTLBlendOperation)b->colorBlendOp;
@@ -1315,6 +1319,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         if (fmt_has_stencil(df)) pd.stencilAttachmentPixelFormat = df->pf;
         const VkPipelineDepthStencilStateCreateInfo *ds = ci->pDepthStencilState;
         if (df && ds) {
+            if (fmt_has_depth(df)) { p->ztest = ds->depthTestEnable != 0; p->zwrite = ds->depthTestEnable && ds->depthWriteEnable; p->zfunc = (uint8_t)ds->depthCompareOp; }
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
             if (fmt_has_depth(df) && ds->depthTestEnable) { dd.depthCompareFunction = (MTLCompareFunction)ds->depthCompareOp; dd.depthWriteEnabled = ds->depthWriteEnable != 0; }
             if (fmt_has_stencil(df) && ds->stencilTestEnable) { dd.frontFaceStencil = stencil_d(&ds->front); dd.backFaceStencil = stencil_d(&ds->back); p->sref_f = ds->front.reference; p->sref_b = ds->back.reference;
@@ -1353,7 +1358,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             memcpy(p->sc, vs->pScissors, p->nviewport * sizeof *p->sc);
         }
         NSError *err = nil;
-        p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err]; if (light_on()) p->pd = pd;
         if (!p->pso) { static int n; if (n++ < 20) LOG("[vk] [RED] cannot build the pipeline (%s): %s", keys, err.localizedDescription.UTF8String); }
         else if (!ab_init(p, ST_VERT, pd.vertexFunction, p->vs) || !ab_init(p, ST_FRAG, pd.fragmentFunction, p->fs)) {
             p->pso = nil; ab_free(p); LOG("[vk] [RED] graphics pipeline %s refused: argument-buffer initialization failed", keys);
@@ -1405,7 +1410,7 @@ VKB(vkCreateComputePipelines, VkResult, VkDevice d, VkPipelineCache c, uint32_t 
 VKB(vkDestroyPipeline, void, VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) {
     (void)d; (void)a;
     if (!p) return;
-    p->pso = nil; p->dss = nil; p->cpso = nil; p->dss_dyn = nil; ab_free(p);
+    p->pso = nil; p->pd = nil; p->pso_sh = nil; p->dss = nil; p->cpso = nil; p->dss_dyn = nil; ab_free(p);
     for (uint32_t i = 0; i < p->nset; i++) dsl_put(p->set[i]);
     if (p->nviewport > 1) { free(p->vp); free(p->sc); }
     free(p);
@@ -2481,13 +2486,47 @@ static void clear_attachments(rs_t *s, const c_cleara *x) {
     }
     reopen_rp(s);
 }
+// DM_VK_TRACE=<frame>[,<count>]: every pass and draw of those frames in the log, with the position of each draw's first matrix, its projection and its first light when its vertex shader is one
+// of Hagi's (a GameCube game's: position matrices at 3.0, lights at 3.3, projection in the push constants)
+static uint64_t g_frames;
+static uint64_t g_trace_a, g_trace_n;
+static const desc_t *desc_at(rs_t *s, uint32_t set, uint32_t binding, VkDeviceSize *off) {
+    VkDescriptorSet ds = s->set[set].s; if (!ds) return NULL;
+    const VkDescriptorSetLayout L = ds->L; int bi = binding < 128 ? L->idx[binding] : -1; if (bi < 0 || !L->b[bi].count) return NULL;
+    const desc_t *e = &ds->d[L->b[bi].base]; if (!e->buf) return NULL;
+    *off = e->off + (L->b[bi].dyn >= 0 && L->b[bi].dyn < 16 ? s->set[set].dyn[L->b[bi].dyn] : 0);
+    return e;
+}
+static int tracing(void) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_TRACE"); on = e && *e; if (on) { g_trace_a = strtoull(e, NULL, 0); const char *c = strchr(e, ','); g_trace_n = c ? strtoull(c + 1, NULL, 0) : 1; } }
+    return on && g_frames >= g_trace_a && g_frames < g_trace_a + g_trace_n;
+}
+static void trace_draw(rs_t *s, uint32_t count, uint32_t inst) {
+    VkPipeline p = s->pipe; if (!p) return;
+    const float *m = (const float *)(s->pc[0] + 48); VkDeviceSize o; const desc_t *e; const float *q = NULL, *l = NULL;
+    if (s->set[3].s && (e = desc_at(s, 3, 0, &o))) q = (const float *)((const uint8_t *)e->buf.contents + o);
+    if (s->set[3].s && (e = desc_at(s, 3, 3, &o))) l = (const float *)((const uint8_t *)e->buf.contents + o);
+    LOG("[vk] trace   draw n=%u x%u prim %d %s z%d%d/%d blend %d(%d,%d) mask %x cull %d vp %.0f,%.0f %.0fx%.0f proj [%.3f %.3f %.3f | %.3f %.3f %.3f | %.4f %.4f | %.1f %.1f] pos [%.1f %.1f %.1f] light [%.0f %.0f %.0f]",
+        count, inst, (int)p->prim, p->keys, p->ztest, p->zwrite, p->zfunc, p->blend_on, p->blend_src, p->blend_dst, p->wmask, (int)p->cull, p->vp ? p->vp[0].originX : s->vp[0].x, p->vp ? p->vp[0].originY : s->vp[0].y, p->vp ? p->vp[0].width : s->vp[0].width, p->vp ? p->vp[0].height : s->vp[0].height,
+        m[0], m[2], m[3], m[5], m[6], m[7], m[10], m[11], m[14], m[15], q ? q[3] : 0, q ? q[7] : 0, q ? q[11] : 0, l ? l[12] : 0, l ? l[13] : 0, l ? l[14] : 0);
+}
+#include "vk_light.h"
 static void replay_ops(rs_t *s, VkCommandBuffer cb) {
     const chdr *prev_cmd = s->cmd; const uint8_t *prev_end = s->cmd_end;
     s->cmd_end = cb->buf + cb->n;
     for (size_t o = 0; o < cb->n;) {
         const chdr *h = (const chdr *)(cb->buf + o); const void *c = h + 1; o += h->size; s->cmd = h;
+        if (tracing()) {
+            if (h->op == C_DRAWI) trace_draw(s, ((const c_drawi *)c)->count, ((const c_drawi *)c)->inst);
+            else if (h->op == C_DRAW) trace_draw(s, ((const c_draw *)c)->count, ((const c_draw *)c)->inst);
+            else if (h->op == C_COPYI) { const c_copyi *x = c; LOG("[vk] trace copy image %p %ux%u f%d -> %p %ux%u f%d", (void *)x->src, x->src->w, x->src->h, x->src->fmt, (void *)x->dst, x->dst->w, x->dst->h, x->dst->fmt); }
+            else if (h->op == C_BLIT || h->op == C_RESOLVE || h->op == C_CLEARA || h->op == C_DISPATCH || h->op == C_ERP || h->op == C_COPYI2B) LOG("[vk] trace op %u", h->op);
+        }
         switch (h->op) {
-            case C_BRP: begin_rp(s, c); break;
+            case C_BRP: if (light_on() && !s->re) { const c_brp *x = c; if (x->rp->depth < 0 && g_lf.open && !g_lf.lit) { light_cast(s, cb, h); light_apply(s, c); } } begin_rp(s, c);
+                if (tracing()) { const c_brp *x = c; VkFramebuffer fb = x->fb; char b[300]; int k = 0; for (uint32_t i = 0; i < fb->n && k < 240; i++) k += snprintf(b + k, sizeof b - k, " %p %ux%u f%d s%u load%d", (void *)fb->v[i]->img, fb->v[i]->img->w, fb->v[i]->img->h, fb->v[i]->img->fmt, fb->v[i]->img->samples, x->rp->att[i].load);
+                    LOG("[vk] trace pass frame %llu col %u depth %d:%s", (unsigned long long)g_frames, x->rp->ncol, x->rp->depth, b); }
+                break;
             case C_ERP: end_rp(s, 1); s->cut = 0; s->rpd = nil; break;
             case C_PIPE: { const c_pipe *x = c; if (x->compute) s->cpipe = x->p; else s->pipe = x->p; break; }
             case C_SETS: {
@@ -2585,7 +2624,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 s->have_sc |= ((1u << x->n) - 1) << x->first; s->sc_dirty = 1; break;
             }
             case C_DRAWI: {
-                const c_drawi *x = c;
+                const c_drawi *x = c; if (light_on()) { light_seen(s); if (light_blob(s)) break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
                 if (!s->ib || !s->ib->mem) { RED1("index buffer not bound"); break; }
                 if (s->pipe->fan) { fan_indexed(s, x); g_n_draw++; break; }
@@ -2622,7 +2661,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 break;
             }
             case C_DRAW: {
-                const c_draw *x = c;
+                const c_draw *x = c; if (light_on()) { light_seen(s); if (light_blob(s)) break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
                 if (s->pipe->fan) { fan_arrays(s, x); g_n_draw++; break; }
                 [s->re drawPrimitives:s->pipe->prim vertexStart:x->first vertexCount:x->count instanceCount:x->inst baseInstance:x->first_inst];
@@ -2743,6 +2782,7 @@ static void replay(rs_t *s, VkCommandBuffer cb) {
     replay_ops(s, cb);
     if (s->re || s->cut) { RED1("render pass not ended when the command buffer ended"); end_rp(s, 1); s->cut = 0; }
     end_blit(s); end_comp(s);
+    if (light_on() && g_lf.open && !g_lf.lit) light_cast(s, cb, NULL);   // this submit's shadow casters, while its buffers are the game's
     free(s->fj); s->fj = NULL; s->nfj = s->fjcap = 0; s->fan_out = nil;
 }
 // Per command buffer, before it is replayed: occlusion queries begun and the encoders a query may span (a pass, or what splits a pass's encoder), secondary buffers included
@@ -2764,11 +2804,13 @@ static void done_advance(uint64_t v) {
     pthread_cond_broadcast(&g_done_cv);
     pthread_mutex_unlock(&g_done_mu);
 }
+static _Atomic uint64_t g_gpu_ns;   // GPU time of the completed command buffers, for a record every 60 frames
 static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence, int last) {
     uint64_t v = ++g_ev_val;
     [cb encodeSignalEvent:g_ev value:v];
     if (fence) atomic_store(&fence->val, v);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+        atomic_fetch_add(&g_gpu_ns, (uint64_t)((c.GPUEndTime - c.GPUStartTime) * 1e9));
         if (c.error) { static int k; if (k++ < 20) LOG("[vk] [RED] command buffer error (submission %llu): %s", (unsigned long long)v, c.error.localizedDescription.UTF8String); }
         uint64_t at = now_ns();
         const uint64_t *visibility = q->vis.contents;
@@ -2927,7 +2969,6 @@ VKB(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR sc, uint64_t tim
     if (f) atomic_store(&f->val, 0);
     *idx = i; return VK_SUCCESS;
 }
-static uint64_t g_frames;
 static void frame_end(void) {
     static uint64_t pd, pp, ps, pc, pdisp, pq, psdisp;
     uint64_t f = ++g_frames, dr = g_n_draw, pa = g_n_pass, su = g_n_submit, co = g_n_copy, di = g_n_disp, sk = g_n_skip, sd = g_n_skip_disp;
@@ -2935,6 +2976,7 @@ static void frame_end(void) {
         VLOG("frame %llu: draws %llu (skipped %llu), dispatches %llu (skipped %llu), passes %llu, submits %llu, copies %llu (since the last record, %llu frames); pipelines so far %llu, buffer memory %.1f MB",
              (unsigned long long)f, (unsigned long long)(dr - pd), (unsigned long long)(sk - pq), (unsigned long long)(di - pdisp), (unsigned long long)(sd - psdisp),
              (unsigned long long)(pa - pp), (unsigned long long)(su - ps), (unsigned long long)(co - pc), (unsigned long long)(f <= 3 ? 1 : 300), (unsigned long long)g_n_pso, g_mem_bytes / 1048576.0);
+    if (f % 60 == 0) { double ms = atomic_exchange(&g_gpu_ns, 0) / 60e6; VLOG("frame %llu: GPU time %.2f ms a frame", (unsigned long long)f, ms); }
     if (f <= 3 || f % 300 == 0) { pd = dr; pp = pa; ps = su; pc = co; pdisp = di; pq = sk; psdisp = sd; }
     dm_guest_frame_tick();
 }
