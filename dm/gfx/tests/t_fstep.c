@@ -34,6 +34,19 @@ int main(void) {
         sim c = {0}; c.s.per_vsync = 2; c.s.no_payback = 1;
         run(&c, 120, 0.7, 1, 2, 0); run(&c, 30, 0.7, 2, 2, 0); check(c.s.k == 2, "120 fps: a cap of 60 (a movie, a 60 Hz screen) holds two ticks");
         run(&c, 120, 0.7, 1, 2, 0); check(c.s.k == 1, "120 fps: the cap's end returns to 120");
+        // The frames already paced by the longer hold when a trial starts (three at 16.7 ms) do not fail it; a scene that does not fit still does
+        sim t = {0}; t.s.per_vsync = 2; t.s.no_payback = 1; run(&t, 120, 0.7, 1, 2, 0); run(&t, 3, 1.6, 1, 2, 0); int was = t.s.k;
+        for (int i = 0, lag = 0; i < 600; i++) { int k = t.s.k; nvn_fstep_next(&t.s, lag > 0 ? 2 : k, 0.5, 1, 2, 0, 0); lag = t.s.k < k ? 3 : lag - 1; }
+        check(was == 2 && t.s.k == 1 && t.s.ups == 1 && !t.s.failed, "120 fps: frames paced before a trial do not fail it");
+        sim u = {0}; u.s.per_vsync = 2; u.s.no_payback = 1; run(&u, 120, 0.7, 1, 2, 0); run(&u, 3, 1.6, 1, 2, 0);
+        for (int i = 0; i < 2400; i++) { double w = u.s.k == 1 ? 1.4 : 0.9; nvn_fstep_next(&u.s, w > u.s.k ? w : u.s.k, w, 1, 2, 0, 0); }
+        check(u.s.failed >= 2 && u.s.hold == FSTEP_HOLD_MAX * 2 && u.s.downs <= 6, "120 fps: a scene late after the grace fails its trials, ever more rarely");
+        // Late frames one at a time are slow motion too without payback: 6% behind steps down, 1.5% (a fight) and a lone hitch do not
+        for (int e = 0; e < 3; e++) {
+            sim l = {0}; l.s.per_vsync = 2; l.s.no_payback = 1; run(&l, 240, 0.7, 1, 2, 0);
+            for (int i = 0; i < 1200; i++) { double w = e == 0 ? i % 8 ? 0.9 : 1.5 : e == 1 ? i % 40 ? 0.7 : 1.6 : i == 100 ? 6 : 0.7; if (l.s.ups) break; run(&l, 1, w, 1, 2, 0); }
+            check(e ? l.s.ups == 0 : l.s.ups == 1 && l.s.up_lag, e == 0 ? "120 fps: 6% behind with no three late frames in a row steps down" : e == 1 ? "120 fps: 1.5% behind keeps 120" : "120 fps: a lone hitch keeps 120");
+        }
     }
     char b[160];
     {   sim m = {0}; run(&m, 600, 0.5, 1, 3, 0);
