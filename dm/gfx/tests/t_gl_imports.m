@@ -458,6 +458,22 @@ static void test_sync_names(void) {
     printf("GL sync names: OK\n");
 }
 
+// The calls that name their texture work on that one and leave the unit's binding alone, whichever unit is active.
+static void test_named_textures(void) {
+    GLuint t[2]; uint32_t px[4] = {1, 2, 3, 4};
+    while (h_glGetError() != GL_NO_ERROR) {}
+    h_glGenTextures(2, t); h_glBindTexture(GL_TEXTURE_2D, t[0]);
+    h_glTextureImage2DEXT(t[1], GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    h_glTextureParameteriEXT(t[1], GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    assert(bound_tex(GL_TEXTURE_2D) == tex_of(t[0]) && tex_of(t[1])->defined == 1 && !tex_of(t[0])->defined);
+    h_glBindMultiTextureEXT(GL_TEXTURE0 + 3, GL_TEXTURE_2D, t[1]); h_glBindTextureUnit(4, t[1]);
+    assert(S.unit == 0 && S.units[3].t2d == t[1] && S.units[4].t2d == t[1] && S.units[0].t2d == t[0]);
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, -5, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);   // refused, with nothing changed
+    assert(h_glGetError() == GL_INVALID_VALUE && !tex_of(t[0])->defined);
+    h_glDeleteTextures(2, t);
+    printf("GL textures by name: OK\n");
+}
+
 // GL_TEXTURE_LOD_BIAS goes to the texture's sampler: a 4x4 texture drawn 1:1 into a 4x4 target samples level 0 (red), and with a bias of 1 level 1 (green).
 // Hardware check: sampler LOD-bias readback fails on CI's virtual Metal device.
 static void test_lod_bias(void) {
@@ -1489,6 +1505,7 @@ int main(int argc, char **argv) {
     test_doom3();
     test_packed_uploads();
     if (!cpu && test_framebuffer_srgb()) return 1;
+    test_named_textures();
     if (!cpu) test_lod_bias();
     test_sampler_objects(!cpu);
     test_extension_names_and_egl();

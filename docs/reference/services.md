@@ -990,6 +990,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** hook each `Show…` overload the game imports: list `main`'s undefined symbols containing `Show` / `Applet` and grep the host sources for each mangled name; one overload missing is enough to crash. The shop calls return `void` and act as if the player closed the shop (`hle_misc.c`); the friends and web ones return failure (`hle_friends.c`, `hle_offline.c`). `ShowWebPage` remains cut; `web::ShowOfflineHtmlPage` now uses the [offline web view](#offline-html-pages-in-a-web-view) when its page is available. `err::ShowNetworkServiceError` and `err::ShowApplicationError` are logged. Also hooked, found in the imports before they were met: the `ShowShopAddOnContentList(UserHandle)` overload, and the `ec::ShowShop…` overloads without an `ApplicationId` (they show the calling application's own pages). `ec::ShowShopSubscriptionDetails` is under [Shop service accessors](#shop-service-accessors).
 - **Found on:** [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md) (the shop calls); [Octopath Traveler 0](../../dm/games/01005270232F2000/README.md) (`web::ShowOfflineHtmlPage`); [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) (SDK 7, `err::ShowNetworkServiceError`); [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md) (19.3.11: `ShowShopAddOnContentList(UserHandle)`, `err::ShowApplicationError`); [The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md) (SDK 10.4.1: the overloads without an `ApplicationId`); [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md) (SDK 22.2.0: `hid::ShowControllerStrapGuide(const StrapGuideArg&)`, met at the title about 100 s in).
 
+### The user selector without a window
+
+- **Symptom:** a windowless run (a shader capture) draws no frame and writes `oe library applet: user selector` to its log without end (232 MB in 40 s).
+- **Cause:** with no window nobody can choose, so the host answered "cancelled"; a game that needs a user asks again at once.
+- **Fix:** without a window `front_user_select` (`front_mac.m`) returns the first user the game accepts. With a window the player still chooses.
+- **Found on:** Downwell (`010093D00C726000`).
+
 ### Library applets take the application's focus
 
 - **Symptom:** entering 2P stops the game on its 2P screen: the same frame repeats, the music plays, no controller does anything, until the window loses and regains focus (Mario Kart 8 Deluxe, every launch). With one controller, once that was fixed: the 2P character select ignores input while the log shows the controller applet opened again every few frames.
@@ -1797,6 +1804,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** the Source engine asks each module it loads for `BuiltDebug`, which only its debug builds define. `ldr:ro` fails such a lookup on Horizon too, and the game takes the failure as "release build".
 - **Fix:** the host's answer was already Horizon's (a failure result). The line is no longer red when the module is a loaded one; a lookup in a module the host does not know stays red (`hle_ro.c`).
 - **Found on:** [Portal](../../dm/games/01007BB017812000/README.md).
+
+### `ro::LookupSymbol` of a function the host answers
+
+- **Symptom:** `CRASH sig=11 addr=0` inside the SDK (`applet::StartLibraryAppletImmediately+0x178`, called from `err::ShowApplicationError`), though the host has a take-over for `ShowApplicationError`.
+- **Cause:** the game does not import the function. It asks for it by name while it runs (`nn::ro::LookupSymbol`), and the lookup returned the SDK's own body, which needs the applet service the host does not have.
+- **Fix:** `LookupSymbol` binds a name as an import of it is bound (`guest_import_sym`, `loader.c`): the host's `HLE_FORCE` entry first, then the loaded modules' definitions.
+- **Found on:** Downwell (`010093D00C726000`, GameMaker, OpenGL): it stopped after about 300 frames; now it plays its first scene.
 
 ### IL2CPP common string table intact
 

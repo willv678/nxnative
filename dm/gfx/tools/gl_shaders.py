@@ -449,6 +449,9 @@ def main():
     for s, st, where in sources(roots):
         if (s, st) in seen_src: continue
         seen_src.add((s, st)); items.append((s, st, where))
+    # one source found twice, in main (its stage unknown) and in a capture (its stage known): two threads would write the same work files (Shantae)
+    known = {s for s, st in seen_src if st}
+    items = [i for i in items if i[1] or i[0] not in known]
     if fixed and items: red('GLSL sources found in a fixed-function build')
     if not fixed and not items: red(f'no GLSL shaders in {" ".join(roots)}')
     with tempfile.TemporaryDirectory() as tmp:

@@ -372,6 +372,11 @@ static void *force_lookup(const char *name) {
     }
     return NULL;
 }
+// A name a game looks up while it runs (nn::ro::LookupSymbol), bound as an import of that name is: the host's take-over first, then the loaded modules' definitions
+void *guest_import_sym(const char *name) {
+    pthread_rwlock_rdlock(&g_modules_mu); void *p = force_lookup(name); if (!p) p = loaded_sym(name); pthread_rwlock_unlock(&g_modules_mu);
+    return p;
+}
 // Generic host: the list serves several games, so entries a game does not reference are only noted; with DM_FORCE_STRICT=1 it still fails loudly (for checking a mistyped list)
 static void force_check(void) {
     unsigned unused = 0, disabled = 0; int strict = getenv("DM_FORCE_STRICT") != NULL;

@@ -1700,7 +1700,7 @@ static void cap_set(GLenum cap, int on) {
         if (S.srgb != on) { clears_flush(); pass_end(); S.srgb = on; }
         return;
     }
-    if (cap == 0x809d /* MULTISAMPLE */ || cap == 0x8642 /* PROGRAM_POINT_SIZE */ || cap == 0x8d69 /* PRIMITIVE_RESTART_FIXED_INDEX */ || cap == 0x884f /* TEXTURE_CUBE_MAP_SEAMLESS */
+    if (cap == 0x809d /* MULTISAMPLE */ || cap == 0x8642 /* PROGRAM_POINT_SIZE */ || cap == 0x8d69 /* PRIMITIVE_RESTART_FIXED_INDEX */ || cap == 0x8f9d /* PRIMITIVE_RESTART: glPrimitiveRestartIndex */ || cap == 0x884f /* TEXTURE_CUBE_MAP_SEAMLESS */
         || cap == 0x864f /* DEPTH_CLAMP: Metal clamps to the depth range already */
         || cap == 0x92e0 /* DEBUG_OUTPUT */ || cap == 0x8242 /* DEBUG_OUTPUT_SYNCHRONOUS */) return;
     static GLenum seen[32]; static int n;
@@ -2397,6 +2397,8 @@ static void teximg_impl(const teximg_args *a) {
             free(conv);
             return;
         }
+        // a size outside 0 to GL_MAX_TEXTURE_SIZE is an error and changes nothing. Shantae passes what its stack held as the size of an image it did not load
+        if (a->w < 0 || a->h < 0 || a->w > 16384 || a->h > 16384) { RED1("glTexImage2D of %dx%d: GL_INVALID_VALUE", a->w, a->h); gl_error(GL_INVALID_VALUE); return; }
         int cv, f = fmt_pick(a->ifmt, a->format, a->type, &cv);
         if (f < 0) { static GLint seen[16]; static int n; int k = 0; for (int i = 0; i < n; i++) k |= seen[i] == a->ifmt; if (!k && n < 16) { seen[n++] = a->ifmt; GLOG("[RED] texture internal format %#x (format %#x, type %#x) not mapped", a->ifmt, a->format, a->type); } return; }
         if (cv == CV_NONE && a->pixels) { RED1("texture data of format %#x type %#x into %s not converted (zeros)", a->format, a->type, g_fmt[f].name); }
@@ -3016,6 +3018,50 @@ GL(glCopyTexSubImage3D, void, GLenum target, GLint lv, GLint xo, GLint yo, GLint
     copy_slice_args a = {target, lv, xo, yo, zo, x, y, w, h};
     ((void (*)(const copy_slice_args *))(const void *)copy_slice_impl_bs)(&a);
 }
+// EXT_direct_state_access, the texture calls: the call without "Texture...EXT" on the texture named, as if it were bound to the target in the active unit (made on first use, as a
+// bind makes it), and the unit's binding left as it was. A game that found no function behind one of these names calls address 0 (Shantae's textures all come this way)
+static GLuint dsa_enter(GLenum target, GLuint t, GLenum *bt) {
+    *bt = target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z ? GL_TEXTURE_CUBE_MAP : target;
+    GLuint *slot = *bt == GL_TEXTURE_2D || *bt == GL_TEXTURE_CUBE_MAP || *bt == GL_TEXTURE_3D || *bt == GL_TEXTURE_2D_ARRAY || *bt == GL_TEXTURE_BUFFER ? unit_slot(S.unit, *bt) : NULL;
+    GLuint was = slot ? *slot : 0;
+    h_glBindTexture(*bt, t); return was;
+}
+#define DSA(t, target, call) do { GLenum bt_; GLuint was_ = dsa_enter(target, t, &bt_); call; h_glBindTexture(bt_, was_); } while (0)
+GL(glTextureImage2DEXT, void, GLuint t, GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *pixels) {
+    DSA(t, target, h_glTexImage2D(target, level, ifmt, w, h, border, format, type, pixels));
+}
+GL(glTextureSubImage2DEXT, void, GLuint t, GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels) {
+    DSA(t, target, h_glTexSubImage2D(target, level, x, y, w, h, format, type, pixels));
+}
+GL(glCompressedTextureImage2DEXT, void, GLuint t, GLenum target, GLint level, GLenum ifmt, GLsizei w, GLsizei h, GLint border, GLsizei size, const void *data) {
+    DSA(t, target, h_glCompressedTexImage2D(target, level, ifmt, w, h, border, size, data));
+}
+GL(glTextureParameteriEXT, void, GLuint t, GLenum target, GLenum p, GLint v) { DSA(t, target, h_glTexParameteri(target, p, v)); }
+GL(glTextureParameterfEXT, void, GLuint t, GLenum target, GLenum p, GLfloat v) { DSA(t, target, h_glTexParameterf(target, p, v)); }
+GL(glTextureParameterfvEXT, void, GLuint t, GLenum target, GLenum p, const GLfloat *v) { DSA(t, target, h_glTexParameterfv(target, p, v)); }
+GL(glGenerateTextureMipmapEXT, void, GLuint t, GLenum target) { DSA(t, target, h_glGenerateMipmap(target)); }
+// The same in OpenGL 4.5's own names: the texture knows its target (its first bind or glCreateTextures gave it), so the call does not say it
+static GLenum tex_target(GLuint t, const char *who) { tex_t *x = tex_of(t); if (x && x->target) return x->target; RED1("%s of texture %u, which has no target yet", who, t); return 0; }
+#define DSA45(t, name, call) do { GLenum target = tex_target(t, #name); if (target) DSA(t, target, call); } while (0)
+GL(glTextureParameteri, void, GLuint t, GLenum p, GLint v) { DSA45(t, glTextureParameteri, h_glTexParameteri(target, p, v)); }
+GL(glTextureParameterf, void, GLuint t, GLenum p, GLfloat v) { DSA45(t, glTextureParameterf, h_glTexParameterf(target, p, v)); }
+GL(glTextureParameterfv, void, GLuint t, GLenum p, const GLfloat *v) { DSA45(t, glTextureParameterfv, h_glTexParameterfv(target, p, v)); }
+GL(glTextureSubImage2D, void, GLuint t, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels) {
+    DSA45(t, glTextureSubImage2D, h_glTexSubImage2D(target, level, x, y, w, h, format, type, pixels));
+}
+GL(glGenerateTextureMipmap, void, GLuint t) { DSA45(t, glGenerateTextureMipmap, h_glGenerateMipmap(target)); }
+GL(glTextureBuffer, void, GLuint t, GLenum internal_format, GLuint name) { DSA45(t, glTextureBuffer, h_glTexBuffer(target, internal_format, name)); }
+// Metal restarts a strip at the index type's highest value, always, and at no other
+GL(glPrimitiveRestartIndex, void, GLuint i) { if (i != 0xffffffffu && i != 0xffffu) RED1("glPrimitiveRestartIndex(%#x) not implemented: only the index type's highest value restarts", i); }
+GL(glBindTextureUnit, void, GLuint unit, GLuint t) {
+    if (unit >= NUNITS) { RED1("glBindTextureUnit unit %u", unit); return; }
+    GLenum target = t ? tex_target(t, "glBindTextureUnit") : GL_TEXTURE_2D; __typeof__(S.unit) was = S.unit;
+    if (target) { S.unit = unit; h_glBindTexture(target, t); S.unit = was; }
+}
+GL(glBindMultiTextureEXT, void, GLenum unit, GLenum target, GLuint t) {
+    if (unit < GL_TEXTURE0 || unit >= GL_TEXTURE0 + NUNITS) { RED1("glBindMultiTextureEXT unit %#x", unit); return; }
+    __typeof__(S.unit) was = S.unit; S.unit = unit - GL_TEXTURE0; h_glBindTexture(target, t); S.unit = was;
+}
 // glCopyTexImage2D: the level (re)defined at the copy's size, in the read image's format when the internal format names the same one (a texture the copy keeps
 // remaking at one size keeps its Metal texture, tex_image), then filled as glCopyTexSubImage2D does
 GLB(glCopyTexImage2D, void, GLenum target, GLint level, GLenum ifmt, GLint x, GLint y, GLsizei w, GLsizei h, GLint border) {
@@ -3603,6 +3649,15 @@ GL(glUniform2f, void, GLint loc, GLfloat x, GLfloat y) { const GLfloat v[] = {x,
 GL(glUniform3f, void, GLint loc, GLfloat x, GLfloat y, GLfloat z) { const GLfloat v[] = {x, y, z}; uni_floats(loc, 1, v, 3); }
 GL(glUniform4f, void, GLint loc, GLfloat x, GLfloat y, GLfloat z, GLfloat w) { const GLfloat v[] = {x, y, z, w}; uni_floats(loc, 1, v, 4); }
 GL(glUniform1i, void, GLint loc, GLint v) { uni_ints(loc, 1, &v, 1); }
+// glProgramUniform*: the uniform of the program named, not of the current one
+#define ON_PROG(pr, call) do { if (!SP_CHECK(pr, 1)) return; GLuint was_ = S.prog; S.prog = pr; call; S.prog = was_; } while (0)
+GL(glProgramUniform1i, void, GLuint pr, GLint loc, GLint v) { ON_PROG(pr, uni_ints(loc, 1, &v, 1)); }
+GL(glProgramUniform1f, void, GLuint pr, GLint loc, GLfloat v) { ON_PROG(pr, uni_floats(loc, 1, &v, 1)); }
+GL(glProgramUniform4f, void, GLuint pr, GLint loc, GLfloat x, GLfloat y, GLfloat z, GLfloat w) { const GLfloat v[] = {x, y, z, w}; ON_PROG(pr, uni_floats(loc, 1, v, 4)); }
+GL(glProgramUniform1fv, void, GLuint pr, GLint loc, GLsizei n, const GLfloat *v) { ON_PROG(pr, uni_floats(loc, n, v, 1)); }
+GL(glProgramUniform2fv, void, GLuint pr, GLint loc, GLsizei n, const GLfloat *v) { ON_PROG(pr, uni_floats(loc, n, v, 2)); }
+GL(glProgramUniform3fv, void, GLuint pr, GLint loc, GLsizei n, const GLfloat *v) { ON_PROG(pr, uni_floats(loc, n, v, 3)); }
+GL(glProgramUniform4fv, void, GLuint pr, GLint loc, GLsizei n, const GLfloat *v) { ON_PROG(pr, uni_floats(loc, n, v, 4)); }
 GL(glUniform1iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(loc, n, v, 1); }
 GL(glUniform2iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(loc, n, v, 2); }
 GL(glUniform3iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(loc, n, v, 3); }

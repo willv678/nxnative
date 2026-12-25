@@ -2005,6 +2005,13 @@ CAPTURES = {'vk': dict(name='Vulkan', env='DM_VK_CAPTURE', table='vk_capture.tsv
                        key=lambda n: n if re.fullmatch(r'[0-9a-f]{16}\.(vert|frag)', n) else None)}
 
 
+def draws_with_gl(log):
+    """True when a capture boot's log shows the game handing GLSL to the host's OpenGL layer (dm/gfx/gl/hle_gl.m). Shantae (SDK 10) imports nvnBootstrapLoader, EGL and glslcCompile and
+    holds GLSL, as Rayman 30th Anniversary Edition does, but draws with OpenGL"""
+    try: return bool(re.search(r"^\[dm\] \[gl\] \[RED\] (?:vertex|fragment) shader [0-9a-f]{16} ", log.read_text(errors='replace'), re.M))
+    except OSError: return False
+
+
 def capture_wanted(g, api):   # the keys the profile's capture table lists; None without the table (a provisional profile)
     try: keys = {l.strip() for l in g.table(CAPTURES[api]['table']).read_text().splitlines() if l.strip() and not l.startswith('#')}
     except OSError: return None
@@ -2109,6 +2116,8 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api):
     for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
     # Everything the run writes stays in <id>_build, including the temporary GL compiler outputs.
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), **{C['env']: str(cap)})
+    if api == 'gl':   # a game that also starts NVN (Shantae): the host reads the map at its first NVN program
+        shmap = g.table('shader_map.tsv') or rd / 'shader_map.tsv'; shmap.is_file() or shmap.write_text('# empty: a GL capture run\n'); henv['DM_NVN_SHMAP'] = str(shmap)
     if api == 'gl':   # id Tech 4's BFG renderer: every render program converted by the game itself (exit 1: main has no such renderer)
         henv.update(DM_GL_CAPTURE_COMPILER=str(repo / 'dm/gfx/tools/gl_shaders.py'), DM_GL_CAPTURE_PYTHON=sys.executable)
         job = rd / 'renderprogs.job'
@@ -3719,6 +3728,10 @@ def main(args=None):
             PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g)
     observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
     if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g)
+    if glslc and provisional and draws_with_gl(logs / 'glslc_capture.log'):   # the files name both paths (profile_guess.py shader_sources' own_glslc); the boot showed which one the game takes
+        say('the capture boot asked the OpenGL layer for shaders: an OpenGL game after all, gl_shaders.py translates its shaders instead of the NVN shader chain')
+        gfx, glcap, glslc, observed_glslc = 'gl', True, False, None
+        PROG.add(1)
     sh = work / 'shader'
     if gfx == 'vulkan':   # the packed version's merged RomFS holds the SPIR-V files the game loads; a capture holds those it generates. A damaged copy (ALLOW_DAMAGED) is keyed by its files' times, as split_shaders keys it
         cap = capture_shaders(repo, game, patched, work, env, logs, g, 'vk') if vkcap else None

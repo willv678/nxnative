@@ -2563,6 +2563,21 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** `profile_guess.py` `shader_sources`: a `main` that imports `nvnBootstrapLoader` and `glslcCompile`, holds GLSL sources, and loads a module that defines `glslcCompile` is an NVN game whatever else it links, and gets the GLSLC capture as Three Houses does. Digimon keeps the GL rule (no GLSLC compile of its own); of 16 games extracted here (Super Mario Odyssey, Super Smash Bros. Ultimate, Metroid Dread, Hollow Knight: Silksong, Cuphead, DRAGON BALL FighterZ and others), only Rayman's decision changes. `test_nro_graphics.py` has both cases.
 - **Found on:** Rayman 30th Anniversary Edition (`01007C6025688000`, 1.0.0, SDK 20.5.15, Digital Eclipse): the capture gets 21 shaders in 30 s, the split makes 42, and it plays with picture and sound at 60 fps.
 
+### NVN, GLSLC and EGL in one main, drawn with OpenGL
+
+- **Symptom:** the NSP script took the game for an NVN one with GLSLC and its shader build held none of the game's shaders; in the capture boot's log (`logs/glslc_capture.log`) the GL layer reports `[gl] [RED] vertex shader … ` for shaders it has no library of, and the window stays black.
+- **Cause:** `main` imports `nvnBootstrapLoader`, EGL and `glslcCompile` and holds GLSL, exactly as [Rayman 30th Anniversary Edition](#nvn-and-its-own-glslc-under-a-main-that-also-links-egl) does, but this game takes the OpenGL path. The files do not tell the two apart; a boot does.
+- **Fix:** after the GLSLC capture boot of a game with no profile, `build_ipa_from_nsp.py` (`draws_with_gl`) reads whether the game gave GLSL to the OpenGL layer. If so it goes on as for an OpenGL game: the GL capture and `gl_shaders.py`. The GL capture gives the host an empty NVN shader map, since such a game may also make an NVN program. `gl_shaders.py` translates a source found both in `main` (stage unknown) and in a capture (stage known) once: two threads wrote the same work files.
+- **Found on:** Shantae (`0100430013120000`, SDK 10): logo, menu and the Game Boy Color game's title screen on the Mac.
+
+### GL direct state access textures and program uniforms
+
+- **Symptom:** a jump to address 0 right after `glGenTextures`; with `DM_GL_STUBS=1`, `glTextureImage2DEXT called: not implemented`.
+- **Cause:** the renderer makes and fills its textures by name (`EXT_direct_state_access`, or the GL 4.5 names) and sets uniforms with `glProgramUniform*`. The layer had only the forms that go through the bound texture and the program in use.
+- **Fix:** `dm/gfx/gl/hle_gl.m` answers `glTextureImage2DEXT`, `glTextureSubImage2DEXT`, `glCompressedTextureImage2DEXT`, `glTextureParameter{i,f,fv}EXT`, `glGenerateTextureMipmapEXT` and `glBindMultiTextureEXT`, the GL 4.5 `glTextureParameter*`, `glTextureSubImage2D`, `glGenerateTextureMipmap`, `glTextureBuffer` and `glBindTextureUnit`, and `glProgramUniform{1i,1f,4f,1fv,2fv,3fv,4fv}`. Each runs the bound form on the named object and puts the binding back. `glPrimitiveRestartIndex` and `GL_PRIMITIVE_RESTART` are accepted too. `glTexImage2D` with a negative size or one above 16384 sets `GL_INVALID_VALUE`, as GL does, instead of stopping the host.
+- **Open:** Shantae makes one such `glTexImage2D` call with a size that looks uninitialised; where it comes from was not looked for.
+- **Found on:** Shantae (`0100430013120000`).
+
 ### Which GL functions a game calls
 
 - **Symptom:** a jump to address 0 right after `glGetFloatv(0xb12)` (`lr=main+0x2d58c4`).

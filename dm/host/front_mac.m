@@ -1912,7 +1912,7 @@ void front_web_detach(NSView *box) { if (box.window && box.window.firstResponder
 // Software keyboard input box (front.h): the main thread shows an NSAlert + text field and the guest thread waits synchronously for the result. Not shown in windowless mode (returns -1, the caller treats it as cancel)
 extern int g_swkbd_min_chars;   // hle_swkbd.c: this input's minimum length from ShowKeyboardArg; the applet keeps OK disabled until the text is long enough
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
-    if (!g_layer) return FRONT_USER_CANCEL;
+    if (!g_layer) return count > 0 ? users[0].slot : FRONT_USER_CANCEL;   // windowless: nobody can choose, and a game that needs a user asks again for ever after a cancel (Downwell, in a shader capture)
     __block int result = FRONT_USER_CANCEL;
     dispatch_sync(dispatch_get_main_queue(), ^{
         g_text_box = 1; input_release();
