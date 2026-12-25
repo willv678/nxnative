@@ -3780,14 +3780,26 @@ static int tex_2d_size_exceeds_limit(const tex_t *t) {
     // Apple10 raised the 2D limit to 32768. Keep the existing bounds for other targets.
     return size > 32768 || t->d.target != NVN_TEXTURE_TARGET_2D || ![g_dev supportsFamily:MTLGPUFamilyApple10];
 }
-// DM_TARGET_SCALE (nvn_tscale.h): the factor a texture's Metal texture is made at, 1 for all but the screen-sized targets while the switch is on
-static double ts_of(const tex_t *t) {
+// DM_TARGET_SCALE (nvn_tscale.h). ts_want: the factor a GPU texture is made at (tex_desc), 1 for all but the screen-shaped ones with nothing in their storage while the switch is on.
+// What was made is read from the Metal texture (ts_have), so a texture the CPU fills later, made again at the game's size, is never taken for a scaled one
+static nvn_tscale ts_set(void) {
     static nvn_tscale s; static dispatch_once_t once;
     dispatch_once(&once, ^{ s = nvn_tscale_parse(getenv("DM_TARGET_SCALE")); if (s.k != 1.0) MLOG("DM_TARGET_SCALE: screen-shaped render targets from %u wide are made %g times as large", s.min_w, s.k); });
-    return s.k == 1.0 || !t ? 1.0 : nvn_tscale_of(s, &t->d);
+    return s;
 }
-static NVNcopyRegion ts_region(const tex_t *t, NVNcopyRegion r) {
-    double k = ts_of(t); if (k != 1.0) { nvn_tscale_span(&r.xoffset, &r.width, k); nvn_tscale_span(&r.yoffset, &r.height, k); }
+static int tex_init_has(const tex_t *t);
+static double ts_want(const tex_t *t) {
+    nvn_tscale s = ts_set(); if (s.k == 1.0 || fmt_compressed(t->d.format)) return 1.0;
+    double k = nvn_tscale_of(s, &t->d); return k != 1.0 && tex_init_has(t) ? 1.0 : k;
+}
+static double ts_have(const tex_t *t, id<MTLTexture> mt) {
+    nvn_tscale s = ts_set(); if (s.k == 1.0 || !t || !mt || nvn_tscale_of(s, &t->d) == 1.0) return 1.0;
+    return mt.width == nvn_tscale_len(t->d.width, s.k) && mt.height == nvn_tscale_len(t->d.height, s.k) ? s.k : 1.0;
+}
+static id<MTLTexture> tex_mtl_all(const tex_t *t);
+static double ts_of(const tex_t *t) { return ts_set().k == 1.0 || !t ? 1.0 : ts_have(t, tex_mtl_all(t)); }   // (submit thread)
+static NVNcopyRegion ts_region(double k, NVNcopyRegion r) {
+    if (k != 1.0) { nvn_tscale_span(&r.xoffset, &r.width, k); nvn_tscale_span(&r.yoffset, &r.height, k); }
     return r;
 }
 static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
@@ -3798,7 +3810,7 @@ static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
     d.pixelFormat = (MTLPixelFormat)pf;
     d.width = t->d.width ? t->d.width : 1; d.height = t->d.height ? t->d.height : 1; d.depth = 1; d.arrayLength = 1;
-    { double k = ts_of(t); if (k != 1.0) { d.width = nvn_tscale_len(t->d.width, k); d.height = nvn_tscale_len(t->d.height, k); } }
+    if (!packaged) { double k = ts_want(t); if (k != 1.0) { d.width = nvn_tscale_len(t->d.width, k); d.height = nvn_tscale_len(t->d.height, k); } }
     d.mipmapLevelCount = t->d.levels ? t->d.levels : 1;
     switch (t->d.target) {
         // 1D / 1D array are created as one-row 2D / 2D array textures: translated shaders never declare texture1d (0 in all five games' libraries) and always sample them as 2D; a Metal 1D texture bound to a texture2d argument is a type mismatch with undefined reads.
@@ -5136,9 +5148,9 @@ static int mem_any(const uint8_t *p, uint64_t n) {   // whether any byte is non-
     for (; i < n; i++) if (p[i]) return 1;
     return 0;
 }
-static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
-    if (!t->mem || !t->pool || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->has_layout || ts_of(t) != 1.0) return 0;
-    if (t->d.samples > 1 || ((int)mt.pixelFormat >= 250 && (int)mt.pixelFormat <= 262)) return 0;   // 250..262: Depth16Unorm … X24_Stencil8 (some names are macOS-only)
+static int tex_init_has(const tex_t *t) {   // whether a new GPU texture's storage holds content it starts with
+    if (!t->mem || !t->pool || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->has_layout) return 0;
+    if (t->d.samples > 1 || fmt_depth(t->d.format)) return 0;
     int no_cpu = (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) != 0, uncached = (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED) != 0;
     // COMPRESSIBLE is a memory-compression hint, not a data format. In a CPU_NO_ACCESS pool the game never writes the storage, so the memory may mean nothing to the CPU (Rhythm Heaven Groove's render
     // targets). In a pool the CPU writes the texels are plain: SD GUNDAM G GENERATION CROSS RAYS (SDK 9.4.1) sets it on every texture it creates in 0xa2 pools and writes ordinary texels into them,
@@ -5147,6 +5159,11 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
     static int flush_fill = -1; if (flush_fill < 0) { const char *e = getenv("DM_NVN_FLUSH_FILL"); flush_fill = !e || atoi(e) != 0; }
     if (!no_cpu && !uncached && (!flush_fill || !nvn_flushed(t->mem, t->L.size))) return 0;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread() || !mem_any(t->mem, t->L.size)) return 0;   // the upload batch belongs to the submit thread
+    return 1;
+}
+static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
+    if (((int)mt.pixelFormat >= 250 && (int)mt.pixelFormat <= 262) || !tex_init_has(t) || ts_have(t, mt) != 1.0) return 0;   // 250..262: Depth16Unorm … X24_Stencil8 (some names are macOS-only)
+    int no_cpu = (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) != 0, uncached = (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED) != 0;
     if (pkg_upload(t, NULL, mt, 0, nil, NULL, 0, NULL) != mt) return 0;
     int why = no_cpu ? 0 : uncached ? 1 : 2;
     static uint64_t n[3]; if (n[why]++ < 4) MLOG("initial content: ser=%llu %ux%ux%u format %#x filled from its storage, %s (%llu so far)", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format,
@@ -7125,7 +7142,7 @@ void mtl_gsb_stats(uint64_t *n, uint64_t *bytes) { *n = g_gsb_stores; *bytes = g
 static int gsb_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_GPU_STORAGE"); on = !e || atoi(e) != 0; if (!on) MLOG("DM_NVN_GPU_STORAGE=0: what the GPU writes into a texture is not written into its storage"); } return on; }
 // Whether what the GPU writes into the texture belongs in its storage
 static int gsb_target(const tex_t *t) {
-    if (!t || !gsb_on() || ts_of(t) != 1.0 || !t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY) return 0;
+    if (!t || !gsb_on() || !t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY) return 0;
     if (tex_storage_dst(t)) return 1;
     return tex_storage_ok(t, !fmt_compressed(t->d.format)) && !tex_cpu_written(t);
 }
@@ -7223,7 +7240,7 @@ static void gsb_missed(const tex_t *t, unsigned level, const char *why) {   // a
 }
 // After a GPU write into level `level`, images [slice, slice + n) (layers, or a 3D texture's depth planes), of the texture: its region r (texels; NULL for the whole level) from the host texture mt
 static void gsb_store(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r) {
-    if (!n || !mt || !gsb_target(t)) return;
+    if (!n || !mt || !gsb_target(t) || ts_have(t, mt) != 1.0) return;
     if (!gsb_host_ok(t, mt) || level >= mt.mipmapLevelCount) { gsb_missed(t, level, "the host texture does not hold its bytes"); return; }
     gsb_geo g; if (gsb_geom(t, level, slice, n, r, &g) || (16 % g.bpb)) { gsb_missed(t, level, "a region or layout the store does not take"); return; }
     if (!g.d3 && slice + n > mt.arrayLength * (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray ? 6 : 1)) return;
@@ -7249,7 +7266,7 @@ static void gsb_store_buf(const tex_t *t, unsigned level, unsigned slice, unsign
 }
 // slice: the attachment's first slice, or of a 3D texture its depth plane (gsb_store stores a 3D texture's planes from there on)
 static void rt_mirror_add(const tex_t *t, id<MTLTexture> mt, NSUInteger level, NSUInteger slice, int att) {
-    if (!mt || !gsb_target(t)) return;
+    if (!mt || !gsb_target(t) || ts_have(t, mt) != 1.0) return;
     if (!gsb_host_ok(t, mt)) { gsb_missed(t, (unsigned)level, "a render target that does not hold its bytes"); return; }
     for (int i = 0; i < g_nrtm; i++) if (g_rtm[i].t.serial == t->serial && g_rtm[i].level == level && g_rtm[i].slice == slice) return;
     if (g_nrtm == (int)(sizeof g_rtm / sizeof g_rtm[0])) { RED_ONCE(131, "more than %d render targets in storage the CPU can read in one pass: the rest are not stored into it", g_nrtm); return; }
@@ -7755,7 +7772,7 @@ static int clear_rect_zero(int i) {
     const view_t *v = &R.rt.cview[i]; int hv = R.rt.has_cview[i];
     NSUInteger lv = hv && v->set_levels ? v->base_level : 0, sl = hv && v->set_layers ? v->min_layer : 0;
     long lw = (long)MAX(mt.width >> lv, 1u), lh = (long)MAX(mt.height >> lv, 1u);
-    p_scissor q = ts_scissor(ts_of(t)); long x0 = q.x < 0 ? 0 : q.x, y0 = q.y < 0 ? 0 : q.y, x1 = (long)q.x + q.w, y1 = (long)q.y + q.h;
+    p_scissor q = ts_scissor(ts_have(t, mt)); long x0 = q.x < 0 ? 0 : q.x, y0 = q.y < 0 ? 0 : q.y, x1 = (long)q.x + q.w, y1 = (long)q.y + q.h;
     if (x1 > lw) x1 = lw; if (y1 > lh) y1 = lh;
     if (x1 <= x0 || y1 <= y0) return 1;
     size_t row = (size_t)(x1 - x0) * bpp;
@@ -19552,6 +19569,18 @@ static int rb_swap_gpu(uint64_t src, size_t row, size_t img, uint64_t dst, size_
 // Whether a copy into or out of this host texture crosses between the guest's order and Metal's for the RGB565 family: the red bit position (rb_packed_shift), 0 for other formats and for a
 // texture on a pool's buffer, which holds the guest's bits (linear and buffer textures)
 static int rb_copy_shift(const tex_t *t, id<MTLTexture> mt) { return mt.buffer ? 0 : rb_packed_shift(t->d.format); }
+static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int flags);
+static int fmt_int_or_ds(MTLPixelFormat f);
+// DM_TARGET_SCALE: a texture of the game's own size beside the scaled mt, for a buffer copy, which counts the game's texels: holding mt's picture (a copy out of it), or to be written (into)
+static id<MTLTexture> ts_plain(const tex_t *t, id<MTLTexture> mt, const NVNcopyRegion *into) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mt.pixelFormat width:t->d.width height:t->d.height mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | (mt.usage & MTLTextureUsagePixelFormatView);
+    id<MTLTexture> p = [g_dev newTextureWithDescriptor:d]; if (!p) return nil;
+    res_add(p); defer_obj_release(p);   // for this submission
+    NVNcopyRegion a = {0, 0, 0, (int)mt.width, (int)mt.height, 1}, b = {0, 0, 0, (int)t->d.width, (int)t->d.height, 1};
+    if (!into && !copy_t2t_draw(mt, p, 0, 0, 0, 0, &a, &b, !fmt_int_or_ds(mt.pixelFormat), 0)) { RED_ONCE(179, "DM_TARGET_SCALE: a buffer copy out of a scaled target of Metal format %lu is not done", (unsigned long)mt.pixelFormat); return nil; }
+    return p;
+}
 static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     rp_flush();   // Materialize pending clears before reading, matching copy_t2t.
     g_wr_epoch++; g_mdx_epoch++;
@@ -19560,6 +19589,7 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh);
     unsigned level = c->has_view && c->view.set_levels ? c->view.base_level : 0, layer0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
     if (!tex_level_ok(t, level, "texture-to-buffer copy")) return;
+    if (ts_have(c->tex, t) != 1.0 && !(t = ts_plain(c->tex, t, NULL))) return;   // read at the game's size
     const p_copy_strides *cs = copy_strides(c, size); int64_t rs = cs ? cs->row : S.copy_stride, is = cs ? cs->image : S.copy_img_stride;   // S: OP_COPY_STRIDE of an older capture
     size_t row = rs ? (size_t)rs : (size_t)((c->r.width + bw - 1) / bw) * bpb;
     size_t rows = (c->r.height + bh - 1) / bh, img = is ? (size_t)is : row * rows;   // per layer: SetCopyImageStride, else tightly packed
@@ -19646,10 +19676,17 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     mtl_finish_gpu_at(WS_READTEX);
     id<MTLBuffer> buf = [g_dev newBufferWithLength:wb * hb * nz options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
-    for (int z = 0; z < nz; z++)
+    double ts = ts_have(t, mt); id<MTLBuffer> big = nil; NVNcopyRegion tr = ts_region(ts, *r); size_t brow = (size_t)tr.width * bpb;
+    if (ts != 1.0) {   // a scaled target: the whole region, of which each of the game's texels takes the one at its centre
+        big = [g_dev newBufferWithLength:brow * (size_t)tr.height * nz options:MTLResourceStorageModeShared];
+        for (int z = 0; z < nz; z++) [b copyFromTexture:mt sourceSlice:layer0 + r->zoffset + z sourceLevel:0 sourceOrigin:MTLOriginMake(tr.xoffset, tr.yoffset, 0) sourceSize:MTLSizeMake(tr.width, tr.height, 1)
+                                               toBuffer:big destinationOffset:z * brow * tr.height destinationBytesPerRow:brow destinationBytesPerImage:brow * tr.height];
+    } else for (int z = 0; z < nz; z++)
         [b copyFromTexture:mt sourceSlice:is3d ? 0 : layer0 + r->zoffset + z sourceLevel:level sourceOrigin:MTLOriginMake(r->xoffset, r->yoffset, is3d ? r->zoffset + z : 0)
                 sourceSize:MTLSizeMake(r->width, r->height, 1) toBuffer:buf destinationOffset:z * wb * hb destinationBytesPerRow:wb destinationBytesPerImage:wb * hb];
     enc_b_end(b); [cb commit]; [cb waitUntilCompleted];
+    if (big) for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) for (size_t x = 0; x < (size_t)r->width; x++)
+        memcpy((uint8_t *)buf.contents + z * wb * hb + y * wb + x * bpb, (const uint8_t *)big.contents + z * brow * tr.height + MIN((size_t)((y + 0.5) * ts), (size_t)tr.height - 1) * brow + MIN((size_t)((x + 0.5) * ts), (size_t)tr.width - 1) * bpb, bpb);
     for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)buf.contents + z * wb * hb + y * wb, wb);
     int shift = rb_copy_shift(t, mt); if (shift) rb_swap_rows(dst, wb, hb, (size_t)nz, row, img, shift);   // into the guest's order
     }
@@ -19689,6 +19726,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh);
     unsigned level = c->has_view && c->view.set_levels ? c->view.base_level : 0, layer0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
     if (!tex_level_ok(t, level, "buffer-to-texture copy")) return;
+    id<MTLTexture> scaled = nil; if (ts_have(c->tex, t) != 1.0) { scaled = t; if (!(t = ts_plain(c->tex, t, &c->r))) return; }   // written at the game's size, then drawn into the larger one
     const p_copy_strides *cs = copy_strides(c, size); int64_t rs = cs ? cs->row : S.copy_stride, is = cs ? cs->image : S.copy_img_stride;   // S: OP_COPY_STRIDE of an older capture
     size_t row = rs ? (size_t)rs : (size_t)((c->r.width + bw - 1) / bw) * bpb;
     size_t rows = (c->r.height + bh - 1) / bh, img = is ? (size_t)is : row * rows;   // per layer: SetCopyImageStride, else tightly packed
@@ -19732,6 +19770,8 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     // World's texture streamer (Unreal's RHIAsyncReallocateTexture2D) copies resident levels on the GPU into a texture it fills from the CPU, uploaded from its storage; Star Fox streams
     // BC7 arrays a level of a layer per copy; LEGO Star Wars: The Skywalker Saga fills BC6H volumes a slice per copy and moves them by copying their storage (GitHub #1856)
     gsb_store_buf(c->tex, level, is3d ? (unsigned)c->r.zoffset : layer0 + (unsigned)c->r.zoffset, (unsigned)nz, &c->r, gsrc, grow, gimg);
+    if (scaled) { NVNcopyRegion one = c->r, big; one.zoffset = 0; one.depth = 1; big = ts_region(ts_have(c->tex, scaled), one);
+        if (!copy_t2t_draw(t, scaled, 0, 0, 0, layer0 + (unsigned)c->r.zoffset, &one, &big, !fmt_int_or_ds(t.pixelFormat), 0)) RED_ONCE(179, "DM_TARGET_SCALE: a buffer copy into a scaled target of Metal format %lu is not done", (unsigned long)t.pixelFormat); }
     if (paired) bcp_after(c->tex, level, &c->r);
 }
 
@@ -21023,17 +21063,15 @@ void mtl_exec(const uint8_t *p) {
                 state_op(h.op, a); tf_state_gpu(b); break; }
             case OP_PRIM_RESTART: state_op(h.op, a); break;
             case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a); break;
-            case OP_COPY_B2T: case OP_COPY_T2B: { const p_copy_b2t *b = a;
-                if (ts_of(b->tex) != 1.0) { RED_ONCE(179, "DM_TARGET_SCALE: a buffer copy %s a scaled %ux%u target is not done", h.op == OP_COPY_B2T ? "into" : "from", b->tex->d.width, b->tex->d.height); break; }
-                if (h.op == OP_COPY_B2T) copy_b2t(b, h.size); else copy_t2b(b, h.size);
-                break; }
+            case OP_COPY_B2T: copy_b2t(a, h.size); break;
+            case OP_COPY_T2B: copy_t2b(a, h.size); break;
             case OP_COPY_T2T: { const p_copy_t2t *b = a;
-                if (ts_of(b->src) == 1.0 && ts_of(b->dst) == 1.0) { copy_t2t(b); break; }
-                p_copy_t2t k = *b; k.sr = ts_region(b->src, b->sr); k.dr = ts_region(b->dst, b->dr);   // a copy between sizes made at different factors is a scaling one
+                double ks = ts_of(b->src), kd = ts_of(b->dst); if (ks == 1.0 && kd == 1.0) { copy_t2t(b); break; }
+                p_copy_t2t k = *b; k.sr = ts_region(ks, b->sr); k.dr = ts_region(kd, b->dr);   // a copy between sizes made at different factors is a scaling one
                 if (k.sr.width != k.dr.width && !((b->flags | k.flags) & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && !(b->flags & DM_COPY_RESOLVE)) k.flags |= NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
                 copy_t2t(&k); break; }
             case OP_DRAW_TEX: draw_tex(a); break;
-            case OP_CLEAR_TEX: { p_clear_tex k = *(const p_clear_tex *)a; k.r = ts_region(k.tex, k.r); clear_tex(&k); break; }
+            case OP_CLEAR_TEX: { p_clear_tex k = *(const p_clear_tex *)a; k.r = ts_region(ts_of(k.tex), k.r); clear_tex(&k); break; }
             case OP_DLSS: dlss_eval(a); break;
             case OP_AS_BUILD: as_exec_build(a); break;
             case OP_AS_COPY: as_exec_copy(a); break;
@@ -22736,7 +22774,7 @@ static uint64_t snap_take(const tex_t *t) {
 }
 // copy (may be NULL): the g_snap_ev value of the snapshot copy this present took, 0 when it took none (mtl_present_wait_texture)
 static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, uint64_t *copy) {
-    int tc[4]; double tscale = crop ? ts_of(t) : 1.0;
+    int tc[4]; double tscale = crop ? ts_have(t, tex_made(t)) : 1.0;
     if (tscale != 1.0) { memcpy(tc, crop, sizeof tc); nvn_tscale_span(&tc[0], &tc[2], tscale); nvn_tscale_span(&tc[1], &tc[3], tscale); crop = tc; }
     atomic_store(&dm_present_ns, now_ns()); if (copy) *copy = 0;
     if (g_classic || atomic_load(&g_present_discard) || atomic_load(&g_present_suspended)) return 0;

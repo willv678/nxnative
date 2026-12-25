@@ -18,7 +18,9 @@ int main(void) {
     d = tex(640, 360, 0xc); CHECK(nvn_tscale_of(s, &d) == 2.0 && nvn_tscale_of(t, &d) == 1.0, "the least width");
     d = tex(1920, 1088, 0xc); CHECK(nvn_tscale_of(s, &d) == 2.0, "a height rounded to a block");
     d = tex(1280, 720, 0x1); CHECK(nvn_tscale_of(s, &d) == 2.0, "a window texture");
-    d = tex(1280, 720, 0x4); CHECK(nvn_tscale_of(s, &d) == 1.0, "a picture, not a target");
+    d = tex(1280, 720, 0); CHECK(nvn_tscale_of(s, &d) == 2.0, "a target without flags");
+    d.target = 4; CHECK(nvn_tscale_of(s, &d) == 2.0, "an array of one layer"); d.depth = 2; CHECK(nvn_tscale_of(s, &d) == 1.0, "of two");
+    d = tex(1280, 720, 0xc); d.samples = 4; CHECK(nvn_tscale_of(s, &d) == 1.0, "multisample");
     d = tex(1280, 720, 0x18); CHECK(nvn_tscale_of(s, &d) == 1.0, "linear");
     d = tex(2048, 2048, 0xc); CHECK(nvn_tscale_of(s, &d) == 1.0, "a shadow map");
     d = tex(1280, 720, 0xc); d.levels = 4; CHECK(nvn_tscale_of(s, &d) == 1.0, "mip levels");

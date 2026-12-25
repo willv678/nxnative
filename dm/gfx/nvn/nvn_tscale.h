@@ -21,11 +21,12 @@ static inline nvn_tscale nvn_tscale_parse(const char *e) {
     s.k = k; if (n == 2) s.min_w = w;
     return s;
 }
-// The factor a texture is made at: a 2D colour or depth target of one level in the screen's shape (16:9 within 5 %, which takes sizes rounded to a block), from min_w wide.
-// COMPRESSIBLE is what a game sets on the targets it draws into, DISPLAY on those it shows; a linear texture lies in the game's memory row by row and stays as it is
+// The factor a GPU texture is made at: a 2D one (or an array of one layer) of one level in the screen's shape (16:9 within 5 %, which takes sizes rounded to a block), from min_w wide.
+// No flag tells a target from a picture (Super Mario Odyssey's depth targets have none), and a picture copied in is only drawn larger; a linear texture lies in the game's memory row by
+// row and stays as it is
 static inline double nvn_tscale_of(nvn_tscale s, const nvn_texdesc *d) {
-    enum { DISPLAY = 0x1, COMPRESSIBLE = 0x8, LINEAR = 0x10, SPARSE = 0x20, LINEAR_RT = 0x40 };
-    if (s.k == 1.0 || d->target != 1 || d->levels > 1 || d->depth > 1 || !(d->flags & (DISPLAY | COMPRESSIBLE)) || (d->flags & (LINEAR | SPARSE | LINEAR_RT))) return 1.0;
+    enum { LINEAR = 0x10, SPARSE = 0x20, LINEAR_RT = 0x40 };
+    if (s.k == 1.0 || (d->target != 1 && d->target != 4) || d->levels > 1 || d->depth > 1 || d->samples > 1 || (d->flags & (LINEAR | SPARSE | LINEAR_RT))) return 1.0;
     if (d->width < s.min_w || !d->height || fabs((double)d->width / d->height / (16.0 / 9.0) - 1.0) > 0.05) return 1.0;
     return s.k;
 }
