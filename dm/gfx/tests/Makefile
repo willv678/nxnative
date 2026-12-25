@@ -314,6 +314,8 @@ t_lod_clamp: $(OBJ_DIR)/t/t_lod_clamp.m.o $(MTL_T_OBJ)
 check_t_lod_clamp: t_lod_clamp
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_lod_clamp
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_lod_clamp
+t_tscale: t_tscale.c ../nvn/nvn_tscale.h ../nvn/nvn_tex.h
+	clang -O1 -Wall -Wextra -Werror -o $@ t_tscale.c
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h

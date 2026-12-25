@@ -29,6 +29,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #endif
 #include "nvn_aniso.h"
 #include "nvn_gmem_map.h"
+#include "nvn_tscale.h"
 #include "nvn_mtl.h"
 #import "nvn_gpuarchiver.h"
 #include "nvn_queue.h"
@@ -6871,7 +6872,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static _Atomic int g_red_once[212];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static _Atomic int g_red_once[213];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!atomic_fetch_add_explicit(&g_red_once[k], 1, memory_order_relaxed)) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -7469,6 +7470,16 @@ static uint32_t gpu_samples(uint32_t n) {
     }
     return h;
 }
+// DM_TARGET_SCALE (nvn_tscale.h): the factor a texture's Metal texture is made at, 1 for all but the screen-sized targets while the switch is on
+static double ts_of(const tex_t *t) {
+    static nvn_tscale s; static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = nvn_tscale_parse(getenv("DM_TARGET_SCALE")); if (s.k != 1.0) MLOG("DM_TARGET_SCALE: screen-shaped render targets from %u wide are made %g times as large", s.min_w, s.k); });
+    return s.k == 1.0 || !t ? 1.0 : nvn_tscale_of(s, &t->d);
+}
+static NVNcopyRegion ts_region(const tex_t *t, NVNcopyRegion r) {
+    double k = ts_of(t); if (k != 1.0) { nvn_tscale_span(&r.xoffset, &r.width, k); nvn_tscale_span(&r.yoffset, &r.height, k); }
+    return r;
+}
 static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     uint32_t pf = 0; uint8_t swz[4];
     if (!nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf) { RED_ONCE(0, "texture format %#x has no Metal equivalent (first case)", t->d.format); return nil; }
@@ -7477,6 +7488,7 @@ static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
     d.pixelFormat = (MTLPixelFormat)pf;
     d.width = t->d.width ? t->d.width : 1; d.height = t->d.height ? t->d.height : 1; d.depth = 1; d.arrayLength = 1;
+    { double k = ts_of(t); if (k != 1.0) { d.width = nvn_tscale_len(t->d.width, k); d.height = nvn_tscale_len(t->d.height, k); } }
     d.mipmapLevelCount = t->d.levels ? t->d.levels : 1;
     switch (t->d.target) {
         // 1D / 1D array are created as one-row 2D / 2D array textures: translated shaders never declare texture1d (0 in all five games' libraries) and always sample them as 2D; a Metal 1D texture bound to a texture2d argument is a type mismatch with undefined reads.
@@ -9587,7 +9599,7 @@ static int storage_has_nonfinite(const tex_t *t, id<MTLTexture> mt, const uint8_
     return 0;
 }
 static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
-    if (!t->mem || !t->pool || t->has_layout) return 0;
+    if (!t->mem || !t->pool || t->has_layout || ts_of(t) != 1.0) return 0;
     int sparse = nvn_sparse_pool(t->pool);
     if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && (!sparse || (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE))) return 0;
     if (t->d.samples > 1 || ((int)mt.pixelFormat >= 250 && (int)mt.pixelFormat <= 262)) return 0;   // 250..262: Depth16Unorm … X24_Stencil8 (some names are macOS-only)
@@ -12202,6 +12214,10 @@ static struct {
     p_scissor sc; int has_sc;
     uint8_t dup_prefer;   // preferred attached slots when R.rt aliases one subresource at several colour slots (rt_dup_omit)
 } R;
+static p_scissor ts_scissor(double k) {   // the scissor in the texels of a target made at k
+    p_scissor q = R.sc; if (k != 1.0) { nvn_tscale_span(&q.x, &q.w, k); nvn_tscale_span(&q.y, &q.h, k); }
+    return q;
+}
 
 static id<MTL4RenderCommandEncoder> g_enc;
 // Segment timestamps keep a GPU boundary every cut_draws() draws, a relaxed timestamp in a counter heap, even when sub_cut keeps the command buffer open (it commits only once the GPU
@@ -12235,7 +12251,7 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
 static int enc_open(void) { return g_enc != nil; }
 // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
 static struct { uint32_t cfmt[8], dfmt, sfmt, nvn_dfmt, samples; int hd, hs; uint8_t has_color; NSUInteger tw, th; uint64_t serial; int layered;
-    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint64_t att_bytes; uint8_t dup_omit; } g_pass;
+    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint64_t att_bytes; uint8_t dup_omit; double ts; } g_pass;   // ts: the factor its targets are made at (ts_of)
 static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
 // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
 // with nothing between them but state, uniform updates and draws (no game barrier, clear, copy or dispatch: sm_scan), run as one layered pass. Each draw reaches its layer through a vertex
@@ -12494,7 +12510,7 @@ static uint64_t g_gsb_stores, g_gsb_bytes;
 void mtl_gsb_stats(uint64_t *n, uint64_t *bytes) { *n = g_gsb_stores; *bytes = g_gsb_bytes; }   // hle_nvn.c's power line
 // Whether what the GPU writes into the texture belongs in its storage
 static int gsb_target(const tex_t *t) {
-    if (!t || !t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY) return 0;
+    if (!t || ts_of(t) != 1.0 || !t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY) return 0;
     if (tex_storage_dst(t)) return 1;
     int unc = !fmt_compressed(t->d.format);
     if (tex_storage_ok(t, unc)) return !tex_cpu_written(t);
@@ -13430,6 +13446,13 @@ static void *rp_begin_ex_(int clear_only) {
            R.rt.has_dview && R.rt.dview.set_format ? R.rt.dview.format : 0, g_pass.dfmt, g_pass.sfmt, g_pass.hd, g_pass.hs, clear_only);
         if (dt || stt) g_pass.samples = (uint32_t)(dt ? dt : stt).sampleCount;
         pass_dims(pd, att_mask, &g_pass.tw, &g_pass.th);
+        // Metal draws the area all attachments share, so the pass takes the smallest factor among them
+        g_pass.ts = 0; double ts_big = 1;
+        for (int i = 0; i <= 8; i++) { const tex_t *a = i == 8 ? R.rt.depth : i < R.rt.n ? R.rt.color[i] : NULL; if (!a) continue;
+            double k = ts_of(a); if (!g_pass.ts || k < g_pass.ts) g_pass.ts = k; if (k > ts_big) ts_big = k; }
+        if (!g_pass.ts) g_pass.ts = 1;
+        if (g_pass.ts != ts_big) { static int nl; if (nl++ < 4) MLOG("DM_TARGET_SCALE: a pass has targets made at %g and %g, drawn at the smaller (colour %ux%u, depth %ux%u)", ts_big, g_pass.ts,
+            R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.width : 0, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.height : 0, R.rt.depth ? R.rt.depth->d.width : 0, R.rt.depth ? R.rt.depth->d.height : 0); }
         g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = ED_DBND; g_ed.dbnd[0] = 0; g_ed.dbnd[1] = 1; g_ed_dirty = ED_ALL_DYN;   // the new encoder starts with the depth bounds test off
         g_pass_fb_bar = g_fb_bar; g_rp.rt_sub_ever = 0;
     }
@@ -13515,7 +13538,7 @@ static int clear_rect_zero(int i) {
     const view_t *v = &R.rt.cview[i]; int hv = R.rt.has_cview[i];
     NSUInteger lv = hv && v->set_levels ? v->base_level : 0, sl = hv && v->set_layers ? v->min_layer : 0;
     long lw = (long)MAX(mt.width >> lv, 1u), lh = (long)MAX(mt.height >> lv, 1u);
-    long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
+    p_scissor q = ts_scissor(ts_of(t)); long x0 = q.x < 0 ? 0 : q.x, y0 = q.y < 0 ? 0 : q.y, x1 = (long)q.x + q.w, y1 = (long)q.y + q.h;
     if (x1 > lw) x1 = lw; if (y1 > lh) y1 = lh;
     if (x1 <= x0 || y1 <= y0) return 1;
     size_t row = (size_t)(x1 - x0) * bpp;
@@ -31388,7 +31411,7 @@ static int scr_proof(NvProg *pr, int locn, NSUInteger W, NSUInteger H) {
     if (!vs || locn < 0 || locn >= 32 || !(vs->rf.scr_locn >> locn & 1) || pr->sh[2] || pr->sh[3] || pr->sh[4]) return 0;
     if (g_queue_origin_ll || vp_origin_ll()) return 0;
     if (S.vp_sw[0][0] || S.vp_sw[0][1] || S.vp_sw[0][2] || S.vp_sw[0][3]) return 0;
-    return !S.has_vp || (S.vp[0][0] == 0 && S.vp[0][1] == 0 && S.vp[0][2] == (float)W && S.vp[0][3] == (float)H);
+    return !S.has_vp || (S.vp[0][0] == 0 && S.vp[0][1] == 0 && (float)(S.vp[0][2] * g_pass.ts) == (float)W && (float)(S.vp[0][3] * g_pass.ts) == (float)H);
 }
 // One draw of the later pass: verify and produce the specialization. Returns 0 = cannot be proven (the caller ends the merged render pass and reopens with the original targets)
 // Diagnostic DM_NVN_KEYDUMP=<fragment shader key prefix>[:<count, default 6>[:<frame interval>]]: watch only this class of draws (for real devices; no frame number to guess). The first N matching draws force PASSDUMP's per-binding lines on (K / B / d:
@@ -32135,7 +32158,7 @@ static void fbd_draw_note(NvProg *pr, MTLPrimitiveType mp, MTLScissorRect sc, in
     long x0 = (long)sc.x, y0 = (long)sc.y, x1 = (long)(sc.x + sc.width), y1 = (long)(sc.y + sc.height);
     // Point sprites are clipped by Metal to the scissor rect, not the viewport: only clip to viewport +/- 8 px for non-point primitives.
     if (mp != MTLPrimitiveTypePoint && S.has_vp) {
-        double vx = S.vp[0][0], vy = S.vp[0][1], vw = S.vp[0][2], vh = S.vp[0][3];
+        double vx = S.vp[0][0] * g_pass.ts, vy = S.vp[0][1] * g_pass.ts, vw = S.vp[0][2] * g_pass.ts, vh = S.vp[0][3] * g_pass.ts;
         if (!(vx == vx && vy == vy && vw == vw && vh == vh) || fabs(vx) > 1e7 || fabs(vy) > 1e7 || fabs(vw) > 1e7 || fabs(vh) > 1e7) { fbd_full_pass(); return; }
         x0 = MAX(x0, (long)floor(MIN(vx, vx + vw)) - 8); x1 = MIN(x1, (long)ceil(MAX(vx, vx + vw)) + 8);
         y0 = MAX(y0, (long)floor(MIN(vy, vy + vh)) - 8); y1 = MIN(y1, (long)ceil(MAX(vy, vy + vh)) + 8);
@@ -33202,12 +33225,12 @@ static void fsm_attach(MTL4RenderPassDescriptor *pd) {
 // stencil target, no blending, logic operation, alpha test or storage writes). 1 drawn, 0 not (the replay draws it where it is), -1 the pass ended
 static int fsm_encode(id<MTL4RenderCommandEncoder> en, NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     NSUInteger tw = g_pass.tw, th = g_pass.th;
-    MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw, th, 0, 1};
+    MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0] * g_pass.ts, S.vp[0][1] * g_pass.ts, S.vp[0][2] * g_pass.ts, S.vp[0][3] * g_pass.ts, S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw, th, 0, 1};
     if (vp_origin_ll()) { v.originY += v.height; v.height = -v.height; }
     { uint32_t sw; memcpy(&sw, S.vp_sw[0], 4); if (sw == 0x100) { v.originY += v.height; v.height = -v.height; } else if (sw) return 0; }
     MTLScissorRect sc = {0, 0, tw, th};
     if (R.has_sc && !S.rast_discard) {
-        long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y <= 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
+        p_scissor q = ts_scissor(g_pass.ts); long x0 = q.x < 0 ? 0 : q.x, y0 = q.y <= 0 ? 0 : q.y, x1 = (long)q.x + q.w, y1 = (long)q.y + q.h;
         if (x1 > (long)tw) x1 = (long)tw; if (y1 > (long)th) y1 = (long)th;
         if (x1 <= x0 || y1 <= y0) return 0;
         sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
@@ -35784,7 +35807,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             }
             // Viewport / scissor (clamped within the target size)
             if (ed_need & ED_VP) {
-                MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw, th, 0, 1};
+                MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0] * g_pass.ts, S.vp[0][1] * g_pass.ts, S.vp[0][2] * g_pass.ts, S.vp[0][3] * g_pass.ts, S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw, th, 0, 1};
                 if (vp_oll) { v.originY += v.height; v.height = -v.height; }   // the viewport command's recording device origin
                 // Viewport swizzle: NEGATIVE_Y negates clip y, the same as the viewport flipped about its centre; facing is decided after it on the GPU as in Metal, so the winding stays.
                 // Other swizzles (axis exchanges, negated x / z / w) are no viewport change and are drawn unswizzled
@@ -35797,7 +35820,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             if (ed_need & ED_SC) {
                 MTLScissorRect sc = {0, 0, tw, th};
                 if (R.has_sc && !S.rast_discard) {   // raster state cannot suppress vertex storage writes
-                    long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y <= 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
+                    p_scissor q = ts_scissor(g_pass.ts); long x0 = q.x < 0 ? 0 : q.x, y0 = q.y <= 0 ? 0 : q.y, x1 = (long)q.x + q.w, y1 = (long)q.y + q.h;
                     if (x1 > (long)tw) x1 = tw; if (y1 > (long)th) y1 = th;
                     if (x1 <= x0 || y1 <= y0) { PD("Z %llu draw skipped: empty scissor (%d,%d %dx%d, target %lux%lu)", g_stat_pass, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw, (unsigned long)th); return; }
                     sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
@@ -39062,6 +39085,10 @@ static int mip_batch_pf_ok(MTLPixelFormat pf) {
 // Coalesce consecutive full-level linear mipmap downsamples (lv -> lv+1 -> ... -> lv+n) on the same slice of a
 // 2D/array/cube single-sample color texture into one Metal 4 generateMipmapsForTexture: call on a level/slice view.
 // Avoids opening N separate render passes (each with MTLStageAll barriers and views) when engines generate mip chains via CopyTextureToTexture.
+static int ts_buf_copy(const tex_t *t, const char *way) {   // buffer copies of a target made larger are left out
+    if (ts_of(t) == 1.0) return 0;
+    RED_ONCE(212, "DM_TARGET_SCALE: a buffer copy %s a scaled %ux%u target is not done", way, t->d.width, t->d.height); return 1;
+}
 static const uint8_t *copy_t2t_mip_batch(const uint8_t *p) {
     const tex_t *t0 = NULL;
     unsigned sl0 = 0, slice0 = 0;
@@ -39073,7 +39100,7 @@ static const uint8_t *copy_t2t_mip_batch(const uint8_t *p) {
         if (h.op != OP_COPY_T2T || h.size < sizeof h + sizeof(p_copy_t2t)) break;
         const p_copy_t2t *c = (const void *)(next + sizeof h);
         const tex_t *s = c->src, *d = c->dst;
-        if (!s || !d || !s->serial || s->serial != d->serial ||
+        if (!s || !d || !s->serial || s->serial != d->serial || ts_of(s) != 1.0 ||
             s->magic != MAGIC('T', 'E', 'X', 0) || d->magic != MAGIC('T', 'E', 'X', 0)) break;
         if ((c->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) == 0 ||
             (c->flags & ~(NVN_COPY_FLAGS_ENGINE_2D_BIT | NVN_COPY_FLAGS_LINEAR_FILTER_BIT)) != 0) break;
@@ -39149,7 +39176,7 @@ static const uint8_t *clear_tex_batch(const uint8_t *p) {
         if (h.op != OP_CLEAR_TEX || h.size < sizeof h + sizeof(p_clear_tex)) break;
         const p_clear_tex *c = (const void *)(next + sizeof h);
         const tex_t *t = c->tex;
-        if (!t || t->magic != MAGIC('T', 'E', 'X', 0) || (t->pool && t->pool->magic != MAGIC('P', 'O', 'O', 'L')) ||
+        if (!t || t->magic != MAGIC('T', 'E', 'X', 0) || ts_of(t) != 1.0 || (t->pool && t->pool->magic != MAGIC('P', 'O', 'O', 'L')) ||
             t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 || fmt_depth(t->d.format) || nvn_fmt_bc(t->d.format) ||
             (c->has_view && (c->view.set_format || (c->view.set_levels && c->view.base_level) || (c->view.set_layers && c->view.min_layer))) ||
             c->r.xoffset || c->r.yoffset || c->r.zoffset || c->r.depth != 1 || gsb_target(t)) break;
@@ -39377,7 +39404,7 @@ static id<MTLDepthStencilState> clr_dss(int dw, unsigned sm) {   // depth ALWAYS
 static int clr_scissor(MTLScissorRect *sc) {   // the clear's scissor in the open pass, clamped as for draws; 0 = empty
     NSUInteger tw = g_pass.tw, th = g_pass.th; *sc = (MTLScissorRect){0, 0, tw, th};
     if (!R.has_sc) return tw && th;
-    long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
+    p_scissor q = ts_scissor(g_pass.ts); long x0 = q.x < 0 ? 0 : q.x, y0 = q.y < 0 ? 0 : q.y, x1 = (long)q.x + q.w, y1 = (long)q.y + q.h;
     if (x1 > (long)tw) x1 = (long)tw; if (y1 > (long)th) y1 = (long)th;
     if (x1 <= x0 || y1 <= y0) return 0;
     *sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}; return 1;
@@ -40125,17 +40152,23 @@ void mtl_exec(const uint8_t *p) {
                 state_op(h.op, a); tf_state_gpu(b); break; }
             case OP_PRIM_RESTART: state_op(h.op, a); break;
             case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a); break;
-            case OP_COPY_B2T: g_fb_tiled_bar = 0; copy_b2t(a, h.size); break;
-            case OP_COPY_T2B: g_fb_tiled_bar = 0; copy_t2b(a, h.size); break;
+            case OP_COPY_B2T: g_fb_tiled_bar = 0; if (!ts_buf_copy(((const p_copy_b2t *)a)->tex, "into")) copy_b2t(a, h.size); break;
+            case OP_COPY_T2B: g_fb_tiled_bar = 0; if (!ts_buf_copy(((const p_copy_b2t *)a)->tex, "from")) copy_t2b(a, h.size); break;
             case OP_COPY_T2T: {
-                g_fb_tiled_bar = 0;
+                g_fb_tiled_bar = 0; const p_copy_t2t *b = a;
+                if (ts_of(b->src) != 1.0 || ts_of(b->dst) != 1.0) {   // a copy between sizes made at different factors is a scaling one
+                    p_copy_t2t k = *b; k.sr = ts_region(b->src, b->sr); k.dr = ts_region(b->dst, b->dr);
+                    if (k.sr.width != k.dr.width && !((b->flags | k.flags) & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && !(b->flags & DM_COPY_RESOLVE)) k.flags |= NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
+                    copy_t2t(&k); break;
+                }
                 const uint8_t *next = copy_t2t_mip_batch(p);
                 if (next != p) { p = next; continue; }
                 copy_t2t(a);
                 break; }
             case OP_DRAW_TEX: g_fb_tiled_bar = 0; draw_tex(a); break;
             case OP_CLEAR_TEX: {
-                g_fb_tiled_bar = 0;
+                g_fb_tiled_bar = 0; const p_clear_tex *b = a;
+                if (ts_of(b->tex) != 1.0) { p_clear_tex k = *b; k.r = ts_region(k.tex, k.r); clear_tex(&k); break; }
                 const uint8_t *next = clear_tex_batch(p);
                 if (next != p) { p = next; continue; }
                 clear_tex(a);
@@ -42927,6 +42960,8 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
 }
 // copy (may be NULL): the g_snap_ev value of the snapshot copy this present took, 0 when it took none (mtl_present_wait_texture)
 static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, unsigned flags, uint64_t *copy) {
+    int tc[4]; double tscale = crop ? ts_of(t) : 1.0;
+    if (tscale != 1.0) { memcpy(tc, crop, sizeof tc); nvn_tscale_span(&tc[0], &tc[2], tscale); nvn_tscale_span(&tc[1], &tc[3], tscale); crop = tc; }
     atomic_store(&dm_present_ns, now_ns()); if (copy) *copy = 0;
     if (!t || !t->serial || g_classic || atomic_load(&g_present_discard) || atomic_load(&g_present_suspended)) return 0;
     // Resolve the concrete Metal texture here rather than lazily on the display thread:
