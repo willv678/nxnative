@@ -107,11 +107,11 @@ static void probe_dump_once(void) {
     fwrite(m->base + strtoull(o, 0, 16), 1, strtoull(n, 0, 16), fp); fclose(fp);
     LOG("probe dump %s+%s length %s → %s", mod, o, n, f ? f : def);
 }
-// DM_PROBE_COUNT=<module>:<file of hex offsets, one a line>,<output file>: in how many frames does each of these instructions run? Up to 8192 of them. Each holds a brk that the first
+// DM_PROBE_COUNT=<module>:<file of hex offsets, one a line>,<output file>: in how many frames does each of these instructions run? Up to 16384 of them. Each holds a brk that the first
 // thread to reach it takes out again, so a site costs one trap a frame however often it runs; a thread puts them back when the next frame starts. Once a second it appends a line
 // `F <seconds> <frames so far>` and, for every site that ran since the last one, `<offset> <frames it ran in so far>`. Found out this way: which per-frame steps run on every frame
 // (Bayonetta at 120). Code is written through a second, writable mapping, so its pages stay executable for the other threads.
-#define MAX_COUNT 8192
+#define MAX_COUNT 16384
 static struct { uint64_t off; uint32_t *at, *w, orig; _Atomic uint32_t armed; _Atomic uint32_t frames; uint32_t told; } *g_cnt; static int g_ncnt; static FILE *g_cntf;
 static int count_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 static int count_hit(ucontext_t *uc) {
@@ -145,7 +145,7 @@ static void count_install(const char *spec) {
     *c++ = 0; *o++ = 0; module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, b)) m = &g_mod[i];
     if (!m) die("DM_PROBE_COUNT: no such module %s", b);
     FILE *in = fopen(c, "r"); if (!in) die("DM_PROBE_COUNT: cannot read %s", c);
-    static uint64_t off[MAX_COUNT]; int n = 0; char l[64]; while (n < MAX_COUNT && fgets(l, sizeof l, in)) { uint64_t v = strtoull(l, NULL, 16); if (v) off[n++] = v; } fclose(in);
+    static uint64_t off[MAX_COUNT]; int n = 0; char l[64]; while (fgets(l, sizeof l, in)) { uint64_t v = strtoull(l, NULL, 16); if (v && n == MAX_COUNT) die("DM_PROBE_COUNT: more than %d offsets in %s", MAX_COUNT, c); if (v) off[n++] = v; } fclose(in);
     if (!(g_cntf = fopen(o, "w"))) die("DM_PROBE_COUNT: cannot write %s", o);
     qsort(off, (size_t)n, sizeof *off, count_cmp); g_cnt = calloc((size_t)n + 1, sizeof *g_cnt);
     uint64_t pg = 0; uint8_t *al = NULL; int left = 0;
