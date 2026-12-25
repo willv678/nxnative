@@ -360,6 +360,7 @@ DM_PREV_PROGRAM	switch	What `oe::GetPreviousProgramIndex` answers (default -1, s
 DM_PREWARM_UPLOAD_URL	switch	`=<url>` (`pack_app.py`, `build_ipa.sh`): overrides `dm/services/prewarm-inbox/endpoint.txt` as `DMPrewarmUploadURL` in the packaged app's `Info.plist` for automatic NVN `pso_user.tsv` uploads (empty disables embedding a URL)
 DM_PROBE	diagnostic	`=module:offset,…` (Mac only): puts a `brk` at each guest address and on every hit prints the thread, registers, strings they point to and a backtrace, then runs the original instruction
 DM_PROBE_ALL	diagnostic	Set: probe hits (`DM_PROBE`) also print x8–x18
+DM_PROBE_COUNT	diagnostic	`=<module>:<file of hex offsets>,<output file>`: in how many frames each of up to 8192 instructions runs, written once a second; one trap per place and frame
 DM_PROBE_DUMP	diagnostic	`=module:offset:length[:file]`: on the first hit of any probe, writes that range of guest memory to a file (default `run/<platform>/probe_dump.bin`)
 DM_PROBE_EVERY	diagnostic	`=N`: every guest probe hit inside `DM_PROBE_FRAMES` counts, every N-th prints (its `#` is then the true hit count, for rates); `DM_PROBE_LIMIT` caps the printed ones
 DM_PROBE_FRAMES	diagnostic	Presented frame or inclusive `start-end` range in which guest probes print observations

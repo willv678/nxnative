@@ -107,7 +107,66 @@ static void probe_dump_once(void) {
     fwrite(m->base + strtoull(o, 0, 16), 1, strtoull(n, 0, 16), fp); fclose(fp);
     LOG("probe dump %s+%s length %s → %s", mod, o, n, f ? f : def);
 }
+// DM_PROBE_COUNT=<module>:<file of hex offsets, one a line>,<output file>: in how many frames does each of these instructions run? Up to 8192 of them. Each holds a brk that the first
+// thread to reach it takes out again, so a site costs one trap a frame however often it runs; a thread puts them back when the next frame starts. Once a second it appends a line
+// `F <seconds> <frames so far>` and, for every site that ran since the last one, `<offset> <frames it ran in so far>`. Found out this way: which per-frame steps run on every frame
+// (Bayonetta at 120). Code is written through a second, writable mapping, so its pages stay executable for the other threads.
+#define MAX_COUNT 8192
+static struct { uint64_t off; uint32_t *at, *w, orig; _Atomic uint32_t armed; _Atomic uint32_t frames; uint32_t told; } *g_cnt; static int g_ncnt; static FILE *g_cntf;
+static int count_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+static int count_hit(ucontext_t *uc) {
+    uint64_t pc = uc->uc_mcontext->__ss.__pc; int lo = 0, hi = g_ncnt - 1;
+    while (lo <= hi) {
+        int k = (lo + hi) / 2; uint64_t a = (uint64_t)(uintptr_t)g_cnt[k].at;
+        if (a == pc) {
+            if (atomic_exchange(&g_cnt[k].armed, 0)) { atomic_fetch_add(&g_cnt[k].frames, 1); __atomic_store_n(g_cnt[k].w, g_cnt[k].orig, __ATOMIC_RELEASE); }
+            sys_icache_invalidate(g_cnt[k].at, 4); return 1;        // run the instruction itself now (also for a thread that still saw the brk)
+        }
+        if (a < pc) lo = k + 1; else hi = k - 1;
+    }
+    return 0;
+}
+static void *count_thread(void *arg) {
+    (void)arg; pthread_setname_np("dm_probe_count"); uint64_t last = dm_guest_frame(), n = 0, t0 = now_ns(), tell = t0;
+    for (;;) {
+        usleep(250); uint64_t f = dm_guest_frame(); if (f == last) continue;
+        last = f; n++;
+        for (int i = 0; i < g_ncnt; i++) if (!atomic_load(&g_cnt[i].armed)) {
+            atomic_store(&g_cnt[i].armed, 1); __atomic_store_n(g_cnt[i].w, 0xD43E0000u, __ATOMIC_RELEASE); sys_icache_invalidate(g_cnt[i].at, 4); }
+        uint64_t t = now_ns(); if (t - tell < 1000000000ull) continue;
+        tell = t; fprintf(g_cntf, "F %.2f %llu\n", (t - t0) / 1e9, (unsigned long long)n);
+        for (int i = 0; i < g_ncnt; i++) { uint32_t c = atomic_load(&g_cnt[i].frames); if (c != g_cnt[i].told) { fprintf(g_cntf, "%llx %u\n", (unsigned long long)g_cnt[i].off, c); g_cnt[i].told = c; } }
+        fflush(g_cntf);
+    }
+    return NULL;
+}
+static void count_install(const char *spec) {
+    char b[2048]; strlcpy(b, spec, sizeof b); char *c = strchr(b, ':'), *o = c ? strrchr(c, ',') : NULL; if (!o) die("DM_PROBE_COUNT format: module:offsets file,output file");
+    *c++ = 0; *o++ = 0; module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, b)) m = &g_mod[i];
+    if (!m) die("DM_PROBE_COUNT: no such module %s", b);
+    FILE *in = fopen(c, "r"); if (!in) die("DM_PROBE_COUNT: cannot read %s", c);
+    static uint64_t off[MAX_COUNT]; int n = 0; char l[64]; while (n < MAX_COUNT && fgets(l, sizeof l, in)) { uint64_t v = strtoull(l, NULL, 16); if (v) off[n++] = v; } fclose(in);
+    if (!(g_cntf = fopen(o, "w"))) die("DM_PROBE_COUNT: cannot write %s", o);
+    qsort(off, (size_t)n, sizeof *off, count_cmp); g_cnt = calloc((size_t)n + 1, sizeof *g_cnt);
+    uint64_t pg = 0; uint8_t *al = NULL; int left = 0;
+    for (int i = 0; i < n; i++) {
+        if (i && off[i] == off[i - 1]) continue;
+        uint64_t a = (uint64_t)(uintptr_t)m->base + off[i], p = a & ~0x3FFFull;
+        if (p != pg) {
+            mach_vm_address_t v = 0; vm_prot_t cur, max; pg = p; al = NULL;
+            if (mprotect((void *)p, 0x4000, PROT_READ | PROT_WRITE)) die("DM_PROBE_COUNT: mprotect");        // before the game runs: the page becomes the process's own
+            *(volatile uint32_t *)a = *(volatile uint32_t *)a;
+            if (!mach_vm_remap(mach_task_self(), &v, 0x4000, 0, VM_FLAGS_ANYWHERE, mach_task_self(), p, FALSE, &cur, &max, VM_INHERIT_NONE)) al = (uint8_t *)v;
+            if (mprotect((void *)p, 0x4000, PROT_READ | PROT_EXEC)) die("DM_PROBE_COUNT: mprotect");
+        }
+        if (!al) { left++; continue; }
+        g_cnt[g_ncnt].off = off[i]; g_cnt[g_ncnt].at = (uint32_t *)(uintptr_t)a; g_cnt[g_ncnt].w = (uint32_t *)(al + (a - p)); g_cnt[g_ncnt].orig = *(uint32_t *)(uintptr_t)a; g_ncnt++;
+    }
+    LOG("%sDM_PROBE_COUNT: %d places in %s%s", left ? "[RED] " : "", g_ncnt, b, left ? ", some without a writable mapping" : "");
+    pthread_t t; pthread_create(&t, NULL, count_thread, NULL); pthread_detach(t);
+}
 static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the SIGTRAP branch of crash.c
+    if (g_ncnt && count_hit(uc)) return 1;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
     for (int i = 0; i < g_nprobe; i++) if (g_probe[i].at == pc) {
         if (g_probe[i].fn) { g_probe[i].hits++; g_probe[i].fn(uc); uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
@@ -398,6 +457,7 @@ void probe_atrace(uint64_t lo, uint64_t n) {
 void probe_install(void) {
 #if !TARGET_OS_IPHONE
     crash_set_trap_hook(probe_hit);
+    { const char *pc = getenv("DM_PROBE_COUNT"); if (pc) count_install(pc); }
     const char *frames = getenv("DM_PROBE_FRAMES");
     if (frames) {
         char *end; g_probe_frame_first = strtoull(frames, &end, 10);
