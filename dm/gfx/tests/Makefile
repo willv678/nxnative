@@ -172,6 +172,8 @@ t_hmap: t_hmap.c ../nvn/nvn_hmap.h
 	clang -O1 -Wall -o $@ t_hmap.c
 t_aniso: t_aniso.c ../nvn/nvn_aniso.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_aniso.c
+t_tscale: t_tscale.c ../nvn/nvn_tscale.h ../nvn/nvn_tex.h
+	clang -O1 -Wall -Wextra -Werror -o $@ t_tscale.c
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h

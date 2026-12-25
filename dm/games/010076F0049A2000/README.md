@@ -31,7 +31,9 @@ The work folder's `run/see.sh <run> [secs]` boots on a fresh save (or `SV=<save>
 
 ## Found on this game
 
-Nothing new: the CPK reader and the two rendering fixes made for [Bayonetta 2](../01007960049A0000/README.md#found-on-this-game) cover it.
+The CPK reader and the two rendering fixes made for [Bayonetta 2](../01007960049A0000/README.md#found-on-this-game) cover it.
+
+- **Current:** it draws at 1280x720 whatever the screen; `DM_TARGET_SCALE=2` makes that 2560x1440 with the interface at its right size ([Render targets larger than the game asked for](../../../docs/reference/rendering.md#render-targets-larger-than-the-game-asked-for)).
 
 ## Open
 
