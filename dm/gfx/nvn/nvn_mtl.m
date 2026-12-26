@@ -38325,6 +38325,8 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
 // DM_DLSS_SHARPEN=<0 to 1>: AMD's RCAS over what the temporal scaler wrote, for a game whose own passes do not sharpen it. The scaler writes a texture of its own (out_stage), and this
 // draw takes the place of the copy into the game's output, so what the game draws afterwards (its HUD) stays as it is. For outputs that hold display values of 0 to 1; 0 (default): none
 static float dlss_sharpen(void) { static float v = -1; if (v < 0) { const char *e = getenv("DM_DLSS_SHARPEN"); v = e ? strtof(e, NULL) : 0; v = v > 0 ? MIN(v, 1.f) : 0; if (v) MLOG("DM_DLSS_SHARPEN: %.2f", v); } return v; }
+// DM_DLSS_VIBRANCE=<0 to 1>: livelier colours in the same pass. Dull colours gain, strong ones and skin hardly; brightness and detail stay, and so does the HUD
+static float dlss_vibrance(void) { static float v = -1; if (v < 0) { const char *e = getenv("DM_DLSS_VIBRANCE"); v = e ? strtof(e, NULL) : 0; v = v > 0 ? MIN(v, 1.f) : 0; if (v) MLOG("DM_DLSS_VIBRANCE: %.2f", v); } return v; }
 static id<MTL4ArgumentTable> g_dlss_sharp_at;
 static id<MTLRenderPipelineState> dlss_sharp_pso(MTLPixelFormat pf) {
     static id<MTLRenderPipelineState> ps[3]; static int failed; int k = pf == MTLPixelFormatRGBA8Unorm ? 0 : pf == MTLPixelFormatBGRA8Unorm ? 1 : pf == MTLPixelFormatRGB10A2Unorm ? 2 : -1;
@@ -38748,7 +38750,7 @@ static void dlss_eval(const p_dlss *c) {
         if (@available(macOS 27.0, iOS 27.0, *)) native_subout = 1;
     }
     int stage_out = 0;
-    id<MTLRenderPipelineState> sharp_ps = e && dlss_sharpen() > 0 && out.textureType == MTLTextureType2D && out.sampleCount == 1 ? dlss_sharp_pso(out.pixelFormat) : nil;
+    id<MTLRenderPipelineState> sharp_ps = e && (dlss_sharpen() > 0 || dlss_vibrance() > 0) && out.textureType == MTLTextureType2D && out.sampleCount == 1 ? dlss_sharp_pso(out.pixelFormat) : nil;
     if (e) {
         NSUInteger sow = e->sc.outputWidth, soh = e->sc.outputHeight;
         int dx = a.base[DLSS_OUTPUT][0], dy = a.base[DLSS_OUTPUT][1];
@@ -38846,7 +38848,7 @@ static void dlss_eval(const p_dlss *c) {
         }
     }
     id<MTLBuffer> sharp_pb = nil; size_t sharp_po = 0;
-    if (sharp_ps) { sharp_po = arena_alloc(16, &sharp_pb); float *p = (float *)((uint8_t *)sharp_pb.contents + sharp_po); p[0] = a.base[DLSS_OUTPUT][0]; p[1] = a.base[DLSS_OUTPUT][1]; p[2] = dlss_sharpen(); p[3] = 0; }
+    if (sharp_ps) { sharp_po = arena_alloc(16, &sharp_pb); float *p = (float *)((uint8_t *)sharp_pb.contents + sharp_po); p[0] = a.base[DLSS_OUTPUT][0]; p[1] = a.base[DLSS_OUTPUT][1]; p[2] = dlss_sharpen(); p[3] = dlss_vibrance(); }
     int dlss_full = !a.base[DLSS_OUTPUT][0] && !a.base[DLSS_OUTPUT][1] && ow == out.width && oh == out.height;
     if (!dlss_full) ua_before_read(c->tex[DLSS_OUTPUT], out);
     fam_prepare_write(out, dlss_full);
