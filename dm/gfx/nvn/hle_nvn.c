@@ -16,6 +16,7 @@
 #include "nvn_mtl.h"
 #include "nvn_pace.h"
 #include "nvn_fstep.h"
+#include "nvn_autoscale.h"
 #include "nvn_rt.h"
 #include "nvn_raytrace.h"
 #include "nvn_timestamp.h"
@@ -3772,6 +3773,22 @@ static int fps_present_cap(void) {
     return g_present_cap;
 }
 static nvn_fstep g_fs;   // present thread only
+// The 3D views' size follows the GPU's load (nvn_autoscale.h): DM_RENDER_SCALE_MIN, only with a render-scale stub (dm_render_scale_max) and without a fixed DM_RENDER_SCALE
+extern __attribute__((weak)) float dm_render_scale_max;   // loader.c: the stub's largest scale, 0 without a stub
+static nvn_autoscale g_as;
+static void autoscale_tick(uint8_t *state, double gpu, uint64_t present) {
+    static int init, nlog;
+    if (!init) {
+        init = 1; const char *e = getenv("DM_RENDER_SCALE_MIN"); char *end; float min = e ? strtof(e, &end) : 0, now; memcpy(&now, state + 0x10, sizeof now);
+        if (e && (end == e || *end || !(min >= 0.5f && min <= 1))) { LOG("[RED] DM_RENDER_SCALE_MIN=%s: must be 0.5 to 1.0; the size stays fixed", e); min = 0; }
+        if (min > 0 && (!&dm_render_scale_max || dm_render_scale_max <= 0)) { LOG("DM_RENDER_SCALE_MIN: this build has no render-scale stub; the size stays the game's"); min = 0; }
+        if (now != 1.0f) min = 0;   // DM_RENDER_SCALE fixes it
+        nvn_autoscale_init(&g_as, min < 1 ? min : 0);
+    }
+    if (!nvn_autoscale_next(&g_as, gpu)) return;
+    uint32_t bits; memcpy(&bits, &g_as.scale, sizeof bits); __atomic_store_n((uint32_t *)(state + 0x10), bits, __ATOMIC_RELAXED);
+    if (nlog < 40) LOG("[nvn] 3D views at %.1f of their size from present %llu (GPU %.2f of the shortest hold)%s", g_as.scale, (unsigned long long)present, g_as.ema, ++nlog == 40 ? "; further changes not logged" : "");
+}
 static nvn_fgpu g_fg;   // the GPU time at kmin and at the current hold (nvn_fstep_gpu_slowed)
 static nvn_fstep_screen g_fscr;   // present snapshots' on-screen lateness judge and hold-change epoch (nvn_fstep_screen_verdict)
 static _Atomic int g_fs_k;   // the hold presentation follows (0 = not decided yet)
@@ -4056,10 +4073,12 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.no_payback = fps_high();   // at 120 fps a game may step by its target, not by the step: a late frame is slow motion there, so three raise the hold whatever the average (while fps_hold allows it, fstep_kmax)
     g_fs.gpu_on = gpu_on; g_fs.gpu = gpu;   // an idle GPU's late frames do not step up; a hold the GPU does not explain is probed (nvn_fstep.h)
     g_fs.gpu_to = gto;
-    int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow ? FSTEP_SLOW_FAST : gslow);
+    static uint64_t as_probes; int smaller = nvn_autoscale_probe(&g_as, g_fs.k > kmin, g_fs.probes != as_probes); as_probes = g_fs.probes;   // the views just became smaller
+    int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow || smaller ? FSTEP_SLOW_FAST : gslow);
     nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);
     if (state) __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
     atomic_store(&g_fs_k, g_fs.k);
+    if (state) autoscale_tick(state, gpu_on ? gpu / kmin : -1, o->presents);
     int fine = g_fs.fine && c == 30 && !fps_high(), fine0 = atomic_exchange(&g_fs_fine, fine);   // only a 30 fps cap's link runs slower than the vsyncs
     if (fine != fine0) mtl_set_fstep_fine(fine);
     static int nfine;
@@ -4073,6 +4092,7 @@ static void fstep_tick(const win_t *o, int c) {
     fixed_was = fixed;
     if (k0 && g_fs.k != k0 && nlog < 40) {
         char why[256], held[48] = ""; int w = snprintf(why, sizeof why, "probe");
+        if (smaller) w += snprintf(why + w, sizeof why - w, ", smaller 3D views");
         if (cslow) w += snprintf(why + w, sizeof why - w, ", CPU %d%% on performance cores", g_fs_pshare);
         double gr = nvn_fgpu_ratio(&g_fg);   // the failed probes' ratio: the scene's time at kmin is cur over it
         const char *gcpu = gslow == FSTEP_SLOW_BACKOFF ? " (after CPU-failed probe)" : "";

@@ -331,6 +331,8 @@ t_link_latch_cb: $(OBJ_DIR)/t/t_link_latch_cb.m.o $(OBJ_DIR)/t/t_link_ticks_scre
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_link_latch: t_link_latch.c ../nvn/nvn_link_latch.h
 	clang -O1 -Wall -o $@ t_link_latch.c
+t_autoscale: t_autoscale.c ../nvn/nvn_autoscale.h
+	clang -O1 -Wall -o $@ t_autoscale.c
 t_gpu_keep: t_gpu_keep.c ../nvn/nvn_gpu_keep.h
 	clang -O1 -Wall -o $@ t_gpu_keep.c
 t_present_history: t_present_history.c ../nvn/nvn_present_history.h
