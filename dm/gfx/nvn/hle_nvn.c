@@ -3162,6 +3162,18 @@ static int fstep_kmax(int c, const char **why) {
 }
 // Once per present, before this frame's period is taken: the time since the previous frame's start (shown) and the frame's cost decide this frame's hold and the next frame's step.
 // Cost = max(CPU: the time between the frames' starts without the pacing wait, GPU: the latest finished frame's GPU time), in vsyncs (ticks of 1/120 s at 120 fps and with t120)
+// Stuck at a longer hold because macOS lowered the GPU clock: each frame's GPU work takes FSTEP_GPU_SLOW times what it took at the shortest hold, for a second. The failed probes'
+// ratio (nvn_fgpu.ratio_at) says such a scene does not fit, which is right only while the clock is down, so this goes by the reference. The clock is raised by work the game does not
+// have (nvn_gpu_awake.inc). A scene that is only heavier looks the same: each try waits twice as long as the one before, up to 8 minutes, until 10 s at the shortest hold
+__attribute__((weak)) void mtl_gpu_awake_stuck(void) {}
+static void fstep_stuck(int kmin) {
+    static int slow, good; static uint64_t next, wait = 15000000000ull;
+    if (g_fs.k <= kmin) { slow = 0; if (++good >= 600) { wait = 15000000000ull; next = 0; } return; }
+    good = 0; slow = g_fg.ref > 0 && g_fg.cur > FSTEP_GPU_SLOW * g_fg.ref ? slow + 1 : 0;
+    uint64_t now = now_ns(); if (slow < 30 || now < next) return;
+    slow = 0; next = now + wait; if (wait < 480000000000ull) wait *= 2;
+    mtl_gpu_awake_stuck();
+}
 static void fstep_tick(const win_t *o, int c) {
     static uint64_t prev, t0, v0, fixed_sum, held[FSTEP_HOLD_TOP + 1], seen_focus, seen_settle; static int nlog;
     const double v = 1e9 / fstep_hz();
@@ -3216,6 +3228,7 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.no_payback = fps_high() && !steps;   // at 120 fps the game steps by its target, not by the step: a late frame is slow motion, so three raise the hold whatever the average
     g_fs.gpu_on = gpu_on; g_fs.gpu = gpu;   // an idle GPU's late frames do not step up; a hold the GPU does not explain is probed (nvn_fstep.h)
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow || gslow);
+    fstep_stuck(kmin);
     if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
     atomic_store(&g_fs_step1, steps ? n : 0);
     atomic_store(&g_fs_k, g_fs.k);
