@@ -40812,6 +40812,12 @@ static double hdr_itm_lhdr(void) {
 }
 // The present pass's 16 constants (present.metal Crop): the crop rectangle of tex and its edges clamped to texel centres (r: x, y, w, h), flipped for the lower-left origin; for
 // ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white
+// DM_HDR_GLOW=<n>: with DM_HDR, an SDR window keeps its picture as it is and only its bright parts grow, white to n x SDR white (or the headroom, if that is less). 0: BT.2446,
+// which lifts the mid tones too (a mid grey 2 to 4 times on an XDR screen) and takes white, menus included, to the screen's peak
+static double hdr_glow(double lhdr) {
+    const char *e = getenv("DM_HDR_GLOW"); double g = e ? atof(e) : 0;
+    return g > 1 ? fmin(g, fmax(1.0, lhdr / MTL_HDR_PAPER_WHITE)) : 0;
+}
 static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
     NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
@@ -40819,13 +40825,14 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
     u[4] = (cx + 0.5f) / tw; u[5] = (cy + 0.5f) / th; u[6] = (cx + cw - 0.5f) / tw; u[7] = (cy + ch - 0.5f) / th;
     if (flipped) { u[1] += u[3]; u[3] = -u[3]; }   // lower-left origin: the window image is stored bottom-up
     if (route == ROUTE_ITM) {
-        double l = hdr_itm_lhdr(), p = 1 + 32 * pow(l / 10000, 1 / 2.4);
+        double l = hdr_itm_lhdr(), p = 1 + 32 * pow(l / 10000, 1 / 2.4), glow = hdr_glow(l);
         static _Atomic uint64_t logged_at; static _Atomic uint32_t logged; uint64_t now = now_ns();   // a change logged at most once a second
         if ((uint32_t)l != atomic_load(&logged) && now - atomic_load(&logged_at) >= 1000000000ull) {
             atomic_store(&logged, (uint32_t)l); atomic_store(&logged_at, now);
-            MLOG("HDR: BT.2446 inverse tone map, L_HDR %.0f nits (white at %.2f x SDR white; %s)", l, l / MTL_HDR_PAPER_WHITE,
+            if (glow > 0) MLOG("HDR: bright parts only (DM_HDR_GLOW), white at %.2f x SDR white", glow);
+            else MLOG("HDR: BT.2446 inverse tone map, L_HDR %.0f nits (white at %.2f x SDR white; %s)", l, l / MTL_HDR_PAPER_WHITE,
                  l >= HDR_ITM_MAX ? "the PQ limit of 10000 nits" : "the screen's headroom x 203"); }
-        u[8] = (float)l; u[9] = (float)p; u[10] = (float)log2(p); u[11] = (float)(1 / (p - 1));
+        u[8] = (float)l; u[9] = (float)p; u[10] = (float)log2(p); u[11] = (float)(1 / (p - 1)); u[13] = (float)glow;
     }
     u[12] = MTL_HDR_PAPER_WHITE;
 }

@@ -180,6 +180,18 @@ static void hdr_checks(void) {
         EXPECT("inverse tone map: mid grey rises with the headroom in steps under 0.01, x 1000",1,worst<0.01);printf("  largest step %.5f\n",worst);
         EXPECTF("  and never below the SDR picture's 0.18",0.18,fmin(lowest,0.18),0.00015);
     }
+    {   // DM_HDR_GLOW: below the knee the SDR picture to the value, above it one factor on all channels, white at the asked peak or the headroom
+        setenv("DM_HDR_GLOW","3",1);g_hdr_test_peak=15;
+        hdr_present(gw,MTLPixelFormatRGBA16Float,4,v);EXPECTF("glow: mid grey is the SDR picture's",0.18,v[0],0.0003);
+        hdr_present(ww,MTLPixelFormatRGBA16Float,4,v);EXPECTF("  white at 3 x SDR white",3,v[1],0.006);
+        g_hdr_test_peak=2;hdr_present(ww,MTLPixelFormatRGBA16Float,4,v);EXPECTF("  and at 2 x where the screen has no more",2,v[1],0.004);
+        g_hdr_test_peak=1;hdr_present(ww,MTLPixelFormatRGBA16Float,4,v);EXPECTF("  and the SDR white without headroom",1,v[1],0.002);g_hdr_test_peak=15;
+        uint16_t px[4]={65535,35199,0,65535};id<MTLTexture> t=hdr_src(MTLPixelFormatRGBA16Unorm,4,4,px,8);hdr_present(t,MTLPixelFormatRGBA16Float,4,v);res_remove(t);
+        EXPECT("  an orange light grows",1,v[0]>1.3);EXPECTF("    and keeps its colour (green / red)",0.25,v[1]/v[0],0.002);EXPECT("    with no blue",1,fabs(v[2])<1e-4);
+        double last=0,jump=0;for(int k=0;k<=255;k++){uint16_t c=k*257,q[4]={c,c,c,65535};id<MTLTexture> s=hdr_src(MTLPixelFormatRGBA16Unorm,4,4,q,8);hdr_present(s,MTLPixelFormatRGBA16Float,4,v);res_remove(s);if(k)jump=fmax(jump,v[0]<last?9:(v[0]-last)/fmax(v[0],0.05));last=v[0];}
+        EXPECT("  greys rise in steps under 3.5 %",1,jump<0.035);printf("  largest step %.2f %%\n",100*jump);
+        unsetenv("DM_HDR_GLOW");
+    }
     uint8_t g8[4]={118,118,118,255};id<MTLTexture> g8w=hdr_src(MTLPixelFormatRGBA8Unorm,4,4,g8,4);
     g_hdr_test_peak=4;hdr_present(g8w,MTLPixelFormatRGBA16Float,4,v);EXPECTF("inverse tone map of an 8-bit window: code 118 at a headroom of 4",0.32363,v[0],0.0013);
     // The pipelines: a capture into BGRA8 between presents into RGBA16Float makes no pipeline again

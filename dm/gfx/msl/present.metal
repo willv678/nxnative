@@ -110,8 +110,15 @@ static float bt2446_a(float y_sdr, float4 u) {
 // primary can leave the gamut and is clipped at 0. The matrices assume BT.709 primaries, which the HDR layer (kCGColorSpaceExtendedLinearSRGB) shows as the SDR layer (kCGColorSpaceSRGB) shows its bytes. Alpha is 1:
 // the Switch's scan-out ignores the window's alpha. The numbers behind ITM_SMOOTH and the ranges: docs/reference/rendering.md, HDR output
 constant float ITM_SMOOTH = 0.12f;   // ln luminance: under the smallest gap of Method A over SDR at L_HDR 1000 for an 8-bit grey code (0.134 at code 1; wider above 1000)
+// DM_HDR_GLOW's knee, in linear light (sRGB code 170): below it a pixel is the SDR picture's, above it all three channels grow by one factor, up to the asked peak at white. The
+// brightness is the mean of the luminance and the largest channel, so a saturated light (fire, a red lamp) grows too, though its luminance is low
+constant float GLOW_KNEE = 0.4f;
 fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
     float3 lin = srgb_eotf(saturate(src_sample(in, t, s, c).rgb));
+    if (c.pq.y > 0.0f) {   // DM_HDR_GLOW: only what is bright grows, the rest is the SDR picture
+        float v = 0.5f * (dot(lin, float3(0.2126f, 0.7152f, 0.0722f)) + max(lin.r, max(lin.g, lin.b))), g = saturate((v - GLOW_KNEE) / (1.0f - GLOW_KNEE));
+        return float4(lin * (1.0f + (c.pq.y - 1.0f) * g * g), 1);
+    }
     float w = c.pq.x, y = max(dot(lin, float3(0.2126f, 0.7152f, 0.0722f)), 1e-20f), ys = y * w, ya = max(bt2446_a(y, c.itm), 1e-30f);
     float k = clamp(c.itm.x / w - 1.0f, 0.0f, ITM_SMOOTH), a = log(ys), b = log(ya);
     if (b <= a - k) return float4(lin, 1);
