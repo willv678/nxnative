@@ -114,9 +114,10 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
     int all = key && !strcmp(key,"*");
     if (captured >= limit || !key || !path || atomic_load(&g_cur_frame) < frame || !vs || (!all && strncmp(vs->key, key, 16)) || !vs->geo_fn ||
         (dw ? dw->ind || dw->mdi_cnt : di->ind || di->mdi_cnt) || S.rast_discard) return;
-    for (int i = 0; i < vs->rf.nb; i++) if (vs->rf.b[i].rw) return;
-    int count = dw ? dw->count : di->count, instances = dw ? dw->instances : di->instances;
-    if (count <= 0 || instances > 1 || (di && (di->itype < 0 || di->itype > 2))) return;
+    static int scene = -1; if (scene < 0) scene = getenv("DM_NVN_VSDUMP_SCENE") != NULL;   // whole scene for offline work: instances, index lists and draw state too; shaders with writes run twice
+    if (!scene) for (int i = 0; i < vs->rf.nb; i++) if (vs->rf.b[i].rw) return;
+    int count = dw ? dw->count : di->count, instances = MAX(1, dw ? dw->instances : di->instances);
+    if (count <= 0 || instances < 1 || (instances > 1 && !scene) || (di && (di->itype < 0 || di->itype > 2))) return;
     unsigned number = captured++; lc_land(); rp_flush(); mdi_wait();
     uint32_t lo = dw ? (uint32_t)dw->first : UINT32_MAX, hi = dw ? lo + count - 1 : 0;
     if (di) {
@@ -128,8 +129,8 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
         if (lo == UINT32_MAX || (int64_t)lo + di->base_vertex < 0 || (int64_t)hi + di->base_vertex > UINT32_MAX) return;
         lo += di->base_vertex; hi += di->base_vertex;
     }
-    uint64_t span = (uint64_t)hi - lo + 1, bytes = span * 144 * 4;
-    if (!span || bytes > (64u << 20)) return;
+    uint64_t span = (uint64_t)hi - lo + 1, bytes = span * 144 * 4 * (uint64_t)instances;
+    if (!span || bytes > (64u << 20)) { if (scene) MLOG("scene dump: draw of %llu vertices x %d left out (%s)", (unsigned long long)span, instances, vs->key); return; }
     id<MTLRenderPipelineState> ps = geo_capture_pso(vs); if (!ps) return;
     id<MTLBuffer> output; size_t offset = arena_alloc(bytes + 512, &output);
     uint64_t gpu = output.gpuAddress + offset;
@@ -137,19 +138,23 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
     nvn_geo_capture gc = {info[0], 0, {(uint32_t)lo, (uint32_t)span, (uint32_t)info[3], 1}, GEO_CAPTURE_WORDS, {0}};
     for (int k = 0; k < GEO_CAPTURE_WORDS; k++) gc.slot[k] = (int16_t)k;   // every word, in order
     memcpy((uint8_t *)output.contents + offset, &gc, sizeof gc);
-    p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = 1, .base_instance = (int32_t)(info[3] & UINT32_MAX)};
+    p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = instances, .base_instance = (int32_t)(info[3] & UINT32_MAX)};
     vbuf_prepare(&vs->rf, &range, NULL);   // the vertices the capture reads: streams it reads past get zeros there (vbuf_need)
     enc_close_blit();
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> en = enc_r_begin(rd); enc_r_pso(en, ps);
     { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); enc_r_end(en); return; } }
     vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1); enc_r_vbuf(en, 13, gpu);
-    enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
+    enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, instances, (uint32_t)info[3]); enc_r_end(en);
     mdi_wait();
     char filename[1200]; if (all) snprintf(filename,sizeof filename,"%s_%04u_%s.bin",path,number,vs->key); else strlcpy(filename,path,sizeof filename);
     FILE *f = fopen(filename, "wb"); if (f) { uint32_t header[4] = {lo, (uint32_t)span, all ? 4u : 144u, (uint32_t)info[3]}; fwrite(header, sizeof header, 1, f);
-        if (all) for (uint64_t i=0;i<span;i++) fwrite((uint8_t *)output.contents + offset + 512 + i*144*4,1,16,f);
+        if (all) for (uint64_t i=0;i<span*(uint64_t)instances;i++) fwrite((uint8_t *)output.contents + offset + 512 + i*144*4,1,16,f);
         else fwrite((uint8_t *)output.contents + offset + 512, 1, bytes, f); fclose(f); }
+    if (scene && all) { strlcat(filename, ".idx", sizeof filename); f = fopen(filename, "wb"); if (f) {
+        uint32_t head[8] = {(uint32_t)(dw ? dw->prim : di->prim), (uint32_t)count, (uint32_t)instances, (uint32_t)S.restart.on, (uint32_t)S.restart.index, (uint32_t)atomic_load(&g_cur_frame), (uint32_t)(g_stat_pass + !g_enc), 0}; fwrite(head, sizeof head, 1, f);
+        for (int i = 0; i < count; i++) { uint32_t n = (uint32_t)i; if (di) { n = 0; memcpy(&n, (void *)(uintptr_t)(di->ibuf + ((uint64_t)i << di->itype)), 1u << di->itype); n = S.restart.on && n == (S.restart.index & (di->itype == 0 ? 255u : di->itype == 1 ? 65535u : UINT32_MAX)) ? UINT32_MAX : n + di->base_vertex - lo; } fwrite(&n, 4, 1, f); }
+        fclose(f); } }
     MLOG("vertex dump %s: first %u, count %llu, %s", vs->key, lo, (unsigned long long)span, filename);
     args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
 }
