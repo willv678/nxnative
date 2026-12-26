@@ -146,7 +146,7 @@ int main(void) {
     feed(&k, T1, 60, &t);
     CHECK(nvn_gpu_keep_step(&k, t, 14, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k), "not armed: a heavy GPU at the shortest hold does not sustain");
     t += 1 * S; feed(&k, T2, 1, &t);
-    CHECK(nvn_gpu_keep_step(&k, t, 16, 1) == GPU_KEEP_EV_START && k.armed && k.relapses == 1, "back at 30 within GPU_KEEP_RELAPSE_NS of the win: a relapse arms sustain, and a probe starts");
+    CHECK(nvn_gpu_keep_step(&k, t, 16, 1) == GPU_KEEP_EV_START && k.armed && k.relapses == 1, "back at 30 within GPU_KEEP_ARM_NS of the win: a relapse arms sustain, and a probe starts");
     t += 1 * S; feed(&k, T1, 1, &t);
     CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && nvn_gpu_keep_spin(&k) && k.state == GPU_KEEP_SUSTAIN && k.sustains == 1 && !k.t_won, "armed, won: keeps spinning at the shortest hold");
     t += 1 * S; feed(&k, T1, 60, &t);
@@ -215,8 +215,8 @@ int main(void) {
     // A relapse must come soon after the win, and arming lapses at the shortest hold with nothing to keep up
     k = (nvn_gpu_keep){0}; k.sustain = 1; t = 0;
     feed(&k, T1, 60, &t); feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1); t += 1 * S; feed(&k, T1, 1, &t); nvn_gpu_keep_step(&k, t, 10, 1);
-    t += GPU_KEEP_RELAPSE_NS; feed(&k, T2, 1, &t);
-    CHECK(nvn_gpu_keep_step(&k, t, 16, 1) == GPU_KEEP_EV_START && !k.armed, "a longer hold GPU_KEEP_RELAPSE_NS or more after the win: not a relapse");
+    t += GPU_KEEP_ARM_NS; feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 16, 1) == GPU_KEEP_EV_START && !k.armed, "a longer hold GPU_KEEP_ARM_NS or more after the win: not a relapse");
     t += 1 * S; feed(&k, T1, 1, &t); nvn_gpu_keep_step(&k, t, 10, 1);
     t += 1 * S; feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1);
     t += 1 * S; feed(&k, T1, 1, &t);
@@ -244,7 +244,7 @@ int main(void) {
     CHECK(nvn_gpu_keep_step(&k, t, 10, 0) == GPU_KEEP_EV_WON && k.state == GPU_KEEP_IDLE && !k.armed && k.lapsed, "won while not allowed: does not sustain, the lapse stays remembered");
 
     // Re-armed from a lapse, then disarmed by failed sustains: forgets the lapse, so after the wait a won probe alone does not sustain
-    t += GPU_KEEP_RELAPSE_NS; feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 18, 1);   // past relapse window: starts an ordinary probe while lapsed
+    t += GPU_KEEP_ARM_NS; feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 18, 1);   // past relapse window: starts an ordinary probe while lapsed
     t += 1 * S; feed(&k, T1, 1, &t);
     CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && k.state == GPU_KEEP_SUSTAIN && k.armed && k.rearms == 2 && !k.lapsed, "won after lapse: re-arms and sustains");
     for (int r = 0; r < GPU_KEEP_SUSTAIN_TRIES - 1; r++) {

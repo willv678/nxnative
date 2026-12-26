@@ -23,7 +23,7 @@
 // kept the longer hold. Stopping at once lets macOS lower the clock again at the shortest hold, where the GPU idles part of each frame: Tears of the Kingdom at 60 fps on an M3 Pro
 // took 0.55-0.75 vsyncs of GPU a frame after a won probe, the clock fell within 2-3 s, every pass of a frame then took about twice as long with the same work (16.4 ms against
 // 7.9 ms), three late frames stepped the game to 30 again, and the keeper probed again: a drop to 30 fps every 10-25 s. One won probe alone does not show that (Mario Kart World
-// wins one at a race end's load and stays at 60 fps after it), so sustain is armed only by a relapse: a GPU-bound controller step back to the longer hold within GPU_KEEP_RELAPSE_NS
+// wins one at a race end's load and stays at 60 fps after it), so sustain is armed only by a relapse: a GPU-bound controller step back to the longer hold within GPU_KEEP_ARM_NS
 // of a won probe (not a scripted hold or a light GPU). Once armed, the next won probe keeps the GPU busy at the shortest hold too while a frame's GPU time stays above GPU_KEEP_LIGHT
 // of the period, and the keeper starts again there when it rises above GPU_KEEP_FIT; a sustain stops when the GPU stays under GPU_KEEP_LIGHT for GPU_KEEP_LIGHT_NS (a menu, an
 // interior), under the same conditions as a probe (allowed = 0), and when the frames step to a longer hold anyway. Arming lapses after GPU_KEEP_ARMED_NS at the shortest hold with no
@@ -44,7 +44,8 @@
 #define GPU_KEEP_TRIES 4                    // losses in a row before waiting for the hold to shorten and stay short
 #define GPU_KEEP_LIGHT 0.4                  // sustain: a frame's GPU time under this share of the shortest period is light
 #define GPU_KEEP_LIGHT_NS 3000000000ull     // sustain: light for this long stops it
-#define GPU_KEEP_RELAPSE_NS 10000000000ull  // sustain: a longer hold this soon after a won probe arms it (nvn_fstep counts a run at the shorter hold under 8 s as a failed probe)
+#define GPU_KEEP_RELAPSE_NS 10000000000ull  // sustain: a longer hold this soon after a sustain started is a failed sustain (nvn_fstep counts a run at the shorter hold under 8 s as a failed probe)
+#define GPU_KEEP_ARM_NS 45000000000ull      // sustain: a longer hold this soon after a won probe arms it. macOS lowered the clock again 24-25 s after each win on an M2 Pro, 2-3 s on an M3 Pro
 #define GPU_KEEP_ARMED_NS 60000000000ull    // sustain: armed this long at the shortest hold with no sustain lapses
 #define GPU_KEEP_SUSTAIN_TRIES 2            // sustain: sustains in a row the game steps out of within GPU_KEEP_RELAPSE_NS before it is disarmed
 #define GPU_KEEP_SUSTAIN_COOL_NS 60000000000ull // sustain: the wait before it can be armed again after that, doubled after each further such run
@@ -169,7 +170,7 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
         return GPU_KEEP_EV_SUSTAIN_END;
     }
     if (k->t_won) {   // the first longer hold after a won probe: a GPU-bound controller fallback soon after it arms sustain (not a scripted hold or a light GPU)
-        if (k->sustain && !k->armed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * m * 1e3 && now >= k->t_won && now - k->t_won < GPU_KEEP_RELAPSE_NS && now >= k->t_block) {
+        if (k->sustain && !k->armed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * m * 1e3 && now >= k->t_won && now - k->t_won < GPU_KEEP_ARM_NS && now >= k->t_block) {
             k->armed = 1; k->lapsed = 0; k->t_armed = now; k->relapses++; k->relapse_s = (now - k->t_won) / 1e9;
         }
         k->t_won = 0;
