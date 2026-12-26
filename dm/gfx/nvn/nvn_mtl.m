@@ -16373,7 +16373,7 @@ static void *tex_by_id_ref(int tid) {
         RED_ONCE(200, "stencil-mode texture view of Metal format %lu (texture ID %d): no stencil-only view, depth is read", (unsigned long)base.pixelFormat, tid);
     if ((r.has_v && (r.v.set_format || r.v.set_levels || r.v.set_layers || r.v.set_target)) || need_sw || stv) {
         if (!r.has_v) memset(&r.v, 0, sizeof r.v);
-        uint32_t pf = view_pf ? view_pf : (uint32_t)base.pixelFormat;
+        uint32_t pf = nvn_texpack_view_format((uint32_t)base.pixelFormat, view_pf ? view_pf : (uint32_t)base.pixelFormat);
         if (stv) {
             pf = MTLPixelFormatX32_Stencil8;
             // NVN's stencil mode exposes stencil on each component. Metal's view exposes it on red;

@@ -67,3 +67,9 @@ static inline const nvn_texpack_ent *nvn_texpack_find(const nvn_texpack *p, uint
     uint32_t a = 0, b = p->n; while (a < b) { uint32_t m = (a + b) / 2; if (p->ent[m].key < key) a = m + 1; else b = m; }
     return a < p->n && p->ent[a].key == key ? &p->ent[a] : NULL;
 }
+// A view of a pack's ASTC picture asked for in the game's own BC format (Metal pixel formats): the picture's format, as sRGB or not as the view's. Any other pair: the view's
+static inline uint32_t nvn_texpack_view_format(uint32_t picture, uint32_t view) {
+    if (view < 130 || view > 153 || picture < 186 || picture > 218) return view;
+    uint32_t linear = picture < 204 ? picture + 18 : picture;
+    return view == 131 || view == 133 || view == 135 || view == 153 ? linear - 18 : linear;
+}
