@@ -190,6 +190,17 @@ static char *discover_profile_text(const char *mod_dir) {
     return NULL;
 }
 
+// DM_APP_POOL_MB=<MB>: a larger application pool than the profile's, and a heap region larger by the difference, for a run that needs more memory than the console has
+// (a game set to draw at a higher resolution). Everything that sizes itself from app_pool or mem_reserve follows
+static void lift_app_pool(dm_game_t *g) {
+    const char *e = getenv("DM_APP_POOL_MB");
+    uint64_t want = e && atoi(e) > 0 ? (uint64_t)atoi(e) << 20 : 0;
+    if (want <= g->app_pool) return;
+    uint64_t extra = (want - g->app_pool + 0x1fffff) & ~0x1fffffull;   // whole 2 MB blocks, Horizon's heap step
+    g->app_pool += extra;
+    g->mem_reserve += extra;
+}
+
 static int parse_text_locked(char *text) {
     if (!text) return 0;
     prof_free_strs();
@@ -232,6 +243,7 @@ static int parse_text_locked(char *text) {
         g_nprogs = 1;
         return 0;
     }
+    for (int i = 0; i < g_nprogs; i++) lift_app_pool(&g_progs[i]);
     g_loaded = 1;
     g_loaded_from_file = 1;
     return 1;
