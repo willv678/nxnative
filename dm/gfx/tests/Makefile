@@ -1038,3 +1038,5 @@ t_pool_cow_residency: t_pool_cow_residency.m $(MTL_T_DEP)
 check_t_pool_cow_residency: t_pool_cow_residency
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_pool_cow_residency
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_pool_cow_residency
+t_texpack: t_texpack.c ../nvn/nvn_texpack.h
+	clang -O1 -Wall -Wextra -Werror -Wno-misleading-indentation -o $@ t_texpack.c
