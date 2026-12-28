@@ -946,6 +946,13 @@ t_keysnap: $(OBJ_DIR)/t/t_keysnap.m.o $(MTL_T_OBJ)
 check_t_keysnap: t_keysnap
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_keysnap
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_keysnap
+
+t_steps: $(OBJ_DIR)/t/t_steps.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_steps
+check_t_steps: t_steps
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_steps
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_steps
 check_t_pfv: RUN_ENV = MTL_DEBUG_LAYER=1
 t_integer_blend: $(OBJ_DIR)/t/t_integer_blend.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
