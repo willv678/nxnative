@@ -16,7 +16,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 PROFILE = run_path(str(TOOLS.parent / 'games/01007EF00011E000/patches.py'))
 CLOCK, = PROFILE['MATCH_FRAME_STEP']['main']
-HAND_OVER, RENDER_SCALE = PROFILE['MATCH_STUBS']['main']
+HAND_OVER, RENDER_SCALE, _ = PROFILE['MATCH_STUBS']['main']
 # Verified test placement of the functions in 1.9.0. Production obtains their
 # addresses structurally from the unwind functions, vtables, global references and imports.
 INTERVAL_GPU = 0x11267d8
