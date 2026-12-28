@@ -1220,7 +1220,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
 // The settings panel (game_panel.h, game_panel_mac.h) and the frame rate counter: over the game while it runs. Opened with ⌘, or both sticks pressed. While it is open the
 // controllers, the keyboard and the mouse are the panel's, and the game is out of focus, as behind the quit prompt: Tears of the Kingdom stands still. The front end turns it on (docs/frontends.md, In-game settings) and keeps what the player changed
 static GpView *g_gp_view; static GpCounter *g_gp_counter; static NSTimer *g_gp_timer;
-uint64_t mtl_present_count(void); int dm_fps_target_now(void); int dm_fps_target_set(int fps); float dm_render_scale_now(void); int dm_render_scale_set(float s);
+uint64_t mtl_present_count(void); int dm_fps_target_now(void); int dm_fps_target_max(void); int dm_fps_target_set(int fps); float dm_render_scale_now(void); int dm_render_scale_set(float s);
 static void gp_counter_show(int on) {
     [g_gp_timer invalidate]; g_gp_timer = nil; [g_gp_counter removeFromSuperview]; g_gp_counter = nil;
     if (!on || !g_win) return;
@@ -1239,7 +1239,8 @@ static void gp_write(void) {   // the player's changes so far, for the front end
 }
 static void gp_show(void) {
     if (!g_win) return;
-    g_gp.has_fps = dm_fps_target_now() > 0; g_gp.fps = dm_fps_target_now() <= 30 ? 30 : 60;
+    g_gp.fps_max = dm_fps_target_now() > 0 ? dm_fps_target_max() : 0; if (g_gp.fps_max > 60 && front_screen_capable_fps() < 120) g_gp.fps_max = 60;
+    g_gp.fps = GP_FPS_STOPS[gp_fps_stop(dm_fps_target_now())];
     key_state_clear(&g_key_state); push(); kbd_hid_release();   // nothing the game held stays pressed
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
     pads_release();

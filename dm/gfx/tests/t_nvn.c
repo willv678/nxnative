@@ -22,6 +22,7 @@ void nvn_present_config(int hz, int display_mode);
 #include <sys/wait.h>
 uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   // the host's clock (hle_os.c: Mach absolute time), which Metal's timestamps are on
 static _Atomic uint64_t g_test_focus_in;
+float dm_render_scale_max;   // loader.c's: no render-scale stub here
 uint64_t dm_focus_in_since(void) { return atomic_load(&g_test_focus_in); }   // overrides nvn_mtl.m's weak stub for fstep_tick settle-alignment tests
 static char g_test_offscreen_native;
 int dm_native_window_offscreen(const void *native) { return native == &g_test_offscreen_native; }   // overrides t_host_stubs.c's weak stub to exercise WindowBuilderSetNativeWindow -> WindowInitialize
@@ -1660,6 +1661,12 @@ int main(void) {
     EXPECT("wait on a sync never fenced since Initialize = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));   // the console's driver initializes it signalled (docs/reference/nvn-objects.md)
     P(nvnQueueFenceSync)(&q, &s1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
     EXPECT("wait after fence = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));
+    // The hand-over stub's two timeouts (hle_nvn.c SYNC_KEEP / SYNC_KEPT): take the fence, fence the same sync again, wait for the one taken, once
+    EXPECT("SYNC_KEPT with nothing taken = already signaled (0)", 0, P(nvnSyncWait)(NULL, UINT64_MAX - 2));
+    EXPECT("SYNC_KEEP takes a fenced sync (1)", 1, P(nvnSyncWait)(&s1, UINT64_MAX - 1));
+    P(nvnQueueFenceSync)(&q, &s1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    EXPECT("SYNC_KEPT waits for the fence taken (1)", 1, P(nvnSyncWait)(NULL, UINT64_MAX - 2));
+    EXPECT("SYNC_KEPT a second time = already signaled (0)", 0, P(nvnSyncWait)(NULL, UINT64_MAX - 2));
     {   // 6a. CommandBufferFenceSync before submit: SyncWait returns FAILED (3) until the command list is submitted (CryEngine SBufferPool on Kingdom Come: Deliverance, #4278)
         NVNsync scb; P(nvnSyncInitialize)(&scb, &dev);
         EXPECT("never-fenced sync stays ALREADY_SIGNALED (0)", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&scb, UINT64_MAX));

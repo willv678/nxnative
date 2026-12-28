@@ -1,7 +1,7 @@
 // The in-game settings panel (front_mac.m): the few things worth changing in the middle of a game, all from one frame to the next. Pure logic, no window
 // (tests/t_game_panel.c); the view is game_panel_mac.h.
-// Rows: resolution (the size of the 3D views, a share of what the game was started with: DM_PANEL_RES names the stops), frame rate (30 or 60, a game whose step the host
-// decides) and the frame rate counter. A row that cannot do anything on this game is left out. HDR, shadows and the like are chosen once, before the game.
+// Rows: resolution (the size of the 3D views, a share of what the game was started with: DM_PANEL_RES names the stops), frame rate (30, 60 or up to 120, a game whose
+// step the host decides) and the frame rate counter. A row that cannot do anything on this game is left out. HDR, shadows and the like are chosen once, before the game.
 // What the player changes goes to DM_PANEL_OUT, one key=value per line, for the front end to keep.
 #pragma once
 #include <stdint.h>
@@ -17,7 +17,7 @@ typedef enum { GP_NONE, GP_MOVED, GP_CHANGED, GP_CLOSE } gp_result;   // GP_CHAN
 typedef struct { char label[12]; float scale; } gp_stop;
 typedef struct {
     gp_stop stops[GP_STOPS]; int nres, res;   // smallest first; the chosen one
-    int has_fps, fps;       // 30 or 60
+    int fps_max, fps;       // the highest of GP_FPS_STOPS this game and screen take (0: no row), and the chosen one
     int counter;
     int open; gp_row row;
     unsigned changed;       // 1 << row: the player set it during this run
@@ -38,11 +38,13 @@ static inline void gp_res_parse(game_panel *p, const char *list, const char *now
     p->res = p->nres - 1;
     for (int i = 0; now && i < p->nres; i++) if (!strcmp(now, p->stops[i].label)) p->res = i;
 }
-static inline int gp_shown(const game_panel *p, gp_row r) { return r == GP_RES ? p->nres > 0 : r == GP_FPS ? p->has_fps : r == GP_COUNTER; }
-static inline int gp_choices(const game_panel *p, gp_row r) { return r == GP_RES ? p->nres : 2; }
-static inline int gp_choice(const game_panel *p, gp_row r) { return r == GP_RES ? p->res : r == GP_FPS ? p->fps == 60 : p->counter; }
+static const int GP_FPS_STOPS[3] = {30, 60, 120};
+static inline int gp_fps_stop(int fps) { return fps <= 30 ? 0 : fps <= 60 ? 1 : 2; }
+static inline int gp_shown(const game_panel *p, gp_row r) { return r == GP_RES ? p->nres > 0 : r == GP_FPS ? p->fps_max > 0 : r == GP_COUNTER; }
+static inline int gp_choices(const game_panel *p, gp_row r) { return r == GP_RES ? p->nres : r == GP_FPS ? gp_fps_stop(p->fps_max) + 1 : 2; }
+static inline int gp_choice(const game_panel *p, gp_row r) { return r == GP_RES ? p->res : r == GP_FPS ? gp_fps_stop(p->fps) : p->counter; }
 static inline const char *gp_label(gp_row r) { static const char *const l[GP_ROWS] = {"Resolution", "Frame rate", "Show frame rate"}; return l[r]; }
-static inline const char *gp_choice_label(const game_panel *p, gp_row r, int i) { return r == GP_RES ? p->stops[i].label : r == GP_FPS ? (i ? "60" : "30") : i ? "On" : "Off"; }
+static inline const char *gp_choice_label(const game_panel *p, gp_row r, int i) { return r == GP_RES ? p->stops[i].label : r == GP_FPS ? (i == 2 ? "120" : i ? "60" : "30") : i ? "On" : "Off"; }
 static inline void gp_open(game_panel *p) {
     p->open = 1; p->row = GP_RES;
     while (!gp_shown(p, p->row)) p->row++;   // GP_COUNTER is always there
@@ -55,7 +57,7 @@ static inline gp_result gp_set(game_panel *p, gp_row r, int i) {
     if (!gp_shown(p, r) || i < 0 || i >= gp_choices(p, r)) return GP_NONE;
     p->row = r;
     if (gp_choice(p, r) == i) return GP_MOVED;
-    if (r == GP_RES) p->res = i; else if (r == GP_FPS) p->fps = i ? 60 : 30; else p->counter = i;
+    if (r == GP_RES) p->res = i; else if (r == GP_FPS) p->fps = GP_FPS_STOPS[i]; else p->counter = i;
     p->changed |= 1u << r;
     return GP_CHANGED;
 }
@@ -68,7 +70,7 @@ static inline gp_result gp_press(game_panel *p, uint64_t b) {   // the buttons t
         return GP_MOVED;
     }
     if (b & (DM_BTN_LEFT | DM_BTN_RIGHT)) return gp_set(p, p->row, gp_choice(p, p->row) + (b & DM_BTN_LEFT ? -1 : 1));   // no wrap: the ends are the ends
-    if (b & DM_BTN_A && p->row != GP_RES) return gp_set(p, p->row, !gp_choice(p, p->row));
+    if (b & DM_BTN_A && p->row == GP_COUNTER) return gp_set(p, p->row, !gp_choice(p, p->row));
     return GP_NONE;
 }
 // A controller's report. Returns whether the panel keeps it from the game; *res says what it did. Both sticks pressed open and close the panel.

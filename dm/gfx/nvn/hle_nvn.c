@@ -1534,7 +1534,30 @@ static NVNsyncWaitResult sync_expired(const sync_t *o, uint64_t timeout, uint64_
             o->fenced == 0 ? "never fenced since its Initialize" : o->fenced == 3 ? "its queue receipt not published" : o->fenced == 4 ? "its acquire wait not satisfied" : "its fence not reached", (unsigned long long)o->fence);
     return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 }
+// Hand the frame over first, wait for the one before it after. A game that submits a frame only once the GPU has finished the last one leaves the GPU idle from there until the
+// frame is translated and committed (Tears of the Kingdom: 2.7 ms of every frame, 64 fps where the GPU's own time allows 81). A rewriter stub moves the game's wait behind the
+// hand-over; the hand-over fences the same sync again, so the wait's place then holds the wrong fence. The stub calls nvnSyncWait twice, with two timeouts no game passes:
+// SYNC_KEEP where the wait was: takes the sync's fence for this thread and returns CONDITION_SATISFIED at once; with nothing to take, or DM_NVN_SYNC_KEEP=0, it waits there as the
+//   game did and returns ALREADY_SIGNALED, which tells the stub to go on in the game's own order
+// SYNC_KEPT behind the hand-over: waits for the fence taken; ALREADY_SIGNALED when this thread has taken none
+// The game still starts no new frame before the GPU has finished with that frame's twin, so its double-buffered memory is as safe as before
+#define SYNC_KEEP (UINT64_MAX - 1)
+#define SYNC_KEPT (UINT64_MAX - 2)
+static NVNsyncWaitResult h_nvnSyncWait(const NVNsync *s, uint64_t timeout);
+static NVNsyncWaitResult sync_keep(const NVNsync *s, uint64_t timeout) {
+    static __thread sync_t kept;
+    if (timeout == SYNC_KEEP) {
+        static _Atomic int on = -1; int v = atomic_load(&on);
+        if (v < 0) { const char *e = getenv("DM_NVN_SYNC_KEEP"); atomic_store(&on, v = !(e && !strcmp(e, "0"))); LOG("[nvn] a frame is handed over %s the GPU has finished the last one (DM_NVN_SYNC_KEEP)", v ? "before" : "only after"); }
+        if (v && nvn_sync_keep(&kept, (const sync_t *)s)) return NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED;
+        h_nvnSyncWait(s, UINT64_MAX); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    }
+    if (!kept.fenced) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    uint64_t t0 = now_ns(); nvn_sync_wait(&kept, UINT64_MAX); atomic_fetch_add(&g_sync_ns, now_ns() - t0);
+    nvn_sync_release(&kept); return NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED;
+}
 NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
+    if (timeout == SYNC_KEEP || timeout == SYNC_KEPT) return sync_keep(s, timeout);
     const sync_t *o = (const sync_t *)s;
     // Recorded into a command buffer with nvnCommandBufferFenceSync, but that command list has not been submitted to a queue yet: waiting cannot complete until the app submits it.
     // Real NVN returns FAILED so callers either leave the guarded buffer in use (CryEngine CDeviceBufferManager / SBufferPool on Kingdom Come: Deliverance, main+0x1d30450) or flush the
@@ -3717,7 +3740,16 @@ static const char *fps40_refused(void) {
     if (hz < 120 || hz % 120) return "the screen does not run at a multiple of 120 Hz";
     return NULL;
 }
+// A free rate: a target above 60 on a frame step page (profile fps_max 120), on a screen of 120 Hz or more or with no window. Whole vsyncs of 1/60 s cannot step it, so each
+// frame is shown as soon as it is ready, at most one per 1/120 s, and the game steps by the time that passed: free_tick. A movie and the thermal cap take the whole vsyncs back
+static int fps_free(void) {
+    if (!dm_fps_state || nvn_fstep_target(dm_fps_state) <= 60 || dm_movie_hz() || thermal_capped()) return 0;
+    if (!mtl_has_window()) return 1;
+    int hz = dm_low_power_now() ? 60 : front_screen_capable_fps(); if (hz <= 0) hz = mtl_display_hz();
+    return hz >= 120;
+}
 static int fps_step_cap(void) {
+    if (fps_free()) return 0;
     if (!dm_fps_state) return fps_high() ? atomic_load(&g_high_cap) : 0;
     float t = nvn_fstep_target(dm_fps_state);
     if (t <= 0) return 0;
@@ -3840,6 +3872,7 @@ static int link_pinned_below_120(void) {
 // A fixed (1, 120) request is independent of VRR. Mina recreates its window when the player changes rates.
 // Keep the request across screen moves, and let a host frame cap or frame step retain control.
 static int native_120(void) {
+    if (fps_free()) return 1;
     return atomic_load_explicit(&g_ext_ticks, memory_order_relaxed) == 1 && !dm_fps_state && !fps_present_cap()
         && !display_mode() && front_screen_max_fps() >= 120 && !link_pinned_below_120();
 }
@@ -4143,6 +4176,25 @@ static void fstep_tick(const win_t *o, int c) {
         t0 = t; v0 = vs; memset(held, 0, sizeof held); drain_n = drain_cut = 0;
     }
 }
+// The step of a free rate, once per present. One frame's time jumps about by a millisecond or two and motion stepped by it shakes, so the step is the mean of the last
+// frames, plus a tenth of what the game's clock is behind (or ahead of) the real one: even motion, and over any second the game runs at its own speed. A stall counts up to 0.25 s,
+// as FSTEP_DEBT_MAX has it. +0x44 of the page (FSTEP_FREE_OFF) holds the rate, 1 / step, for a stub that reads it; one that does not steps by the last frame's time itself
+static void free_tick(const win_t *o, int on) {
+    static uint64_t prev, t0; static double ring[8], sum, debt, game; static int n, was; static uint64_t frames;
+    uint8_t *state = dm_fps_state; if (!state) return;
+    if (!on) { if (was) { __atomic_store_n((uint32_t *)(state + FSTEP_FREE_OFF), 0, __ATOMIC_RELAXED); was = 0; } return; }
+    uint64_t t = now_ns(); float target = nvn_fstep_target(state); double lo = 1 / (double)target, hi = 1.0 / 15;
+    if (!was) { was = 1; n = 0; sum = debt = game = 0; prev = t; t0 = t; frames = 0; memset(ring, 0, sizeof ring); LOG("[nvn] frame step: free, up to %.0f fps, from present %llu", target, (unsigned long long)o->presents); }
+    double dt = (t - prev) / 1e9; prev = t; if (dt > 0.25) dt = 0.25;
+    if (dt > 0) { double in = dt > hi ? hi : dt; int i = n++ % 8; sum += in - ring[i]; ring[i] = in; }
+    debt += dt; double mean = n ? sum / (n < 8 ? n : 8) : 1.0 / 60, step = mean + 0.1 * debt;
+    step = step < lo ? lo : step > hi ? hi : step; debt -= step; game += step; if (debt > 0.25) debt = 0.25; else if (debt < -0.05) debt = -0.05;
+    float rate = (float)(1 / step); uint32_t b; memcpy(&b, &rate, sizeof b);
+    __atomic_store_n((uint32_t *)(state + FSTEP_FREE_OFF), b, __ATOMIC_RELAXED);
+    __atomic_store_n((uint32_t *)(state + 0x20), 0, __ATOMIC_RELAXED);   // no whole vsyncs
+    if (++frames % 1800 == 0) LOG("[nvn] frame step: free, %.1f fps; game time %.2f s in %.2f s", frames / ((t - t0) / 1e9), game, (t - t0) / 1e9);
+    autoscale_tick(state, -1, o->presents);
+}
 // The crop a present shows: the window's own (nvnWindowSetCrop), else the vi layer's (vi::SetLayerCrop, hle_vi.c); on the Switch both become the crop of the buffer queued to the layer.
 // Link's Awakening crops only its layer: in handheld mode it draws 1280x720 into its 1920x1080 window textures and crops the layer to that. A layer crop that does not fit the
 // texture is reported once and the whole texture shown, as before the layer crop was read here. lc receives the layer crop
@@ -4173,6 +4225,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         char kw[256] = ""; const char *kwhy; if (c) snprintf(kw, sizeof kw, ": hold at most %d %s, %s", fstep_kmax(c, &kwhy), fstep_t120() ? "ticks of 1/120 s" : "vsyncs", kwhy);
         LOG("[nvn] frame step cap %d → %d fps at present %llu%s%s", was, c, (unsigned long long)o->presents, why, kw); was = c; } }
     if (c) fstep_tick(o, c);
+    free_tick(o, !c && fps_free());
     dm_fps_lock_tick();   // after the frame step: at 120 fps the target follows the hold just decided
     static uint64_t prev_in, prev_out, prev_pass, prev_draw;
     present_cfg(o);

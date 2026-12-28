@@ -666,7 +666,8 @@ static void read_layout(module_t *m, const char *dir) {
 }
 
 // Frame step state (the page after the key page, read-write; layout in patch_nso.py FRAME_STEP): the rewriter's stubs step the game by the host's whole vsyncs capped at this
-// target, 0 = the game's own interval logic. The profile's fps_target, overridden by DM_FPS_TARGET (0, 30 or 60; 40 for a stub that takes ticks of 1/120 s, FRAME_STEP_120);
+// target, 0 = the game's own interval logic. The profile's fps_target, overridden by DM_FPS_TARGET (0, 30 or 60; 40 for a stub that takes ticks of 1/120 s, FRAME_STEP_120; 61 to 120, a free rate, with the
+// profile's fps_max 120);
 // the graphics layer decides the steps and paces presents (hle_nvn.c fstep_tick)
 uint8_t *dm_fps_state;
 int dm_fps_step_max;   // the largest step the stubs give the game (STEP_MAX in its fixups table; 0 = FSTEP_MAX): the frame step holds frames and pays back within it (hle_nvn.c)
@@ -686,8 +687,9 @@ int dm_fps_cut_active(void) { return g_fps_cut_active; }
 // The frame rate while the game runs (front_mac.m's settings panel, DM_CTL `fps`): the state page's target, which the present path reads for every frame. 0 = this game's step is not
 // the host's, or the game sets it itself (DM_FPS_TARGET=0), so there is nothing to change
 int dm_fps_target_now(void) { return dm_fps_state ? (int)nvn_fstep_target(dm_fps_state) : 0; }
+int dm_fps_target_max(void) { return DM_GAME_FPS_MAX >= 120 ? 120 : 60; }
 int dm_fps_target_set(int fps) {
-    if (dm_fps_target_now() <= 0 || (fps != 30 && fps != 60)) return 0;
+    if (dm_fps_target_now() <= 0 || (fps != 30 && fps != 60 && !(fps > 60 && fps <= DM_GAME_FPS_MAX))) return 0;
     nvn_fstep_target_put(dm_fps_state, (float)fps);
     LOG("%s: frame step capped at %d fps from here on", g_fps_mod, fps);
     return 1;
@@ -728,7 +730,8 @@ void dm_fps_state_apply(void) {
     // The step's unit, before the target: 120 (ticks of 1/120 s) for a stub that takes them, fixed for the run (nvn_fstep.h FSTEP_UNIT_OFF); 0 = vsyncs of 1/60 s
     uint32_t unit = g_fstep_t120 ? 120 : 0; __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_UNIT_OFF), unit, __ATOMIC_RELAXED);
     if (t == 40 && !g_fstep_t120) { LOG("[RED] DM_FPS_TARGET=40: this build's frame step takes whole vsyncs of 1/60 s only (no FRAME_STEP_120 stub), so 25 ms frames cannot be stepped; using 30"); t = 30; }
-    if (t != 0 && t != 30 && t != 40 && t != 60) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30%s or 60; using the game's own frame step", e, g_fstep_t120 ? ", 40" : ""); t = 0; }
+    if (t > 60 && t <= 120 && DM_GAME_FPS_MAX < 120) { LOG("[RED] DM_FPS_TARGET=%s: this game's speed above 60 fps is not checked (profile fps_max); using 60", e); t = 60; }
+    if (t != 0 && t != 30 && t != 40 && !(t >= 60 && t <= 120)) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30%s or 60; using the game's own frame step", e, g_fstep_t120 ? ", 40" : ""); t = 0; }
     nvn_fstep_target_put(dm_fps_state, (float)t);
     // Render scale of the 3D views (the stubs at Tears of the Kingdom's main+0xd5cc0, Breath of the Wild's main+0x1266880, Hades II's render size, Ocarina of Time's view-size
     // update): 1.0 keeps the game's own size and dynamic resolution; another factor fixes the size at that fraction (DM_RENDER_SCALE, 0.5 to the stub's largest scale: 1.0, or
@@ -742,7 +745,7 @@ void dm_fps_state_apply(void) {
     if (dr && strcmp(dr, "0") && strcmp(dr, "1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution", dr);
     memcpy(dm_fps_state + 0x40, &dyn, sizeof dyn);
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
-    LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
+    LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : t > 60 ? "free, by the time that passed" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
 }
 static void install_key_page(module_t *m) {
     if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);

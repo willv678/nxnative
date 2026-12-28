@@ -40,7 +40,7 @@ static void show(game_panel *p, NSSize s, const char *name) {
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        game_panel p = {.has_fps = 1, .fps = 60, .counter = 1};
+        game_panel p = {.fps_max = 120, .fps = 60, .counter = 1};
         gp_res_parse(&p, "1080p:0.5|1440p:0.6667|1800p:0.8333|4K:1", "1440p"); gp_open(&p);
         show(&p, NSMakeSize(1280, 720), "panel"); show(&p, NSMakeSize(1728, 1117), "panel-full"); show(&p, NSMakeSize(300, 200), "panel-tiny");
         game_panel q = {0}; gp_open(&q); show(&q, NSMakeSize(1280, 720), "panel-least");

@@ -8,7 +8,7 @@ static gp_result tap(game_panel *p, uint64_t m) { gp_result r = pad(p, m, NULL);
 
 int main(void) {
     char s[128]; int kept; gp_result r;
-    game_panel p = {.has_fps = 1, .fps = 60};
+    game_panel p = {.fps_max = 120, .fps = 60};
     gp_res_parse(&p, "360p:0.2|1080p:0.5|bad|:0.6|1440p:0.6667|again:0.6|4K:1|5K:1.5", "1440p");   // too small, broken, out of order and too large ones are dropped
     assert(p.nres == 3 && p.res == 1 && !strcmp(p.stops[2].label, "4K") && p.stops[0].scale == 0.5f);
 
@@ -28,6 +28,8 @@ int main(void) {
     tap(&p, DM_BTN_DOWN); tap(&p, DM_BTN_DOWN); assert(p.row == GP_COUNTER && tap(&p, DM_BTN_A) == GP_CHANGED && p.counter);
     assert(gp_set(&p, GP_RES, 0) == GP_CHANGED && p.row == GP_RES && gp_set(&p, GP_RES, 0) == GP_MOVED && gp_set(&p, GP_RES, 9) == GP_NONE);
     gp_out(&p, s, sizeof s); assert(!strcmp(s, "res=1080p\nframe_rate=30\nfps=1\n"));
+    p.row = GP_FPS; assert(tap(&p, DM_BTN_RIGHT) == GP_CHANGED && tap(&p, DM_BTN_RIGHT) == GP_CHANGED && p.fps == 120 && tap(&p, DM_BTN_RIGHT) == GP_NONE);
+    p.fps = p.fps_max = 60; assert(gp_choices(&p, GP_FPS) == 2 && tap(&p, DM_BTN_RIGHT) == GP_NONE && p.fps == 60);   // a 60 Hz screen, or a game not checked above 60
     assert(tap(&p, DM_BTN_B) == GP_CLOSE); gp_close(&p);
 
     // the left stick moves once per push, along its longer axis

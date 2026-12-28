@@ -43,6 +43,8 @@ app_pool	0xCD500000
 # 30 when 60 does not hold, game time = real time. DM_FPS_TARGET=30 (Documents/env.txt on the iPhone) saves power, 0 = the game's own step. Until the host has decided a step
 # (the first frames) the stub steps by the measured frame time
 fps_target	60
+# A free rate above 60 on a 120 Hz screen (DM_FPS_TARGET=120): the game steps by the time that passed, as its engine takes any fps
+fps_max	120
 
 # ---- Shader split (shader_split.py) ----
 shader_groups	/Shader/ApplicationPackage=layout /Shader/=shader /Effect/=effect /UI/=layout

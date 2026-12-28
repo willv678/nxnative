@@ -76,12 +76,11 @@ An iOS front end can localize the in-game gear menu with `DM_GAME_MENU_TEXT`. Pa
 
 With `DM_PANEL=1` a Mac game has a small settings panel over the picture, opened and closed with ⌘, (also in the menu) or by pressing both sticks. While it is open the game is out of focus, as behind the quit prompt (some games stand still, Tears of the Kingdom does), and gets no controller, keyboard or mouse input. It offers only what works on this game and screen:
 
-- **Frame rate**, 30 or 60: a game whose frame step the host decides (`dm_fps_target_set`, `loader.c`), from the next frame.
-- **HDR**, off or on: a screen with EDR headroom.
+- **Resolution**: the size of the 3D views, from the next frame (`dm_render_scale_set`, `hle_nvn.c`); a game with a render-scale stub. The front end names the sizes: `DM_PANEL_RES="1080p:0.5|1440p:0.6667|4K:1"`, each a share of the size the game was started with, and the one to start at as `DM_PANEL_RES_NOW`. So it starts the game at the largest size it wants to offer, with the memory that takes; the HUD keeps that size.
+- **Frame rate**, 30, 60 or up to 120: a game whose frame step the host decides (`dm_fps_target_set`, `loader.c`), from the next frame. 120 only with the profile's `fps_max 120` on a 120 Hz screen.
 - **Show frame rate**: one small number at the top right (`DM_FPS_COUNTER=1` starts with it on).
-- **Modes** of the front end's own, when it names at least two: `DM_PANEL_MODES="quality:Quality:4K@30|normal:Normal:1440p@60"` (id, label, detail), and the one the game runs in as `DM_PANEL_MODE`. Another mode shows "Restart to apply".
 
-The host keeps nothing itself. It writes the player's changes to the file `DM_PANEL_OUT` names, replaced whole at each change: `frame_rate=30`, `hdr=0`, `fps=1` (the counter), only those that were changed. A restart writes `mode=<id>` and `restart=1`, without `frame_rate`, since the mode decides it, and quits as ⌘Q does. The front end waits for the game to end, keeps the choices, and starts the game again if asked.
+The host keeps nothing itself. It writes the player's changes to the file `DM_PANEL_OUT` names, replaced whole at each change: `res=1440p`, `frame_rate=30`, `fps=1` (the counter), only those that were changed.
 
 ## Session events
 

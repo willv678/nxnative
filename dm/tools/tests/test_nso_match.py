@@ -576,7 +576,7 @@ class Matching(unittest.TestCase):
         from nso_match import locate_stubs
         spec = importlib.util.spec_from_file_location('totk_patches', TOOLS.parent / 'games/0100F2C0115B6000/patches.py'); assert spec and spec.loader
         totk = importlib.util.module_from_spec(spec); spec.loader.exec_module(totk)
-        rule, = totk.MATCH_STUBS['main']
+        rule, = (r for r in totk.MATCH_STUBS['main'] if r['name'].startswith('screen-pick'))
 
         def build(*, mc_m=9, mc_f=8, mu_m=8, mu_f=9, im_m=8, im_f=9, im_r=21, im_use_got=True,
                   spr_s=21, reg_r=8, reg_c=1, gmc_s=0, gmc_d=8, gmc_mgr=20, gmc_use_got=True,

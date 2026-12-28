@@ -1025,6 +1025,13 @@ void nvn_queue_fence(queue_t *q,sync_t *s) {
     s->magic = MAGIC('S', 'Y', 'N', 'C');
     pthread_mutex_unlock(&nq_mu);
 }
+// Takes over a sync's fence as it is now, to wait for after the game has fenced the same sync again (hle_nvn.c SYNC_KEEP). Only what a queue fenced: 1 when taken
+int nvn_sync_keep(sync_t *to,const sync_t *s) {
+    pthread_mutex_lock(&nq_mu); int kind=s->fenced,ok=kind==1||kind==3;
+    nq_release_sync_locked(to);
+    if(kind==3) nq_set_sync(to,(nq_receipt *)(uintptr_t)s->fence); else if(kind==1) { to->fence=s->fence; to->fenced=1; }
+    pthread_mutex_unlock(&nq_mu); return ok;
+}
 int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
     uint64_t start=now_ns(),fence=0; pthread_mutex_lock(&nq_mu);
     while(!nq_sync_encoded(s,&fence)) {

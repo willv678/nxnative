@@ -486,6 +486,24 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [TowerFall](../../dm/games/0100A1C00359C000/README.md#frame-rate) 1.4.1.6, MonoGame with its fixed time step off. Its trial's own timer read 28.04 s at 60 and 28.16 s at 120 over the same 28 s; on the title screen at 120 the frames were p50 8.33 ms, p95 8.42 ms, no frame dropped, the same as the environment alone (in play both drop a fifth to a third of the presents: the game's frames take 12 to 25 ms now and then, the note has the numbers). Under a test lag of three late frames every 300 presents, `fps_hold off` kept hold 1 through 5,400 presents (0 up / 0 down) while `fps_hold on` stepped down to 60 and back after each hitch (3 up / 3 down).
 - **Open:** an iPhone, where the choice shows only on a 120 Hz screen.
 
+### A game that submits only when the GPU is idle
+
+- **Symptom:** the frame rate is lower than the GPU's time allows: Tears of the Kingdom at 1440p on an M2 Pro with 12.5 ms of GPU work ran at 64 fps without a cap, and at 4K (15.8 ms) it fell to 30 where 60 should just fit. `frames.tsv` has the gap: `@gpu_beg_ms` of a frame 2.7 ms after `@gpu_end_ms` of the one before, and `@sync_ms` nearly the GPU's time.
+- **Cause:** the game's main loop finishes a frame's commands after 3 ms and then waits for the GPU to finish the last frame before it wakes the thread that submits (one sync, `main+0x2db998` on 1.4.3). On the Switch the GPU starts at the submit. Here the submit is copied, translated and committed first, so the GPU stands still for that long in every frame.
+- **Fix:** a rewriter stub (`stub_hand_over` in the profile's `patches.py`) moves the wait, and the callback that lets the game's jobs go on after it, behind the wake. The hand-over fences the same sync again, so the host keeps the old fence: `nvnSyncWait` with the timeout `SYNC_KEEP` takes it and returns, with `SYNC_KEPT` it waits for it (`hle_nvn.c`, `nvn_sync_keep`). The next frame still starts only once the GPU has finished with the frame whose memory it writes, so nothing the game double-buffers is at risk. `DM_NVN_SYNC_KEEP=0` restores the game's order.
+- **Check:** same place, same settings, M2 Pro, no window: 1440p 64 → 81 fps, 1080p 77 → 98, 864p 85 → 115 (no cap); 4K under the 60 fps cap 32 → 60.0, frame p99 18.5 ms. GPU idle between frames 2.7 → 0.3 ms. `t_nvn` checks the two timeouts.
+- **Found on:** [Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#frame-rate) 1.4.3.
+- **Open:** a phone, where the shorter gap also lets the GPU run at a lower clock; other games of the same engine.
+
+### A free rate above 60 with a frame step page
+
+- **Symptom:** a game whose frame step the host decides stops at 60 fps on a 120 Hz screen, also when its GPU work takes 9 ms.
+- **Cause:** the steps are whole vsyncs of 1/60 s, the smallest a game stepped by whole-number fps takes evenly.
+- **Fix:** a target from 61 to 120 (`DM_FPS_TARGET`, the settings panel, `DM_CTL fps`; the profile's `fps_max 120`) is a free rate: each frame is shown when it is ready, on the 120 Hz path of `native_120`, and `free_tick` (`hle_nvn.c`) gives the game the time that passed. One frame's time jumps about by a millisecond or two, so the step is the mean of the last eight, plus a tenth of what the game's clock is behind: even motion at the game's own speed. The stub reads the rate at `+0x44` of the page (`FSTEP_FREE_OFF`); one without that word steps by the last frame's time. A movie, the thermal cap, Low Power Mode and a 60 Hz screen take the whole vsyncs back.
+- **Check:** Tears of the Kingdom, M2 Pro, no window: 96 fps at 1440p, 114 at 1080p; game time 20.56 s in 20.55 s; the same run of 6 s ends at the same map position and the same game clock at 60 and at 114 fps.
+- **Found on:** [Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#frame-rate) 1.4.3.
+- **Open:** fights, Ultrahand and cutscenes above 60; how even it looks on a ProMotion screen.
+
 ### 40 fps in ticks of 1/120 s
 
 - **Symptom:** a game the frame step holds at 60 that cannot keep 60 drops to 30 (33.3 ms), though a 120 Hz screen could show 40 evenly (25 ms, three refreshes). `DM_FPS_TARGET=40` was refused (`must be 0, 30 or 60`).

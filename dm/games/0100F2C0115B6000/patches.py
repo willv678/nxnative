@@ -303,7 +303,7 @@ def stub(ctx):
     start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
     for w in (0xbd400200,   # ldr s0,[x16]           target fps
               0x1e202008,   # fcmp s0,#0.0
-              0x54000640,   # b.eq off (+50)        target 0: original path
+              0x54000720,   # b.eq off (+57)        target 0: original path
               0xb9402202,   # ldr w2,[x16,#0x20]     step in vsyncs
               0x340001a2,   # cbz w2,elapsed (+13)   not decided yet: by the measured frame time
               0x1e230041,   # ucvtf s1,w2
@@ -319,7 +319,15 @@ def stub(ctx):
               0xf9001a04):  # str x4,[x16,#0x30]     vsyncs stepped
         emit(w)
     emit(B(here(), step + epilogue_off))                                # the original epilogue
-    for w in (0xf9406c22,   # elapsed: ldr x2,[x1,#0xd8]  last frame time in 19.2 MHz ticks
+    for w in (0xbd404612,   # elapsed: ldr s18,[x16,#0x44]  the free rate's (nvn_fstep.h FSTEP_FREE_OFF), smoothed by the host
+              0x1e202248,   # fcmp s18,#0.0
+              0x540000a0,   # b.eq by the last frame's time (+5)
+              0xbd002412,   # str s18,[x0,#0x24]     float fps
+              0x1e380245,   # fcvtzs w5,s18
+              0xb9005005):  # str w5,[x0,#0x50]      integer fps
+        emit(w)
+    emit(B(here(), step + epilogue_off))
+    for w in (0xf9406c22,   # ldr x2,[x1,#0xd8]  last frame time in 19.2 MHz ticks
               0x9e630041,   # ucvtf d1,x2
               0x529f0003,   # mov w3,#0xf800
               0x72a02483,   # movk w3,#0x124,lsl #16 (19,200,000)
@@ -1666,7 +1674,101 @@ def stub_screen_pick_finalization(ctx):
     st_put(fw_at, [B(fw_at, start)], 'clear wrapper->0x40 and scrub ScreenPicker #0 callbacks and readback_buf before freeing PreActorModelWrapper')
 
 
+# Hand the frame over first, wait for the last one after (the host's side: hle_nvn.c SYNC_KEEP). Each turn of the main loop ends in a function that waits until the GPU has finished
+# the frame before (1.4.3 main+0x2db8ac, the wait at +0x2db998), then runs a callback that lets jobs go on; the next turn starts with one that records the new frame's last
+# commands and wakes the presentation thread, which submits (main+0x2db40c, the wake at +0x2db628). So the GPU stood still from the end of one frame until the next was submitted,
+# translated and committed: 2.7 ms of every frame. Here the first function only takes the fence, and the second, once the thread is woken, waits for it and then runs what stood
+# behind the wait, under the same lock. Nothing else moves: the game's next frame still starts with the GPU done with the one whose memory it writes. A change of the present mode
+# (+0x1dd), and a wait the host did not take, keep the game's own order.
+_wait_code = (   # main+0x2db8ec to the end of the wait's function on 1.4.3
+    0xb001bf96, 0x9137a2d6, 0xf94002c8, 0x91086114, 0xaa1403e0, 0x94a37058, 0xf940ae68, 0xb4000168,
+    0x94a36ee1, 0xf940ae68, 0xaa0003f5, 0x2a1f03e0, 0xd63f0100, 0x94a36edc, 0xf9409269, 0xcb150008,
+    0x8b090108, 0xf9009268, 0xf94002d5, 0x39429a68, 0x35000b88, 0xb9405268, 0x7100091f, 0x54000621,
+    0xf940aa68, 0x39404109, 0x340005c9, 0xf9403d00, 0xf001b488, 0x92800001, 0xf9478908, 0xf9400108,
+    0xd63f0100, 0xb94162a9, 0x9102e2a8, 0x92800001, 0x8b090d0a, 0x7100093f, 0x9a883148, 0xf9400100,
+    0xf001ba48, 0x91396108, 0xf9400108, 0xd63f0100, 0x39477668, 0x7103fd1f, 0x54000bc1, 0xf940ae68,
+    0xb4000c68, 0x94a36eb8, 0xf940ae68, 0xaa0003f5, 0x52800020, 0xd63f0100, 0x94a36eb3, 0xf9400268,
+    0xcb150015, 0xaa1303e0, 0xf9408d08, 0xd63f0100, 0xf9409268, 0x8b0802a8, 0xf9009268, 0xaa1403e0,
+    0x94a37021,
+)
+_kick_code = (   # main+0x2db5f0: the presentation thread is woken, and the first instructions behind it
+    0x39476268, 0x34000948, 0x910042e8, 0xaa1403e0, 0x390043ff, 0xf90007e8, 0x97f6701f, 0x39476268,
+    0x340000e8, 0xf940ce60, 0x52800021, 0x2a1f03e2, 0xf9400008, 0xf9400d08, 0xd63f0100, 0x9001b4a8,
+    0xf943bd08, 0xf9400100,
+)
+
+
+def _find_code(module, words, what):
+    """The one place in text whose instructions are words, the targets of branches and addresses aside."""
+    def mask(i):
+        w = words[i]
+        if w & 0x7c000000 == 0x14000000: return 0xfc000000                                       # b, bl
+        if w & 0x7e000000 == 0x34000000: return 0xff00001f                                       # cbz, cbnz
+        if w & 0xff000010 == 0x54000000: return 0xff00001f                                       # b.cond
+        if w & 0x9f000000 == 0x90000000: return 0x9f00001f                                       # adrp
+        if any(a & 0x9f000000 == 0x90000000 and a & 31 == w >> 5 & 31 for a in words[max(0, i - 2):i]): return 0xffc003ff   # its low 12 bits
+        return 0xffffffff
+    m = [mask(i) for i in range(len(words))]
+    te, img = module.text_end, module.image
+    # the rarest whole instruction finds the candidates
+    best = min((i for i in range(len(words)) if m[i] == 0xffffffff), key=lambda i: img.count(struct.pack('<I', words[i])))
+    hits = []
+    for at in _find_word(img, te, words[best]):
+        s = at - 4 * best
+        if s < 0 or s + 4 * len(words) > te: continue
+        if all((x ^ w) & k == 0 for x, w, k in zip(struct.unpack_from(f'<{len(words)}I', img, s), words, m)): hits.append(s)
+    if len(hits) != 1: raise MatchError(f'{len(hits)} places match {what} (need one)')
+    return hits[0]
+
+
+def _locate_hand_over(module):
+    wait, kick = _find_code(module, _wait_code, 'the wait for the last frame'), _find_code(module, _kick_code, 'the wake of the presentation thread')
+    word = lambda at: struct.unpack_from('<I', module.image, at)[0]
+    call = lambda at: at + 4 * _signed(word(at) & 0x3ffffff, 26)
+    return wait, {'lock': call(wait + 0x14), 'unlock': call(wait + 0x100), 'adrp': word(kick + 0x3c)}, {'wake': kick}
+
+
+def stub_hand_over(ctx):
+    here, emit, site, put, wait, kick = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.base, ctx.others['wake']
+    blr, unlock, wake = wait + 0xac, wait + 0xfc, kick + 0x3c
+    graphics, sync_wait = ctx.address(wait), ctx.address(wait + 0xa0)
+    site(blr, '00013fd6')
+    start = here()
+    for w in (_wait_code[0xb0 // 4] + 1,        # ldrb w9,[x19,#0x1dd]    a change of the present mode asked for?
+              0x7103fd3f,                  # cmp w9,#0xff            0xff = none
+              0x540000a1,                  # b.ne own (+5)
+              0x92800021,                  # mov x1,#-2              SYNC_KEEP
+              0xd63f0100): emit(w)         # blr x8                  nvnSyncWait
+    emit(0x35000080)                       # cbnz w0,taken (+4)
+    emit(B(here(), blr + 4))
+    emit(0xd63f0100)                       # own: blr x8             the game's wait
+    emit(B(here(), blr + 4))
+    emit(B(here(), unlock))                # taken: past the callback, which runs behind the wake
+    put(blr, [B(blr, start)], 'take the last frame\'s fence and hand the new frame over before waiting for it')
+    page, lock_fn, unlock_fn = ctx.address(wake), ctx.found['lock'], ctx.found['unlock']
+    start = here()
+    emit(ADRP(8, here(), sync_wait))
+    for w in (LDRX(8, 8, (sync_wait & 0xfff) // 8), 0xaa1f03e0, 0x92800041, 0xd63f0100): emit(w)   # nvnSyncWait(0, SYNC_KEPT)
+    emit(0x34000000 | 16 << 5)             # cbz w0,done (+16)       nothing taken: it all ran in the game's order
+    emit(ADRP(22, here(), graphics))
+    emit(LDRX(8, 22, (graphics & 0xfff) // 8))
+    emit(_wait_code[3])                         # add x20,x8,#0x218       the lock
+    emit(MOVX(0, 20)); emit(BL(here(), lock_fn))
+    emit(_wait_code[0xbc // 4])                 # ldr x8,[x19,#0x158]     the callback
+    emit(0xb4000068)                       # cbz x8,+3
+    emit(0x52800020); emit(0xd63f0100)     # mov w0,#1; blr x8
+    for i in (0xdc, 0xe4, 0xe8, 0xec): emit(_wait_code[i // 4])           # its virtual function at +0x118
+    emit(MOVX(0, 20)); emit(BL(here(), unlock_fn))
+    emit(ADRP(8, here(), page)); emit(B(here(), wake + 4))           # done: the original adrp
+    site(wake, struct.pack('<I', ctx.found['adrp']).hex())
+    put(wake, [B(wake, start)], 'wait for the last frame behind the hand-over, then let its jobs go on')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'frame handed over before the wait for the last one',
+     'anchor': "the main loop's wait for the GPU and its wake of the presentation thread",
+     'others': ('wake',), 'locate': _locate_hand_over, 'stub': stub_hand_over,
+     'reviewed': [{'lock': 0x2bb7a60, 'unlock': 0x2bb7a70, 'adrp': 0x9001b4a8}]},   # 1.4.3
     {'name': 'screen-pick model finalization lifetime',
      'anchor': 'ModelComponent::tryFinalize max(last_drawn_frame) vs gsys frame counter',
      'others': _pick_others, 'locate': _locate_screen_pick_finalization, 'stub': stub_screen_pick_finalization,
@@ -1701,6 +1803,10 @@ BINDING = [
      'checked': '1.4.3 main: all six functions located uniquely and rewritten byte-identical to the former fingerprinted rule; 1.0.0 main (different interval-based timing object): '
                 'fails closed cleanly with no state page; 1.4.2\'s nine sites and x25/s9 fade registers verified against PR #793 disassembly and synthetic image tests; '
                 '1.5.0 main: all six functions, five of them at the addresses of FPSLocker\'s config, plus the inlined copy of the menu fade, every rewritten site emulated'},
+    {'what': 'frame handed over before the wait for the last one', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "moves the main loop's wait for the last frame's GPU work (and the callback behind it) past the wake of the presentation thread, so the GPU is not idle while a frame is "
+            'submitted and translated; the two places are found by their instructions, addresses and branch targets aside; the loop is the game\'s own',
+     'checked': '1.4.3 main: both places found once, stubs disassembled, runs of 76 s in Hyrule Field at 720p to 4K without a red line'},
     {'what': 'screen-pick model finalization lifetime', 'now': 'game', 'goal': 'game', 'purpose': 'race',
      'why': "fixes a guest use-after-free in TotK's Ultrahand/Recall ScreenPicker (issues #2155, #4232): ModelComponent::tryFinalize, ModelUnit::isRenderFinished and "
             'InstancedModel::isRenderFinished (GameModelController bit-8 path) only wait 1 frame while ScreenPicker reads GameModelController->0x20 back during frame F+2 render '
