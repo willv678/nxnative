@@ -32,6 +32,12 @@ No `tex_flush_upload` (a minute's boot saw it flush 32 CPU-filled textures with 
 - **Resolved: menu repeat twice as fast at 60 fps (2026-10-26).** `sead::ControllerBase::updateDerivativeParams_` (`main+0xeb0ef0`) adds a constant 1.0 (`main+0xeb0f78`..`88`) to each held button's count and repeats when `fmod(count - delay, pulse)` falls below that step, so delays and pulses were counted in frames: holding Down in the System menu for 0.3 s went 5 entries at 60 and 2 at 30 (found by MacNativeGames, `866beb9`). A `FRAME_STEP` stub at `main+0xeb0f88` takes the VFR's ratio (`+0x3c`, interval / 2) instead, keeping 1.0 when there is no VFR or the ratio is not positive. Mac, 60 fps: 0.2 / 0.3 / 0.4 s now move 1 / 2 / 3 entries, as the game does at 30. The pause menu's fast-repeat countdown (`main+0xe67d00`) already reads the VFR's delta.
 - `DM_NVN_CUT` growing segments (64, 128, 256 … draws) were tried for fewer commits: the game fell from 60 to 30 fps in the same scene (GPU idle while the long last segments were encoded).
 
+### Above 60 fps (current, 2026-12-28)
+
+- `fps_max 120`: a target from 61 to 120 is a [free rate](../../../docs/reference/frame-rate.md#a-free-rate-above-60-with-a-frame-step-page). The stub at the ratio's compare (`main+0x151d484`) makes the VFR's ratio 30 / rate, and the interval handed to the framework is 1.
+- [The frame is handed over before the wait for the last one](../../../docs/reference/frame-rate.md#a-game-that-submits-only-when-the-gpu-is-idle). M2 Pro, no window, 2560x1440 with 4096 shadows, on a tower: 80 fps → 115; 120 with the 3D views at three quarters. In a field about 106. GPU work hardly depends on the resolution here (9.5 ms at 1440p, 9.0 at half).
+- **Open:** fights, shrines, cutscenes and physics puzzles above 60; the pacing on a ProMotion screen.
+
 ### Frame step on 1.9.0
 
 The packer finds this game's VFR clock, its interval controller, menu repeat, Havok deactivation sites, and render-scale apply block structurally from the executable (no whole-function fingerprints or fixed build offsets). All 14 timing edits must match together; the 2 render-scale sites match independently via `MATCH_STUBS`. Changing only the 1.9.0 build ID still installs all 14 timing edits and both render-scale sites.
@@ -239,6 +245,8 @@ Before publishing, the fixes were integrated with main's pipeline archive and GP
 
 ## Found on this game
 
+- [A game that submits only when the GPU is idle](../../../docs/reference/frame-rate.md#a-game-that-submits-only-when-the-gpu-is-idle): 80 → 115 fps at 2560x1440 (M2 Pro).
+- [A free rate above 60 with a frame step page](../../../docs/reference/frame-rate.md#a-free-rate-above-60-with-a-frame-step-page).
 - The VFR matcher checks the global object and time constants after resolving the game's functions. [Frame-step stubs placed by their function](../../../docs/reference/rewriter.md#frame-step-stubs-placed-by-their-function)
 - The host's whole-vsync controller could hold the Great Plateau at 20 or 30 fps on a virtual Mac display. [A virtual display reports every drawable without a presentation time](../../../docs/reference/frame-rate.md#a-virtual-display-reports-every-drawable-without-a-presentation-time)
 

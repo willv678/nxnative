@@ -3706,7 +3706,7 @@ static int fps_high(void) {
     if (v < 0) {
         const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
         v = t == 120 && DM_GAME_FPS_MAX >= 120 && !dm_fps_state && (dm_fps_lock_engine() || display_mode());
-        if (t == 120 && DM_GAME_FPS_MAX >= 120 && !v) LOG("[RED] [nvn] 120 fps: this main has %s, so it runs at 60", dm_fps_state ? "a frame step in whole vsyncs" : "no engine frame limit the host writes, and display mode is off");
+        if (t == 120 && DM_GAME_FPS_MAX >= 120 && !v && !dm_fps_state) LOG("[RED] [nvn] 120 fps: this main has no engine frame limit the host writes, and display mode is off, so it runs at 60");   // with a frame step page: fps_free
         __atomic_store_n(&g_fps_high, v, __ATOMIC_RELAXED);
     }
     return v;

@@ -41,6 +41,30 @@ def _signed(n, bits):
     return n - (1 << bits) if n & (1 << (bits - 1)) else n
 
 
+def find_code(module, words, what):
+    """The one place in text whose instructions are words, the targets of branches and addresses aside."""
+    def mask(i):
+        w = words[i]
+        if w & 0x7c000000 == 0x14000000: return 0xfc000000                                       # b, bl
+        if w & 0x7e000000 == 0x34000000: return 0xff00001f                                       # cbz, cbnz
+        if w & 0xff000010 == 0x54000000: return 0xff00001f                                       # b.cond
+        if w & 0x9f000000 == 0x90000000: return 0x9f00001f                                       # adrp
+        if any(a & 0x9f000000 == 0x90000000 and a & 31 == w >> 5 & 31 for a in words[max(0, i - 2):i]): return 0xffc003ff   # its low 12 bits
+        return 0xffffffff
+    m = [mask(i) for i in range(len(words))]
+    te, img = module.text_end, module.image
+    # the rarest whole instruction finds the candidates
+    best = min((i for i in range(len(words)) if m[i] == 0xffffffff), key=lambda i: img.count(struct.pack('<I', words[i])))
+    hits = []
+    pat, at = struct.pack('<I', words[best]), -1
+    while (at := img.find(pat, at + 1, te)) >= 0:
+        s = at - 4 * best
+        if at & 3 or s < 0 or s + 4 * len(words) > te: continue
+        if all((x ^ w) & k == 0 for x, w, k in zip(struct.unpack_from(f'<{len(words)}I', img, s), words, m)): hits.append(s)
+    if len(hits) != 1: raise MatchError(f'{len(hits)} places match {what} (need one)')
+    return hits[0]
+
+
 def adrp_add_target(img, at):
     """Decode `adrp xR, page; add xR, xR, #imm` at module offset `at`, or return None."""
     w0, w1 = struct.unpack_from('<II', img, at)

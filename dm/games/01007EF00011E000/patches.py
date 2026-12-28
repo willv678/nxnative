@@ -8,8 +8,8 @@
 import bisect
 import struct
 from loader_census import adrp, got_values
-from nso_asm import ADRP, B, BL, CBNZW, LDRX
-from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target
+from nso_asm import ADRP, B, BL, CBNZW, LDRX, MOVX
+from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target, find_code
 
 
 def _fn_of(starts, functions, addr):
@@ -430,6 +430,10 @@ def _find_vfr_update(module, starts, relocated):
                  and any(w & 0xfffffc00 == 0xbd003c00 for w in ufn.words))        # str  s?, [x?, #0x3c]
     if not (has_override and has_ratio):
         raise MatchError('BotW: VFR update does not match expected override and ratio fields')
+    # fcmp s1,s0; strb w8,[x19,#0x28]; b.eq +8; str s1,[x19,#0x3c]: the new ratio (s1) against the last frame's, before it is stored
+    ratio = [4 * i for i in range(len(ufn.words) - 3) if tuple(int(w) for w in ufn.words[i:i + 4]) == (0x1e202020, 0x3900a268, 0x54000040, 0xbd003e61)]
+    if len(ratio) != 1:
+        raise MatchError(f'BotW: found {len(ratio)} places where the VFR update stores its ratio (need 1)')
 
     # Resolve the global VFR singleton in every caller and verify they agree inside BSS.
     vfrs = set()
@@ -445,7 +449,7 @@ def _find_vfr_update(module, starts, relocated):
     bss_lo, bss_hi = struct.unpack_from('<ii', module.image, mod0 + 8)
     if vfr & 7 or not mod0 + bss_lo <= vfr <= mod0 + bss_hi - 8:
         raise MatchError(f'BotW: VFR global {vfr:#x} is outside BSS')
-    return update, vfr, int(u_w0)
+    return update, vfr, int(u_w0), ratio[0]
 
 
 def _find_menu_repeat(module, relocated):
@@ -639,7 +643,7 @@ def find_clock(fn):
     gpu_cuts = _find_interval_gpu(fn)
     _, floor, setter, setter_w0 = _find_vtable_and_setter(module, fn.start, relocated)
     floor_cuts = _find_interval_floor_cuts(module, floor, relocated)
-    update, vfr, update_w0 = _find_vfr_update(module, starts, relocated)
+    update, vfr, update_w0, ratio = _find_vfr_update(module, starts, relocated)
     menu_start, menu_off, menu_orig, menu_base, menu_step = _find_menu_repeat(module, relocated)
     worlds = _find_havok_worlds(module, starts, relocated)
     bodies = _find_havok_bodies(module, starts)
@@ -656,6 +660,7 @@ def find_clock(fn):
         'floor_cuts': floor_cuts,
         'setter_w0': setter_w0,
         'update_w0': update_w0,
+        'ratio': ratio,
         'menu': (menu_off, menu_orig, menu_base, menu_step),
         'world_st': worlds['world_st'][1:],
         'world_mt': worlds['world_mt'][1:],
@@ -726,7 +731,9 @@ def clock_step(ctx):
     emit(ADRP(17, here(), vfr)); emit(LDRX(17, 17, (vfr & 0xfff) // 8))
     if_zero(17, original, wide=True)
     emit(0x3940a631); emit(CBNZW(17, here(), original))   # the game fixes its interval
-    emit(0xb9402211); if_zero(17, original)               # host step at +0x20
+    emit(0xb9402211); emit(CBNZW(17, here(), here() + 20))   # host step at +0x20
+    emit(0xb9404611); if_zero(17, original)               # none: a free rate at +0x44 (nvn_fstep.h FSTEP_FREE_OFF)?
+    emit(0x52800021); emit(B(here(), original))           # w1 = 1: the shortest interval for the game's integer readers; the ratio is set in the update below
     for w in (0x2a1103e1, 0xf9401a11, 0x8b214231, 0xf9001a11):   # w1 = step; count the whole units at +0x30
         emit(w)
     emit(B(here(), original))
@@ -741,6 +748,23 @@ def clock_step(ctx):
     emit(0xb900261f)                                   # no game-fixed interval
     emit(B(here(), original))
     ctx.put(site, [B(site, start)], 'VFR::updateInterval: publish its own fixed step for the host')
+
+    # A free rate (state +0x44, frames a second): this frame's ratio is 30 / rate instead of interval / 2. Only s1 changes, so +0x30 keeps
+    # interval / 2 for the first frame after it. The game's own fixed step (+0x29) stays.
+    site = owners['update'] + f['ratio']
+    words(site, 0x1e202020)
+    start = here()
+    emit(0x3940a670); emit(CBNZW(16, here(), here() + 28))   # ldrb w16,[x19,#0x29]
+    emit(ADRP(16, here(), state))
+    for w in (0xbd404602,      # ldr s2,[x16,#0x44]
+              0x1e202048,      # fcmp s2,#0.0
+              0x54000060,      # b.eq (+3)
+              0x1e27d003,      # fmov s3,#30.0
+              0x1e221861,      # fdiv s1,s3,s2
+              0x1e202020):     # fcmp s1,s0
+        emit(w)
+    emit(B(here(), site + 4))
+    ctx.put(site, [B(site, start)], 'VFR::updateInterval: the ratio of a free rate')
 
     # The held-button repeat tests fmod(count - delay, pulse) against its running
     # increment. Use the live VFR ratio, retaining the game's 1.0f when unavailable.
@@ -855,6 +879,7 @@ _reviewed_190 = {
     ],
     'setter_w0': 0xa9be7bfd,
     'update_w0': 0xa9be7bfd,
+    'ratio': 0xb4,
     'menu': (0x98, 0xbd400108, 8, 8),
     'world_st': (0x238, 0x394fbd0a, 0x54),
     'world_mt': (0x410, 0x394fbd0a, 0x54),
@@ -986,7 +1011,61 @@ def render_step(ctx):
     fs_put(skip_site, [B(skip_site, start)], 'scale apply block taken every frame when the host render scale is not 1.0')
 
 
+# Hand the frame over first, wait for the last one after, as in Tears of the Kingdom (its patches.py stub_hand_over; the host's side: hle_nvn.c SYNC_KEEP). procFrame wakes the
+# presentation thread, which submits, in main+0xe944a8 (the wake at +0x21c), runs the game's logic, and ends in main+0xe949bc, which waits until the GPU has finished that frame
+# (the wait at +0xd8) and then runs a callback under the graphics lock. So the GPU stood still from the end of a frame until the next was submitted, translated and committed.
+# Here the wait's function only takes the fence and goes on to the callback, and the wake's waits for the fence once the thread is woken. The callback stays in front of the
+# wake: it writes the light and shadow blocks of the frame about to be submitted (run behind it, they were two frames old in the copies the host takes at the submission, and
+# terrain fell into shadow for single frames). Its memory was last read by the frame before the one still running, which the last turn's wait has seen finished.
+# The window has two textures, so the sync of the next one, waited for in the same function just before (+0xc0), is signalled only when the GPU has finished the frame just
+# presented: the same wait again. It is left out with the other; nvnWindowAcquireTexture settles an acquire nobody waited for at the next one (its pacing included).
+_wait_code = (   # main+0xe94a44 to the end of the wait's function on 1.9.0
+    0x90007d08, 0x911d2108, 0xf9400108, 0x9103e114, 0xaa1403e0, 0x94006d2c, 0xf9409e68, 0xb4000068, 0x2a1f03e0, 0xd63f0100,
+    0xb9405268, 0x7100091f, 0x54000541, 0xf9409a60, 0x94001923, 0xb00076c8, 0xf940e260, 0x92800001, 0xf9463108, 0xf9400108,
+    0xd63f0100, 0xf9409e68, 0xb4000068, 0x52800020, 0xd63f0100, 0xaa1403e0, 0x94006d1b, 0xf9409a60,
+)
+_kick_code = (   # main+0xe946a8: the presentation thread is woken, and the first instructions behind it
+    0x39484268, 0x340000e8, 0xf940de60, 0x52800021, 0x2a1f03e2, 0xf9400008, 0xf9400d08, 0xd63f0100, 0xf0007ce8, 0x91342108, 0xf9400100, 0xb4000040,
+)
+
+
+def _locate_hand_over(module):
+    wait, kick = find_code(module, _wait_code, 'the wait for the last frame'), find_code(module, _kick_code, 'the wake of the presentation thread')
+    word = lambda at: struct.unpack_from('<I', module.image, at)[0]
+    return wait, {'acquire': _clock_branch(module, wait + 0x38), 'acquire_bl': word(wait + 0x38), 'adrp': word(kick + 0x20)}, {'wake': kick}
+
+
+def hand_over(ctx):
+    here, emit, site, put, wait, kick = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.base, ctx.others['wake']
+    acquire, callback, wake = wait + 0x38, wait + 0x54, kick + 0x20   # acquire: bl to nvnSyncWait on the window's next texture, reached with +0x50 = 2 (the thread presents)
+    sync_wait = ctx.address(wait + 0x3c, wait + 0x48)
+    site(acquire, struct.pack('<I', ctx.found['acquire_bl']).hex())
+    start = here()
+    for w in (0x39484a69,                  # ldrb w9,[x19,#0x212]
+              0x12000529,                  # and w9,w9,#3
+              0x7100053f): emit(w)         # cmp w9,#1              1: the wake's function does nothing
+    emit(0x54000120)                       # b.eq own (+9)
+    emit(ADRP(8, here(), sync_wait)); emit(LDRX(8, 8, (sync_wait & 0xfff) // 8))
+    for w in (0xf9400108, 0xf940e260, 0x92800021, 0xd63f0100): emit(w)   # nvnSyncWait(the frame's sync, SYNC_KEEP)
+    emit(0x34000040)                       # cbz w0,own (+2)
+    emit(B(here(), callback))              # taken: past both waits, on with the game's callback
+    emit(0xf9409a60)                       # own: ldr x0,[x19,#0x130]   the game's order
+    emit(BL(here(), ctx.found['acquire'])); emit(B(here(), acquire + 4))
+    put(acquire, [B(acquire, start)], 'take the last frame\'s fence and hand the new frame over before waiting for it')
+    page = ctx.address(wake)
+    start = here()
+    emit(ADRP(8, here(), sync_wait)); emit(LDRX(8, 8, (sync_wait & 0xfff) // 8)); emit(0xf9400108)
+    for w in (0xaa1f03e0, 0x92800041, 0xd63f0100): emit(w)   # nvnSyncWait(0, SYNC_KEPT)
+    emit(ADRP(8, here(), page)); emit(B(here(), wake + 4))   # the original adrp
+    site(wake, struct.pack('<I', ctx.found['adrp']).hex())
+    put(wake, [B(wake, start)], 'wait for the last frame behind the hand-over')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'frame handed over before the wait for the last one',
+     'anchor': "the main loop's wait for the GPU and its wake of the presentation thread",
+     'others': ('wake',), 'locate': _locate_hand_over, 'stub': hand_over,
+     'reviewed': [{'acquire': 0xe9af08, 'acquire_bl': 0x94001923, 'adrp': 0xf0007ce8}]},   # 1.9.0
     {'name': 'render scale',
      'locate': locate_render_scale,
      'anchor': 'references uking_dynamic_resolution_ratio',
@@ -997,6 +1076,9 @@ MATCH_STUBS = {'main': [
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
+    {'what': 'frame handed over before the wait for the last one', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the order of the game's own main loop: its wait for the GPU, the callback behind it, and the wake of the thread that submits, both places found by their instructions (find_code), branch targets and addresses aside",
+     'checked': '1.9.0 main: both places found once; 401 frames with every uniform copy equal to memory; 115 fps at 2560x1440 on an M2 Pro without a red line'},
     {'what': 'native interval controller and whole-vsync frame step', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': 'the native interval floor, ksys::VFR, menu repeat, and Havok deactivation pacing belong to this game\'s 60 fps frame step (no other supported 30->60 fps title on the drive shares Havok 2014\'s hkpWorld). The host supplies whole-vsync steps through the shared state page',
      'checked': '1.9.0 matches all 14 timing edits structurally (bit-exact with prior fingerprints); 1.0.0 fails closed; 0 false positives across 32 other local Switch mains'},

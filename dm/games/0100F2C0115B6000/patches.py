@@ -3,7 +3,7 @@
 import bisect
 import struct
 from nso_asm import ADDI, ADRP, B, BL, BLR, CMPR, LDP, LDP_POST, LDRX, MOVX, NOP, STP, STP_PRE, STRX
-from nso_match import Function, MatchError, adrp_add_target, locator_searches
+from nso_match import Function, MatchError, adrp_add_target, find_code, locator_searches
 
 # Tears of the Kingdom 1.4.x picks a present interval each frame (1.4.3 main+0x2db174: 2 = 30 fps, 3 under load) and steps its game time by 60 / fps (int fps at timing +0x50,
 # read at 1.4.3 main+0x2daa54 and main+0x3e562c). In whole-step mode int fps = 60 / step, and the float fps (timing +0x24, unused, per masagrator's FPSLocker config,
@@ -1677,9 +1677,9 @@ def stub_screen_pick_finalization(ctx):
 # Hand the frame over first, wait for the last one after (the host's side: hle_nvn.c SYNC_KEEP). Each turn of the main loop ends in a function that waits until the GPU has finished
 # the frame before (1.4.3 main+0x2db8ac, the wait at +0x2db998), then runs a callback that lets jobs go on; the next turn starts with one that records the new frame's last
 # commands and wakes the presentation thread, which submits (main+0x2db40c, the wake at +0x2db628). So the GPU stood still from the end of one frame until the next was submitted,
-# translated and committed: 2.7 ms of every frame. Here the first function only takes the fence, and the second, once the thread is woken, waits for it and then runs what stood
-# behind the wait, under the same lock. Nothing else moves: the game's next frame still starts with the GPU done with the one whose memory it writes. A change of the present mode
-# (+0x1dd), and a wait the host did not take, keep the game's own order.
+# translated and committed: 2.7 ms of every frame. Here the first function only takes the fence, and the second waits for it once the thread is woken. Nothing else moves. The
+# callback stays in front of the wake, as it writes the view block of the frame about to be submitted (run behind it, the host's copies of that block were two frames old); its
+# memory was last read by the frame before the one still running. A change of the present mode (+0x1dd) keeps the game's own order.
 _wait_code = (   # main+0x2db8ec to the end of the wait's function on 1.4.3
     0xb001bf96, 0x9137a2d6, 0xf94002c8, 0x91086114, 0xaa1403e0, 0x94a37058, 0xf940ae68, 0xb4000168,
     0x94a36ee1, 0xf940ae68, 0xaa0003f5, 0x2a1f03e0, 0xd63f0100, 0x94a36edc, 0xf9409269, 0xcb150008,
@@ -1698,77 +1698,41 @@ _kick_code = (   # main+0x2db5f0: the presentation thread is woken, and the firs
 )
 
 
-def _find_code(module, words, what):
-    """The one place in text whose instructions are words, the targets of branches and addresses aside."""
-    def mask(i):
-        w = words[i]
-        if w & 0x7c000000 == 0x14000000: return 0xfc000000                                       # b, bl
-        if w & 0x7e000000 == 0x34000000: return 0xff00001f                                       # cbz, cbnz
-        if w & 0xff000010 == 0x54000000: return 0xff00001f                                       # b.cond
-        if w & 0x9f000000 == 0x90000000: return 0x9f00001f                                       # adrp
-        if any(a & 0x9f000000 == 0x90000000 and a & 31 == w >> 5 & 31 for a in words[max(0, i - 2):i]): return 0xffc003ff   # its low 12 bits
-        return 0xffffffff
-    m = [mask(i) for i in range(len(words))]
-    te, img = module.text_end, module.image
-    # the rarest whole instruction finds the candidates
-    best = min((i for i in range(len(words)) if m[i] == 0xffffffff), key=lambda i: img.count(struct.pack('<I', words[i])))
-    hits = []
-    for at in _find_word(img, te, words[best]):
-        s = at - 4 * best
-        if s < 0 or s + 4 * len(words) > te: continue
-        if all((x ^ w) & k == 0 for x, w, k in zip(struct.unpack_from(f'<{len(words)}I', img, s), words, m)): hits.append(s)
-    if len(hits) != 1: raise MatchError(f'{len(hits)} places match {what} (need one)')
-    return hits[0]
-
-
 def _locate_hand_over(module):
-    wait, kick = _find_code(module, _wait_code, 'the wait for the last frame'), _find_code(module, _kick_code, 'the wake of the presentation thread')
+    wait, kick = find_code(module, _wait_code, 'the wait for the last frame'), find_code(module, _kick_code, 'the wake of the presentation thread')
     word = lambda at: struct.unpack_from('<I', module.image, at)[0]
-    call = lambda at: at + 4 * _signed(word(at) & 0x3ffffff, 26)
-    return wait, {'lock': call(wait + 0x14), 'unlock': call(wait + 0x100), 'adrp': word(kick + 0x3c)}, {'wake': kick}
+    return wait, {'adrp': word(kick + 0x3c)}, {'wake': kick}
 
 
 def stub_hand_over(ctx):
     here, emit, site, put, wait, kick = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.base, ctx.others['wake']
-    blr, unlock, wake = wait + 0xac, wait + 0xfc, kick + 0x3c
-    graphics, sync_wait = ctx.address(wait), ctx.address(wait + 0xa0)
+    blr, wake = wait + 0xac, kick + 0x3c
+    sync_wait = ctx.address(wait + 0xa0)
     site(blr, '00013fd6')
     start = here()
     for w in (_wait_code[0xb0 // 4] + 1,        # ldrb w9,[x19,#0x1dd]    a change of the present mode asked for?
               0x7103fd3f,                  # cmp w9,#0xff            0xff = none
-              0x540000a1,                  # b.ne own (+5)
+              0x54000081,                  # b.ne own (+4)
               0x92800021,                  # mov x1,#-2              SYNC_KEEP
               0xd63f0100): emit(w)         # blr x8                  nvnSyncWait
-    emit(0x35000080)                       # cbnz w0,taken (+4)
-    emit(B(here(), blr + 4))
+    emit(B(here(), blr + 4))               # on with the callback, whether the host took the fence or waited
     emit(0xd63f0100)                       # own: blr x8             the game's wait
     emit(B(here(), blr + 4))
-    emit(B(here(), unlock))                # taken: past the callback, which runs behind the wake
     put(blr, [B(blr, start)], 'take the last frame\'s fence and hand the new frame over before waiting for it')
-    page, lock_fn, unlock_fn = ctx.address(wake), ctx.found['lock'], ctx.found['unlock']
+    page = ctx.address(wake)
     start = here()
     emit(ADRP(8, here(), sync_wait))
     for w in (LDRX(8, 8, (sync_wait & 0xfff) // 8), 0xaa1f03e0, 0x92800041, 0xd63f0100): emit(w)   # nvnSyncWait(0, SYNC_KEPT)
-    emit(0x34000000 | 16 << 5)             # cbz w0,done (+16)       nothing taken: it all ran in the game's order
-    emit(ADRP(22, here(), graphics))
-    emit(LDRX(8, 22, (graphics & 0xfff) // 8))
-    emit(_wait_code[3])                         # add x20,x8,#0x218       the lock
-    emit(MOVX(0, 20)); emit(BL(here(), lock_fn))
-    emit(_wait_code[0xbc // 4])                 # ldr x8,[x19,#0x158]     the callback
-    emit(0xb4000068)                       # cbz x8,+3
-    emit(0x52800020); emit(0xd63f0100)     # mov w0,#1; blr x8
-    for i in (0xdc, 0xe4, 0xe8, 0xec): emit(_wait_code[i // 4])           # its virtual function at +0x118
-    emit(MOVX(0, 20)); emit(BL(here(), unlock_fn))
-    emit(ADRP(8, here(), page)); emit(B(here(), wake + 4))           # done: the original adrp
+    emit(ADRP(8, here(), page)); emit(B(here(), wake + 4))           # the original adrp
     site(wake, struct.pack('<I', ctx.found['adrp']).hex())
-    put(wake, [B(wake, start)], 'wait for the last frame behind the hand-over, then let its jobs go on')
+    put(wake, [B(wake, start)], 'wait for the last frame behind the hand-over')
 
 
 MATCH_STUBS = {'main': [
     {'name': 'frame handed over before the wait for the last one',
      'anchor': "the main loop's wait for the GPU and its wake of the presentation thread",
      'others': ('wake',), 'locate': _locate_hand_over, 'stub': stub_hand_over,
-     'reviewed': [{'lock': 0x2bb7a60, 'unlock': 0x2bb7a70, 'adrp': 0x9001b4a8}]},   # 1.4.3
+     'reviewed': [{'adrp': 0x9001b4a8}]},   # 1.4.3
     {'name': 'screen-pick model finalization lifetime',
      'anchor': 'ModelComponent::tryFinalize max(last_drawn_frame) vs gsys frame counter',
      'others': _pick_others, 'locate': _locate_screen_pick_finalization, 'stub': stub_screen_pick_finalization,

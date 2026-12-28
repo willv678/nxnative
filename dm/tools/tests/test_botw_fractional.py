@@ -16,7 +16,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 PROFILE = run_path(str(TOOLS.parent / 'games/01007EF00011E000/patches.py'))
 CLOCK, = PROFILE['MATCH_FRAME_STEP']['main']
-RENDER_SCALE, = PROFILE['MATCH_STUBS']['main']
+HAND_OVER, RENDER_SCALE = PROFILE['MATCH_STUBS']['main']
 # Verified test placement of the functions in 1.9.0. Production obtains their
 # addresses structurally from the unwind functions, vtables, global references and imports.
 INTERVAL_GPU = 0x11267d8
@@ -117,6 +117,28 @@ class FractionalClock(unittest.TestCase):
         self.put(self.state, 'f', 60)
         self.put(0x1e93890, 'Q', 0)               # null VFR singleton keeps original interval
         self.assertEqual(self.run_setter(1), 3)
+
+    def run_ratio(self, own=0.5, last=0.5):
+        self.reg('W8', 1); self.fp('S1', own); self.fp('S0', last)
+        self.put(self.vfr + 0x3c, 'f', last)
+        self.put(0x151d488, '3I', 0x3900a268, 0x54000040, 0xbd003e61)   # the game's own next words: store the flag, and the ratio when the compare says it changed
+        self.execute(0x151d484, 0x151d494)
+        self.assertEqual(self.get(self.vfr + 0x28, 'B'), 1)
+        return self.get(self.vfr + 0x3c, 'f')
+
+    def test_free_rate(self):
+        self.put(self.state + 0x20, 'I', 0)
+        self.assertEqual(self.run_ratio(), 0.5)   # not free: interval / 2
+        self.assertEqual(self.run_ratio(1.0), 1.0)
+        for rate in (120, 90, 72.5, 60, 24):
+            self.put(self.state + 0x44, 'f', rate)
+            self.assertAlmostEqual(self.run_ratio(), 30 / rate, places=6)
+            self.assertEqual(self.run_setter(0), 1)
+        self.assertEqual(self.get(self.state + 0x30, 'Q'), 0)
+        self.assertEqual(self.run_setter(2), 2)   # whole vsyncs win when the host hands them out
+        self.put(self.vfr + 0x29, 'B', 1)         # the game fixes its own step
+        self.assertEqual(self.run_ratio(1.0), 1.0)
+        self.assertEqual(self.run_setter(0), 3)
 
     def test_independently_relocated_owners_global_and_import(self):
         # Move functions independently, change the singleton's page offset and
@@ -355,6 +377,48 @@ class FractionalClock(unittest.TestCase):
             self.assertEqual(self._run_havok_world(0x0f5e20, worlds[8]), 1)
         finally:
             self.vm.hook_del(powf_state[1])
+
+    def test_hand_over_runs_the_callback_before_the_wake(self):
+        # The game's code around the two sites, with functions of ours behind the pointers: each notes its name and nvnSyncWait answers as the host does
+        wait, kick, cursor, fw, slot = 0xe94a44, 0xe946a8, 0x1ef0000, self.vfr, self.vfr + 0x1000
+        names = {0x1f00000: 'sync', 0x1f00010: 'callback', 0x1f00020: 'wake', 0xeaff08: 'lock', 0xeaff18: 'unlock', 0xe9af08: 'acquire'}
+        for at in names: self.put(at, 'I', 0xd65f03c0)
+        self.put(wait, f"{len(PROFILE['_wait_code'])}I", *PROFILE['_wait_code'])
+        self.put(kick, f"{len(PROFILE['_kick_code'])}I", *PROFILE['_kick_code'])
+        def emit(word):
+            nonlocal cursor
+            self.put(cursor, 'I', word); cursor += 4
+        def address(at, ldr=None):   # what the adrp at `at` (and the ldr that uses it) name
+            w = self.get(at, 'I'); page = (at & ~0xfff) + (((w >> 5 & 0x7ffff) << 2 | w >> 29 & 3) << 12)
+            return page + (self.get(ldr, 'I') >> 10 & 0xfff) * 8 if ldr else page
+        ctx = SimpleNamespace(here=lambda: cursor, emit=emit, base=wait, others={'wake': kick}, found=HAND_OVER['reviewed'][0], address=address,
+                              site=lambda a, orig: self.assertEqual(bytes(self.vm.mem_read(a, 4)), bytes.fromhex(orig)), put=lambda a, ws, why: self.put(a, f'{len(ws)}I', *ws))
+        pointer = address(wait + 0x3c, wait + 0x48); self.put(pointer, 'Q', slot); self.put(slot, 'Q', 0x1f00000)
+        HAND_OVER['stub'](ctx)
+        self.put(address(wait) + 0x748, 'Q', self.vfr + 0x2000)
+        self.put(fw + 0x138, 'Q', 0x1f00010); self.put(fw + 0x50, 'I', 2); self.put(fw + 0x210, 'B', 1)
+        self.put(fw + 0x1b8, 'Q', fw + 0x3000); self.put(fw + 0x3000, 'Q', fw + 0x3100); self.put(fw + 0x3118, 'Q', 0x1f00020)
+        def run(taken, flags=0):
+            seen = []; self.put(fw + 0x212, 'B', flags)
+            def note(vm, pc, size, _):
+                name = names.get(pc)
+                if name == 'callback': name += str(self.reg('W0'))
+                if name == 'sync':
+                    how = self.reg('X1'); name = {2**64 - 2: 'keep', 2**64 - 3: 'kept', 2**64 - 1: 'wait'}[how]; self.reg('X0', 0 if name == 'wait' or not taken else 1)
+                if name: seen.append(name)
+            hook = self.vm.hook_add(self.unicorn.UC_HOOK_CODE, note)
+            try:
+                for start, end in ((wait, wait + 0x6c), (kick, kick + 0x24)):
+                    self.reg('X19', fw); self.reg('SP', self.stack + 0x8000); self.execute(start, end)
+            finally: self.vm.hook_del(hook)
+            self.assertEqual(self.reg('X8'), page)   # the instruction the second site replaced
+            return seen
+        w = PROFILE['_kick_code'][8]; page = ((kick + 0x20) & ~0xfff) + (((w >> 5 & 0x7ffff) << 2 | w >> 29 & 3) << 12)
+        ready = ['lock', 'callback0', 'keep', 'callback1', 'unlock', 'wake', 'kept']
+        own = ['lock', 'callback0', 'keep', 'acquire', 'wait', 'callback1', 'unlock', 'wake', 'kept']
+        self.assertEqual(run(taken=True), ready)
+        self.assertEqual(run(taken=False), own)
+        self.assertEqual(run(taken=True, flags=1), [n for n in own if n != 'keep'])   # the wake's function does nothing: nobody would wait for the fence
 
     def test_render_scale_stub_relocated_and_register_general(self):
         base, cursor = 0x1268000, 0x1ee0000
