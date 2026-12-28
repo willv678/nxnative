@@ -3776,6 +3776,11 @@ static nvn_fstep g_fs;   // present thread only
 // The 3D views' size follows the GPU's load (nvn_autoscale.h): DM_RENDER_SCALE_MIN, only with a render-scale stub (dm_render_scale_max) and without a fixed DM_RENDER_SCALE
 extern __attribute__((weak)) float dm_render_scale_max;   // loader.c: the stub's largest scale, 0 without a stub
 static nvn_autoscale g_as;
+// The size the player picks while the game runs (front_mac.m's settings panel, DM_CTL `scale`): a share of the render size the game was started with, 0.5 to 1. The automatic
+// size above works below it, never under 0.5, the smallest the stubs take. 0 = nobody picked one
+static _Atomic float g_scale_top;
+float dm_render_scale_now(void) { float t = atomic_load(&g_scale_top); return &dm_render_scale_max && dm_render_scale_max > 0 && !getenv("DM_RENDER_SCALE") ? (t > 0 ? t : 1) : 0; }   // 0: this game's views cannot change size
+int dm_render_scale_set(float s) { if (dm_render_scale_now() <= 0 || !(s >= 0.5f && s <= 1)) return 0; atomic_store(&g_scale_top, s); return 1; }
 static void autoscale_tick(uint8_t *state, double gpu, uint64_t present) {
     static int init, nlog;
     if (!init) {
@@ -3785,8 +3790,14 @@ static void autoscale_tick(uint8_t *state, double gpu, uint64_t present) {
         if (now != 1.0f) min = 0;   // DM_RENDER_SCALE fixes it
         nvn_autoscale_init(&g_as, min < 1 ? min : 0);
     }
-    if (!nvn_autoscale_next(&g_as, gpu)) return;
-    uint32_t bits; memcpy(&bits, &g_as.scale, sizeof bits); __atomic_store_n((uint32_t *)(state + 0x10), bits, __ATOMIC_RELAXED);
+    static float top_was = 1; float top = atomic_load(&g_scale_top); if (top <= 0) top = 1;
+    if (top != top_was) {   // the load at the old size says nothing about this one: begin again at the full share
+        int smaller = top < top_was; float min = g_as.min; nvn_autoscale_init(&g_as, min);
+        g_as.settle = ASCALE_SETTLE; g_as.eager = smaller; top_was = top;   // smaller views may hold the shortest hold again: probed at once
+        LOG("[nvn] 3D views at %.3f of the game's size from present %llu, chosen by the player", top, (unsigned long long)present);
+    } else if (!nvn_autoscale_next(&g_as, gpu)) return;
+    float now = top * g_as.scale; if (now < 0.5f) now = 0.5f;
+    uint32_t bits; memcpy(&bits, &now, sizeof bits); __atomic_store_n((uint32_t *)(state + 0x10), bits, __ATOMIC_RELAXED);
     if (nlog < 40) LOG("[nvn] 3D views at %.1f of their size from present %llu (GPU %.2f of the shortest hold)%s", g_as.scale, (unsigned long long)present, g_as.ema, ++nlog == 40 ? "; further changes not logged" : "");
 }
 static nvn_fgpu g_fg;   // the GPU time at kmin and at the current hold (nvn_fstep_gpu_slowed)

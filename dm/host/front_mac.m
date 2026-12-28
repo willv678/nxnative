@@ -1220,7 +1220,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
 // The settings panel (game_panel.h, game_panel_mac.h) and the frame rate counter: over the game while it runs. Opened with ⌘, or both sticks pressed. While it is open the
 // controllers, the keyboard and the mouse are the panel's, and the game is out of focus, as behind the quit prompt: Tears of the Kingdom stands still. The front end turns it on (docs/frontends.md, In-game settings) and keeps what the player changed
 static GpView *g_gp_view; static GpCounter *g_gp_counter; static NSTimer *g_gp_timer;
-uint64_t mtl_present_count(void); int dm_fps_target_now(void); int dm_fps_target_set(int fps);
+uint64_t mtl_present_count(void); int dm_fps_target_now(void); int dm_fps_target_set(int fps); float dm_render_scale_now(void); int dm_render_scale_set(float s);
 static void gp_counter_show(int on) {
     [g_gp_timer invalidate]; g_gp_timer = nil; [g_gp_counter removeFromSuperview]; g_gp_counter = nil;
     if (!on || !g_win) return;
@@ -1231,16 +1231,15 @@ static void gp_counter_show(int on) {
         g_gp_counter.fps = now > t ? (int)lround((double)(c - n) / (now - t)) : 0; n = c; t = now;
     }];
 }
-static void gp_write(int restart) {   // the player's changes so far, for the front end
+static void gp_write(void) {   // the player's changes so far, for the front end
     const char *path = getenv("DM_PANEL_OUT"); if (!path || !*path) return;
-    char s[256]; int n = gp_out(&g_gp, restart, s, sizeof s); NSError *err = nil;
+    char s[256]; int n = gp_out(&g_gp, s, sizeof s); NSError *err = nil;
     if (![[[NSString alloc] initWithBytes:s length:(NSUInteger)n encoding:NSUTF8StringEncoding] writeToFile:@(path) atomically:YES encoding:NSUTF8StringEncoding error:&err])
         LOG("[RED] settings panel: cannot write %s (%s): the changes hold for this run only", path, err.localizedDescription.UTF8String);
 }
 static void gp_show(void) {
     if (!g_win) return;
     g_gp.has_fps = dm_fps_target_now() > 0; g_gp.fps = dm_fps_target_now() <= 30 ? 30 : 60;
-    g_gp.has_hdr = hdr_screen_edr(); g_gp.hdr = mtl_hdr_mode_shown(mtl_hdr_requested(), mtl_hdr_game_native()) != 0;
     key_state_clear(&g_key_state); push(); kbd_hid_release();   // nothing the game held stays pressed
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
     pads_release();
@@ -1251,19 +1250,18 @@ static void gp_show(void) {
     [g_win.contentView addSubview:g_gp_view]; hq_fade(g_gp_view, 1); [NSCursor setHiddenUntilMouseMoves:NO];
     LOG("front end: settings panel open");
 }
-// A game that stands still out of focus shows no new frame, so HDR would only be seen once the panel is closed: it runs on for a moment
+// A game that stands still out of focus shows no new frame, so another resolution would only be seen once the panel is closed: it runs on for a moment
 static void gp_peek(void) {
     static unsigned turn; unsigned mine = ++turn; dm_focus_set(1);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{ if (g_gp.open && mine == turn) dm_focus_set(2); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 3 / 10), dispatch_get_main_queue(), ^{ if (g_gp.open && mine == turn) dm_focus_set(2); });
 }
 static void gp_apply(gp_result r) {
     if (r == GP_CHANGED) {
         if (g_gp.row == GP_FPS) dm_fps_target_set(g_gp.fps);
-        else if (g_gp.row == GP_HDR) { hdr_choose(g_gp.hdr, "settings panel"); gp_peek(); }
+        else if (g_gp.row == GP_RES) { dm_render_scale_set(g_gp.stops[g_gp.res].scale); gp_peek(); }
         else if (g_gp.row == GP_COUNTER) gp_counter_show(g_gp.counter);
-        gp_write(0);
+        gp_write();
     }
-    if (r == GP_DO_RESTART) { LOG("front end: settings panel: restart as %s", g_gp.modes[g_gp.mode].id); gp_write(1); dm_focus_set(1); request_app_terminate(); return; }   // in focus: a game that holds the exit lock has to run to let go of it
     if (r == GP_CLOSE && g_gp.open) {
         gp_close(&g_gp); if (g_win.isKeyWindow || g_focus_keep) dm_focus_set(1);
         hq_fade(g_gp_view, 0); g_gp_view = nil; LOG("front end: settings panel closed"); return; }
@@ -1273,8 +1271,9 @@ static void gp_start(void) {   // the window is up
     const char *e = getenv("DM_PANEL"); g_gp_on = e && atoi(e);
     const char *c = getenv("DM_FPS_COUNTER"); g_gp.counter = c && atoi(c); gp_counter_show(g_gp.counter);
     if (!g_gp_on) return;
-    gp_modes_parse(&g_gp, getenv("DM_PANEL_MODES"), getenv("DM_PANEL_MODE"));
-    LOG("front end: settings panel on ⌘, or both sticks pressed (%d modes)", g_gp.nmode);
+    if (dm_render_scale_now() > 0) gp_res_parse(&g_gp, getenv("DM_PANEL_RES"), getenv("DM_PANEL_RES_NOW"));
+    if (g_gp.nres) dm_render_scale_set(g_gp.stops[g_gp.res].scale);
+    LOG("front end: settings panel on ⌘, or both sticks pressed (%d resolutions, %s now)", g_gp.nres, g_gp.nres ? g_gp.stops[g_gp.res].label : "the game's");
 }
 @interface DmGameView : NSView
 @property(nonatomic) BOOL pauseOnFocusLoss;

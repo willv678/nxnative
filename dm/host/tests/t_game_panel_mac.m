@@ -20,12 +20,14 @@ static void show(game_panel *p, NSSize s, const char *name) {
         if (!gp_shown(p, (gp_row)r)) continue;
         CHECK(NSContainsRect(l.card, l.row[r]) && NSContainsRect(l.row[r], l.ctl[r]), "a row is inside the card");
         for (int o = 0; o < r; o++) if (gp_shown(p, (gp_row)o)) CHECK(!NSIntersectsRect(l.row[r], l.row[o]), "rows do not overlap");
-        for (int i = 0; i < gp_choices(p, (gp_row)r); i++) {
-            NSRect g = gp_segment(p, &l, (gp_row)r, i); NSPoint at = [v convertPoint:NSMakePoint(NSMidX(g), NSMidY(g)) toView:nil];
-            [v mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:at modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
-            CHECK(row == r && choice == i, "a click picks the control under it");
-        }
+        NSEvent *(^at)(NSEventType, CGFloat) = ^(NSEventType t, CGFloat x) { return [NSEvent mouseEventWithType:t location:[v convertPoint:NSMakePoint(x, NSMidY(l.ctl[r])) toView:nil] modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]; };
+        if (r == GP_COUNTER) { [v mouseDown:at(NSEventTypeLeftMouseDown, NSMidX(l.ctl[r]))]; CHECK(row == r && choice == !p->counter, "a click flips the switch"); continue; }
+        int n = gp_choices(p, (gp_row)r), now = gp_choice(p, (gp_row)r), to = now ? 0 : n - 1; CGFloat near = (gp_stop_x(p, &l, (gp_row)r, 1) - gp_stop_x(p, &l, (gp_row)r, 0)) * 0.3;
+        p->row = GP_COUNTER; [v mouseDown:at(NSEventTypeLeftMouseDown, gp_stop_x(p, &l, (gp_row)r, now) + (now ? -near : near))]; CHECK(row == r && choice == now, "a click near a stop snaps to it");
+        choice = -1; [v mouseDragged:at(NSEventTypeLeftMouseDragged, to ? 1e5 : -1e5)]; CHECK(row == r && choice == to, "a drag past the end is the last stop");
+        [v mouseUp:at(NSEventTypeLeftMouseUp, 0)]; choice = -1; [v mouseDragged:at(NSEventTypeLeftMouseDragged, gp_stop_x(p, &l, (gp_row)r, to))]; CHECK(choice == -1, "nothing is dragged after the button is up");
     }
+    p->row = GP_RES; if (!gp_shown(p, GP_RES)) p->row = GP_COUNTER;
     [v mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(5, 5) modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
     CHECK(out, "a click beside the card"); out = 0;
     [v mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:[v convertPoint:NSMakePoint(NSMidX(l.close), NSMidY(l.close)) toView:nil] modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
@@ -38,11 +40,10 @@ static void show(game_panel *p, NSSize s, const char *name) {
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        game_panel p = {.has_fps = 1, .fps = 60, .has_hdr = 1, .hdr = 1};
-        gp_modes_parse(&p, "quality:Quality:4K 30 fps|normal:Normal:1440p 60 fps|custom:Custom:1440p 60 fps", "normal"); gp_open(&p);
-        show(&p, NSMakeSize(1280, 720), "panel"); show(&p, NSMakeSize(1728, 1117), "panel-full");
-        gp_set(&p, GP_MODE, 0); p.row = GP_RESTART; show(&p, NSMakeSize(1280, 720), "panel-restart");
-        game_panel q = {0}; gp_open(&q); show(&q, NSMakeSize(1280, 720), "panel-least"); show(&p, NSMakeSize(420, 420), "panel-tiny");
+        game_panel p = {.has_fps = 1, .fps = 60, .counter = 1};
+        gp_res_parse(&p, "1080p:0.5|1440p:0.6667|1800p:0.8333|4K:1", "1440p"); gp_open(&p);
+        show(&p, NSMakeSize(1280, 720), "panel"); show(&p, NSMakeSize(1728, 1117), "panel-full"); show(&p, NSMakeSize(300, 200), "panel-tiny");
+        game_panel q = {0}; gp_open(&q); show(&q, NSMakeSize(1280, 720), "panel-least");
     }
     if (!fails) puts("t_game_panel_mac: ok");
     return fails != 0;
