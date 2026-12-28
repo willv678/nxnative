@@ -1768,7 +1768,7 @@ BINDING = [
                 'fails closed cleanly with no state page; 1.4.2\'s nine sites and x25/s9 fade registers verified against PR #793 disassembly and synthetic image tests; '
                 '1.5.0 main: all six functions, five of them at the addresses of FPSLocker\'s config, plus the inlined copy of the menu fade, every rewritten site emulated'},
     {'what': 'frame handed over before the wait for the last one', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-     'why': "moves the main loop's wait for the last frame's GPU work (and the callback behind it) past the wake of the presentation thread, so the GPU is not idle while a frame is "
+     'why': "moves the main loop's wait for the last frame's GPU work past the wake of the presentation thread (the callback behind the wait stays in front: it writes data of the frame going out), so the GPU is not idle while a frame is "
             'submitted and translated; the two places are found by their instructions, addresses and branch targets aside; the loop is the game\'s own',
      'checked': '1.4.3 main: both places found once, stubs disassembled, runs of 76 s in Hyrule Field at 720p to 4K without a red line'},
     {'what': 'screen-pick model finalization lifetime', 'now': 'game', 'goal': 'game', 'purpose': 'race',
