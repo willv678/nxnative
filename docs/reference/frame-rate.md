@@ -488,10 +488,10 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 
 ### A game that submits only when the GPU is idle
 
-- **Symptom:** the frame rate is lower than the GPU's time allows: Tears of the Kingdom at 1440p on an M2 Pro with 12.5 ms of GPU work ran at 64 fps without a cap, and at 4K (15.8 ms) it fell to 30 where 60 should just fit. `frames.tsv` has the gap: `@gpu_beg_ms` of a frame 2.7 ms after `@gpu_end_ms` of the one before, and `@sync_ms` nearly the GPU's time.
+- **Symptom:** the frame rate is lower than the GPU's time allows: Tears of the Kingdom at 2048x1152 on an M2 Pro with 12.5 ms of GPU work ran at 64 fps without a cap, and at 3072x1728 (15.8 ms) it fell to 30 where 60 should just fit. `frames.tsv` has the gap: `@gpu_beg_ms` of a frame 2.7 ms after `@gpu_end_ms` of the one before, and `@sync_ms` nearly the GPU's time.
 - **Cause:** the game's main loop finishes a frame's commands after 3 ms and then waits for the GPU to finish the last frame before it wakes the thread that submits (one sync, `main+0x2db998` on 1.4.3). On the Switch the GPU starts at the submit. Here the submit is copied, translated and committed first, so the GPU stands still for that long in every frame.
 - **Fix:** a rewriter stub (`stub_hand_over` in the profile's `patches.py`) moves the wait, and the callback that lets the game's jobs go on after it, behind the wake. The hand-over fences the same sync again, so the host keeps the old fence: `nvnSyncWait` with the timeout `SYNC_KEEP` takes it and returns, with `SYNC_KEPT` it waits for it (`hle_nvn.c`, `nvn_sync_keep`). The next frame still starts only once the GPU has finished with the frame whose memory it writes, so nothing the game double-buffers is at risk. `DM_NVN_SYNC_KEEP=0` restores the game's order.
-- **Check:** same place, same settings, M2 Pro, no window: 1440p 64 → 81 fps, 1080p 77 → 98, 864p 85 → 115 (no cap); 4K under the 60 fps cap 32 → 60.0, frame p99 18.5 ms. GPU idle between frames 2.7 → 0.3 ms. `t_nvn` checks the two timeouts.
+- **Check:** same place, same settings, M2 Pro, no window: 2048x1152 64 → 81 fps, 1536x864 77 → 98 (no cap); 3072x1728 under the 60 fps cap 32 → 60.0, frame p99 18.5 ms. GPU idle between frames 2.7 → 0.3 ms. `t_nvn` checks the two timeouts.
 - **Found on:** [Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#frame-rate) 1.4.3.
 - **Open:** a phone, where the shorter gap also lets the GPU run at a lower clock; other games of the same engine.
 
@@ -500,7 +500,7 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Symptom:** a game whose frame step the host decides stops at 60 fps on a 120 Hz screen, also when its GPU work takes 9 ms.
 - **Cause:** the steps are whole vsyncs of 1/60 s, the smallest a game stepped by whole-number fps takes evenly.
 - **Fix:** a target from 61 to 120 (`DM_FPS_TARGET`, the settings panel, `DM_CTL fps`; the profile's `fps_max 120`) is a free rate: each frame is shown when it is ready, on the 120 Hz path of `native_120`, and `free_tick` (`hle_nvn.c`) gives the game the time that passed. One frame's time jumps about by a millisecond or two, so the step is the mean of the last eight, plus a tenth of what the game's clock is behind: even motion at the game's own speed. The stub reads the rate at `+0x44` of the page (`FSTEP_FREE_OFF`); one without that word steps by the last frame's time. A movie, the thermal cap, Low Power Mode and a 60 Hz screen take the whole vsyncs back.
-- **Check:** Tears of the Kingdom, M2 Pro, no window: 96 fps at 1440p, 114 at 1080p; game time 20.56 s in 20.55 s; the same run of 6 s ends at the same map position and the same game clock at 60 and at 114 fps.
+- **Check:** Tears of the Kingdom, M2 Pro, no window: 102 fps at 1920x1080, 80 at 2560x1440, 62 at 3200x1800, 48 at 3840x2160; game time 20.56 s in 20.55 s; the same run of 6 s ends at the same map position and the same game clock at 60 and at 114 fps.
 - **Found on:** [Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#frame-rate) 1.4.3.
 - **Open:** fights, Ultrahand and cutscenes above 60; how even it looks on a ProMotion screen.
 
