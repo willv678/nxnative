@@ -72,6 +72,17 @@ Settings a player chose in a front end and wants kept, also for a start from Fin
 
 An iOS front end can localize the in-game gear menu with `DM_GAME_MENU_TEXT`. Pass up to seven lines in order: "More settings on the start screen", "Controller layout" (reserved legacy slot, unused now that 2D/3D layouts are unified), "Tap", "Set in env.txt", "Take Screenshot", "Touch controls", and "Quit Game". For a packaged IPA, join the labels with literal `\n` in the app's `dm/env.txt` so the variable takes one line. A missing or blank label (including older four-, five-, or six-line payloads) keeps its English text without shifting later labels.
 
+## In-game settings
+
+With `DM_PANEL=1` a Mac game has a small settings panel over the picture, opened and closed with ⌘, (also in the menu) or by pressing both sticks. While it is open the game is out of focus, as behind the quit prompt (some games stand still, Tears of the Kingdom does), and gets no controller, keyboard or mouse input. It offers only what works on this game and screen:
+
+- **Frame rate**, 30 or 60: a game whose frame step the host decides (`dm_fps_target_set`, `loader.c`), from the next frame.
+- **HDR**, off or on: a screen with EDR headroom.
+- **Show frame rate**: one small number at the top right (`DM_FPS_COUNTER=1` starts with it on).
+- **Modes** of the front end's own, when it names at least two: `DM_PANEL_MODES="quality:Quality:4K@30|normal:Normal:1440p@60"` (id, label, detail), and the one the game runs in as `DM_PANEL_MODE`. Another mode shows "Restart to apply".
+
+The host keeps nothing itself. It writes the player's changes to the file `DM_PANEL_OUT` names, replaced whole at each change: `frame_rate=30`, `hdr=0`, `fps=1` (the counter), only those that were changed. A restart writes `mode=<id>` and `restart=1`, without `frame_rate`, since the mode decides it, and quits as ⌘Q does. The front end waits for the game to end, keeps the choices, and starts the game again if asked.
+
 ## Session events
 
 When `DM_EVENTS` is set in the launch environment (or an `env.txt`), the host and launchers append newline-delimited JSON objects to that path on both macOS and iOS (nothing is opened or written when unset or empty; on iOS a relative path resolves under `Documents`, including before `chdir` on boot failure). Every line has `schema` (`1`), `ev`, `t` (Unix time in seconds, millisecond precision), and `pid`:

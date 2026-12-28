@@ -683,6 +683,15 @@ static void install_fps_state(module_t *m) {
 }
 static int g_fps_cut_active;
 int dm_fps_cut_active(void) { return g_fps_cut_active; }
+// The frame rate while the game runs (front_mac.m's settings panel, DM_CTL `fps`): the state page's target, which the present path reads for every frame. 0 = this game's step is not
+// the host's, or the game sets it itself (DM_FPS_TARGET=0), so there is nothing to change
+int dm_fps_target_now(void) { return dm_fps_state ? (int)nvn_fstep_target(dm_fps_state) : 0; }
+int dm_fps_target_set(int fps) {
+    if (dm_fps_target_now() <= 0 || (fps != 30 && fps != 60)) return 0;
+    nvn_fstep_target_put(dm_fps_state, (float)fps);
+    LOG("%s: frame step capped at %d fps from here on", g_fps_mod, fps);
+    return 1;
+}
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {

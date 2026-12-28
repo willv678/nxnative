@@ -90,6 +90,8 @@ run: $(B)/t_game_profile $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_mo
 	TMPDIR="$(abspath $(B))" $(B)/t_album $(QUIET)
 	$(B)/t_home_quit
 	$(B)/t_home_quit_mac
+	$(B)/t_game_panel
+	$(B)/t_game_panel_mac
 	$(B)/t_err_dialog_mac
 	$(B)/t_user_select_mac
 	$(B)/t_ctrl_prompt
@@ -445,6 +447,11 @@ $(B)/t_home_quit: t_home_quit.c ../home_quit.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_home_quit.c
 $(B)/t_home_quit_mac: t_home_quit_mac.m ../home_quit_mac.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_home_quit_mac.m -framework Cocoa -framework QuartzCore
+run: $(B)/t_game_panel $(B)/t_game_panel_mac
+$(B)/t_game_panel: t_game_panel.c ../game_panel.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_game_panel.c
+$(B)/t_game_panel_mac: t_game_panel_mac.m ../game_panel_mac.h ../game_panel.h ../home_quit_mac.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_game_panel_mac.m -framework Cocoa -framework QuartzCore
 run: $(B)/t_err_dialog_mac
 $(B)/t_err_dialog_mac: t_err_dialog_mac.m ../err_dialog_mac.h ../modal_alert_mac.h ../front_mac_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_err_dialog_mac.m -framework Cocoa

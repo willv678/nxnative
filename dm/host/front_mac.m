@@ -47,6 +47,7 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 #include "home_quit.h"
 #include "home_quit_mac.h"
 #include "ctrl_prompt.h"
+#include "game_panel_mac.h"
 #include "user_select_mac.h"
 #include "err_dialog_mac.h"
 #include <errno.h>
@@ -446,9 +447,21 @@ static int fn_shortcut(NSEvent *e) {
 }
 static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
 static int cp_poll(void);
+static game_panel g_gp; static int g_gp_on;   // the settings panel (below); g_gp_on: the front end asked for it (DM_PANEL=1)
+static void gp_apply(gp_result r);
+static uint64_t gp_key(unsigned short c) {   // the panel's keys: arrows or WASD, Return or J, Escape or K
+    switch (c) {
+    case 126: case 13: return DM_BTN_UP;   case 125: case 1: return DM_BTN_DOWN;
+    case 123: case 0:  return DM_BTN_LEFT; case 124: case 2: return DM_BTN_RIGHT;
+    case 36:  case 38: return DM_BTN_A;    case 53:  case 40: return DM_BTN_B;
+    }
+    return 0;
+}
 static void on_key(NSEvent *e, int down) {
-    if (!g_in.kbd_on || kbd_hid_active()) return;
+    if (!g_in.kbd_on) return;
     unsigned short c = e.keyCode;
+    if (g_gp.open) { uint64_t b = down ? gp_key(c) : 0; if (b) gp_apply(gp_press(&g_gp, b)); return; }   // no key reaches the game
+    if (kbd_hid_active()) return;
     if (cp_blocks_input(g_cp.phase)) {   // the prompt has the keyboard: Return or J (A) is done, Escape or K (B) closes it, no key reaches the game
         if (down && g_cp.phase == CP_OPEN) {
             if (c == 53) g_cp_cancel = 1;
@@ -476,8 +489,10 @@ static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept 
 static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): what each button sends, applied to every full-controller path in pad_set
 // A controller's state for player p (GameController, raw HID, USB GIP/XUSB, Switch 2 BLE, or HID Joy-Con merged path):
 // a pressed button or a stick past 15% hides the pointer (cursor_hide_for_input), a resting stick's drift does not
+static void gp_show(void);
 static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     m = pad_map_apply(&g_padmap, m);
+    if (g_gp_on) { int was = g_gp.open; gp_result r; if (gp_pad(&g_gp, p, m, lx, ly, DM_STICK_MAX, &r)) { if (!was && g_gp.open) gp_show(); else gp_apply(r); return; } }   // both sticks pressed: the settings panel
     const int32_t dead = DM_STICK_MAX * 15 / 100;
     if (m || abs(lx) > dead || abs(ly) > dead || abs(rx) > dead || abs(ry) > dead) cursor_hide_for_input();
     dm_pad_set_player(p, m, lx, ly, rx, ry);
@@ -740,7 +755,7 @@ static void input_sync(int key, int miniaturized, int modal) {
 }
 static void (^g_sync_hold)(void);   // main thread: syncs minimize/focus-pause hold state across window and modal changes
 static void input_modal_begin(void) {
-    hq_close();
+    hq_close(); if (g_gp.open) gp_apply(GP_CLOSE);
     [NSCursor setHiddenUntilMouseMoves:NO];
     display_awake(0);
     g_text_box = 1;
@@ -1000,7 +1015,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
         break;
     }
     case HQ_SETTLE:
-        hq_hide_prompt(); if (g_win.isKeyWindow || g_focus_keep) dm_focus_set(1);
+        hq_hide_prompt(); if (!g_gp.open && (g_win.isKeyWindow || g_focus_keep)) dm_focus_set(1);
         LOG("front end: quit prompt closed, the game goes on");
         break;
     case HQ_IDLE:
@@ -1115,7 +1130,7 @@ static void kbd_slot_leave(const void *owner, int p) {
     pad_slot_free(&g_slots, owner); dm_pad_players(pad_slot_mask(&g_slots));
     dm_pad_set_player(p, 0, 0, 0, 0, 0);
 }
-static int kbd_can_input(void) { return g_in.kbd_on; }
+static int kbd_can_input(void) { return g_in.kbd_on && !g_gp.open; }
 static cp_phase kbd_prompt_phase(void) { return g_cp.phase; }
 static void kbd_prompt_key(int confirm, int cancel) { if (cancel) g_cp_cancel = 1; else if (confirm) g_cp_confirm = 1; cp_poll(); }
 static void kbd_publish(int p, uint64_t btn, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { dm_pad_set_player(p, btn, lx, ly, rx, ry); }
@@ -1202,6 +1217,65 @@ static void pads_start(void) {
 // The picture's width / height (front.h front_picture_shape; 16:9 until the first present), which the present fits into the view
 static _Atomic double g_picture_aspect = 16.0 / 9.0;
 void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = (double)w / h; }
+// The settings panel (game_panel.h, game_panel_mac.h) and the frame rate counter: over the game while it runs. Opened with ⌘, or both sticks pressed. While it is open the
+// controllers, the keyboard and the mouse are the panel's, and the game is out of focus, as behind the quit prompt: Tears of the Kingdom stands still. The front end turns it on (docs/frontends.md, In-game settings) and keeps what the player changed
+static GpView *g_gp_view; static GpCounter *g_gp_counter; static NSTimer *g_gp_timer;
+uint64_t mtl_present_count(void); int dm_fps_target_now(void); int dm_fps_target_set(int fps);
+static void gp_counter_show(int on) {
+    [g_gp_timer invalidate]; g_gp_timer = nil; [g_gp_counter removeFromSuperview]; g_gp_counter = nil;
+    if (!on || !g_win) return;
+    g_gp_counter = gp_counter(g_win.contentView.bounds); [g_win.contentView addSubview:g_gp_counter positioned:NSWindowBelow relativeTo:g_gp_view];
+    __block uint64_t n = mtl_present_count(); __block double t = CACurrentMediaTime();
+    g_gp_timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *tm) {
+        (void)tm; uint64_t c = mtl_present_count(); double now = CACurrentMediaTime();
+        g_gp_counter.fps = now > t ? (int)lround((double)(c - n) / (now - t)) : 0; n = c; t = now;
+    }];
+}
+static void gp_write(int restart) {   // the player's changes so far, for the front end
+    const char *path = getenv("DM_PANEL_OUT"); if (!path || !*path) return;
+    char s[256]; int n = gp_out(&g_gp, restart, s, sizeof s); NSError *err = nil;
+    if (![[[NSString alloc] initWithBytes:s length:(NSUInteger)n encoding:NSUTF8StringEncoding] writeToFile:@(path) atomically:YES encoding:NSUTF8StringEncoding error:&err])
+        LOG("[RED] settings panel: cannot write %s (%s): the changes hold for this run only", path, err.localizedDescription.UTF8String);
+}
+static void gp_show(void) {
+    if (!g_win) return;
+    g_gp.has_fps = dm_fps_target_now() > 0; g_gp.fps = dm_fps_target_now() <= 30 ? 30 : 60;
+    g_gp.has_hdr = hdr_screen_edr(); g_gp.hdr = mtl_hdr_mode_shown(mtl_hdr_requested(), mtl_hdr_game_native()) != 0;
+    key_state_clear(&g_key_state); push(); kbd_hid_release();   // nothing the game held stays pressed
+    if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+    pads_release();
+    if (!g_gp.open) gp_open(&g_gp);
+    [g_gp_view removeFromSuperview]; g_gp_view = gp_view(g_win.contentView.bounds, &g_gp);
+    g_gp_view.picked = ^(gp_row r, int i) { gp_apply(gp_set(&g_gp, r, i)); }; g_gp_view.outside = ^{ gp_apply(GP_CLOSE); };
+    dm_focus_set(2);
+    [g_win.contentView addSubview:g_gp_view]; hq_fade(g_gp_view, 1); [NSCursor setHiddenUntilMouseMoves:NO];
+    LOG("front end: settings panel open");
+}
+// A game that stands still out of focus shows no new frame, so HDR would only be seen once the panel is closed: it runs on for a moment
+static void gp_peek(void) {
+    static unsigned turn; unsigned mine = ++turn; dm_focus_set(1);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{ if (g_gp.open && mine == turn) dm_focus_set(2); });
+}
+static void gp_apply(gp_result r) {
+    if (r == GP_CHANGED) {
+        if (g_gp.row == GP_FPS) dm_fps_target_set(g_gp.fps);
+        else if (g_gp.row == GP_HDR) { hdr_choose(g_gp.hdr, "settings panel"); gp_peek(); }
+        else if (g_gp.row == GP_COUNTER) gp_counter_show(g_gp.counter);
+        gp_write(0);
+    }
+    if (r == GP_DO_RESTART) { LOG("front end: settings panel: restart as %s", g_gp.modes[g_gp.mode].id); gp_write(1); dm_focus_set(1); request_app_terminate(); return; }   // in focus: a game that holds the exit lock has to run to let go of it
+    if (r == GP_CLOSE && g_gp.open) {
+        gp_close(&g_gp); if (g_win.isKeyWindow || g_focus_keep) dm_focus_set(1);
+        hq_fade(g_gp_view, 0); g_gp_view = nil; LOG("front end: settings panel closed"); return; }
+    g_gp_view.needsDisplay = YES;
+}
+static void gp_start(void) {   // the window is up
+    const char *e = getenv("DM_PANEL"); g_gp_on = e && atoi(e);
+    const char *c = getenv("DM_FPS_COUNTER"); g_gp.counter = c && atoi(c); gp_counter_show(g_gp.counter);
+    if (!g_gp_on) return;
+    gp_modes_parse(&g_gp, getenv("DM_PANEL_MODES"), getenv("DM_PANEL_MODE"));
+    LOG("front end: settings panel on ⌘, or both sticks pressed (%d modes)", g_gp.nmode);
+}
 @interface DmGameView : NSView
 @property(nonatomic) BOOL pauseOnFocusLoss;
 @property(nonatomic) BOOL keepOnTop;
@@ -1219,6 +1293,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     sender.state = self.keepOnTop ? NSControlStateValueOn : NSControlStateValueOff;
     if (self.syncKeepOnTop) self.syncKeepOnTop(self.keepOnTop);
 }
+- (void)toggleSettingsPanel:(NSMenuItem *)sender { (void)sender; if (g_gp.open) gp_apply(GP_CLOSE); else if (!g_text_box) gp_show(); }
 - (void)toggleMuteSound:(NSMenuItem *)sender {
     int muted = !dm_audio_muted();
     dm_audio_mute_set(muted);
@@ -2596,6 +2671,8 @@ void front_run(void (*guest)(void)) {
         // Main menu: AppKit runs ⌘ shortcuts only through menu items, so ⌘Q quits and ⌃⌘F toggles fullscreen from here (AppKit shows the item as Globe-F and keeps ⌃⌘F as a hidden twin)
         NSMenu *bar = [NSMenu new], *app = [NSMenu new], *wm = [[NSMenu alloc] initWithTitle:@"Window"];
         [[bar addItemWithTitle:@"" action:nil keyEquivalent:@""] setSubmenu:app];
+        gp_start();
+        if (g_gp_on) { [app addItemWithTitle:@"Settings…" action:@selector(toggleSettingsPanel:) keyEquivalent:@","]; [app addItem:NSMenuItem.separatorItem]; }
         [app addItemWithTitle:[@"Quit " stringByAppendingString:@(DM_GAME_NAME)] action:@selector(terminate:) keyEquivalent:@"q"];
         // Cheats (hle_cheats.c): the rows rebuild on every open through the delegate, the same rows the file reload changes
         g_cheats_menu = [DmCheatsMenuDelegate new];
@@ -2727,7 +2804,7 @@ void front_run(void (*guest)(void)) {
             if (!g_text_box) display_awake(1);
             input_sync(1, win.miniaturized, g_text_box);
             sync_hold(v.pauseOnFocusLoss, YES, win.miniaturized);
-            if (!win.miniaturized) dm_focus_set(1);
+            if (!win.miniaturized) dm_focus_set(g_gp.open ? 2 : 1);
         }];
         [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
@@ -2739,7 +2816,7 @@ void front_run(void (*guest)(void)) {
         [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
             sync_hold(v.pauseOnFocusLoss, win.isKeyWindow, NO);
-            dm_focus_set(g_focus_keep || win.isKeyWindow ? 1 : 2);
+            dm_focus_set(!g_gp.open && (g_focus_keep || win.isKeyWindow) ? 1 : 2);
             input_sync(win.isKeyWindow, 0, g_text_box);
         }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
