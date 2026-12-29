@@ -5,6 +5,8 @@
 //
 //   watch <name> tex <fs key> <reg>                   the texture a draw of this fragment shader has in NVN texture slot <reg> (the pass dump's `tex reg`)
 //   watch <name> cb  <fs key> <reg> <offset> <bytes>  a piece of its uniform block in slot <reg>, copied when the draw is replayed
+//   watch <name> cbv <fs key> <reg> <offset> <bytes>  the same from the blocks of the vertex shader it is drawn with: where a game that lights while it draws keeps its camera (Bayonetta)
+//   watch <name> depth <fs key>                       the depth buffer it is drawn with, as it is when a step reads it: for a game without a texture of distances
 //
 // Every <fs key> can be a list, key,key,...: the variants of one pass, or of a game's whole shader program. A step runs before the first draw of any of them.
 //
@@ -30,7 +32,7 @@ enum { NST_WATCH = 48, NST_STEP = 24, NST_IN = 12, NST_CB = 1024, NST_KEYS = 819
 typedef struct { float out_size[4], in_size[4]; uint32_t frame, prev_ok, pad[2]; } nst_params;   // sizes: w, h, 1 / w, 1 / h (the first texture input's in in_size)
 @interface NstTex : NSObject { @public id<MTLTexture> t; } @end
 @implementation NstTex @end
-typedef struct { char name[24], (*key)[17]; int nkey, cb, reg; uint32_t off, len; uint64_t frame, seq; __strong id<MTLTexture> tex; tex_t t; uint8_t bytes[NST_CB]; } nst_watch;
+typedef struct { char name[24], (*key)[17]; int nkey, cb, ds, vs, reg; uint32_t off, len; uint64_t frame, seq; __strong id<MTLTexture> tex; tex_t t; uint8_t bytes[NST_CB]; } nst_watch;
 typedef struct { int kind; char name[24]; } nst_in;   // 0 watch, 1 step, 2 the step's result of the frame before, 3 the target of the game's draw
 typedef struct { char name[24], (*key)[17], onto[24], file[512], func[64]; int nkey, after, draw, mul, div, nin; MTLPixelFormat fmt; nst_in in[NST_IN];
                  __strong id<MTLComputePipelineState> cps; __strong id<MTLFunction> ff; __strong NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *rps;
@@ -72,9 +74,11 @@ static const char *nst_line(char *line, const char *dir) {
     if (!n) return NULL;
     if (!strcmp(a[0], "watch")) {
         if (g_nst_nw >= NST_WATCH) return "too many watches"; nst_watch *w = &g_nst_w[g_nst_nw];
-        int cb = n == 7 && !strcmp(a[2], "cb"); if (!cb && !(n == 5 && !strcmp(a[2], "tex"))) return "expected watch <name> tex <key> <reg>, or watch <name> cb <key> <reg> <offset> <bytes>";
-        strlcpy(w->name, a[1], sizeof w->name); w->cb = cb;
+        int vs = n == 7 && !strcmp(a[2], "cbv"), cb = vs || (n == 7 && !strcmp(a[2], "cb")), ds = n == 4 && !strcmp(a[2], "depth");
+        if (!cb && !ds && !(n == 5 && !strcmp(a[2], "tex"))) return "expected watch <name> tex <key> <reg>, watch <name> depth <key>, or watch <name> cb|cbv <key> <reg> <offset> <bytes>";
+        strlcpy(w->name, a[1], sizeof w->name); w->cb = cb; w->vs = vs; w->ds = ds;
         const char *bad = nst_keys(a[3], &w->key, &w->nkey); if (bad) return bad;
+        if (ds) { g_nst_nw++; return NULL; }
         w->reg = atoi(a[4]); if (cb) { w->off = (uint32_t)strtoul(a[5], NULL, 0); w->len = (uint32_t)strtoul(a[6], NULL, 0); if (!w->len || w->len > NST_CB || (w->len | w->off) & 15) return "a cb piece is 16 to 1024 bytes, in steps of 16"; }
         if (w->reg < 0 || w->reg >= (cb ? 16 : NTEX)) return "no such slot";
         g_nst_nw++; return NULL;
@@ -90,7 +94,7 @@ static const char *nst_line(char *line, const char *dir) {
     for (; i + 1 < n && strcmp(a[i], "in"); i += 2) {
         if (!draw && !strcmp(a[i], "size")) { s->div = atoi(a[i + 1]); if (s->div < 1 || s->div > 16) return "size is 1 to 16"; }
         else if (!draw && !strcmp(a[i], "fmt")) { if (!nst_pf(a[i + 1], &s->fmt)) return "unknown fmt"; }
-        else if (draw && !strcmp(a[i], "onto")) { strlcpy(s->onto, a[i + 1], sizeof s->onto); int w = nst_watch_named(s->onto); if (strcmp(s->onto, "target") && (w < 0 || g_nst_w[w].cb)) return "onto names no texture watch"; }
+        else if (draw && !strcmp(a[i], "onto")) { strlcpy(s->onto, a[i + 1], sizeof s->onto); int w = nst_watch_named(s->onto); if (strcmp(s->onto, "target") && (w < 0 || g_nst_w[w].cb || g_nst_w[w].ds)) return "onto names no texture watch"; }
         else if (draw && !strcmp(a[i], "mix") && !strcmp(a[i + 1], "mul")) s->mul = 1;
         else return "unknown word before in";
     }
@@ -141,16 +145,19 @@ static int nst_reads(__unsafe_unretained NvShader *fs, int reg) { for (int i = 0
 // What this fragment shader is to the file: bit i a watch line (NST_WATCH), 1 << 63 a step's place, 1 << 62 one a step runs after. Looked up once per shader
 static uint64_t nst_role(__unsafe_unretained NvShader *fs) {
     if (fs->nst_gen == g_nst_gen) return fs->nst_role;
-    uint64_t r = 0; for (int i = 0; i < g_nst_nw; i++) if (nst_has(g_nst_w[i].key, g_nst_w[i].nkey, fs->key) && (!g_nst_w[i].cb || nst_reads(fs, g_nst_w[i].reg))) r |= 1ull << i;
+    uint64_t r = 0; for (int i = 0; i < g_nst_nw; i++) if (nst_has(g_nst_w[i].key, g_nst_w[i].nkey, fs->key) && (!g_nst_w[i].cb || g_nst_w[i].vs || nst_reads(fs, g_nst_w[i].reg))) r |= 1ull << i;
     for (int i = 0; i < g_nst_ns; i++) if (nst_has(g_nst_s[i].key, g_nst_s[i].nkey, fs->key)) r |= 1ull << (g_nst_s[i].after ? 62 : 63);
     fs->nst_gen = g_nst_gen; return fs->nst_role = r;
 }
 static void nst_take(nst_watch *w, uint64_t f) {   // the draw about to be made has it bound
     if (w->cb) {
-        const p_bind_buf *u = &S.ubo[1][w->reg]; void *mb; uint64_t mo, g_;
+        const p_bind_buf *u = &S.ubo[w->vs ? 0 : 1][w->reg]; void *mb; uint64_t mo, g_;
         if (!u->addr || u->size < (uint64_t)w->off + w->len || !mtl_gpu_addr(u->addr, u->size, &mb, &mo, &g_)) return;
         if (pend_hits(u->addr + w->off, w->len)) { static int once; if (!once++) MLOG("added steps: watch %s is written by the GPU in the same submission; its value of the submission before is used", w->name); }
         memcpy(w->bytes, (const void *)(u->addr + w->off), w->len);
+    } else if (w->ds) {
+        const tex_t *t = R.rt.depth; id<MTLTexture> m = t ? tex_mtl_replay(t) : nil; if (!m || m.textureType != MTLTextureType2D || m.sampleCount > 1 || !(m.usage & MTLTextureUsageShaderRead)) return;
+        w->t = *t; w->tex = m;
     } else {
         int tid = bound_tex_id(bound_tex(1, w->reg)); void *tv = NULL; uint8_t tt = 0; uint32_t pf = 0; if (tid < 0) return;
         os_unfair_lock_lock(&g_rmu); tex_fast_rid_meta(tid, &tv, &tt, &pf); id<MTLTexture> t = (__bridge id<MTLTexture>)tv; int ok = t && tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone; if (ok) w->t = g_treg[tid].t; os_unfair_lock_unlock(&g_rmu);
