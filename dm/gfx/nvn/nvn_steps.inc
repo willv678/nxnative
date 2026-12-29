@@ -29,7 +29,9 @@
 //           It cannot sample the texture it draws onto, but [[color(0)]] is this pixel of it; a step before it can sample it.
 // With DM_NVN_STEPS_LIVE=1 the file and its shaders are read again when they change (a tuning aid).
 enum { NST_WATCH = 48, NST_STEP = 24, NST_IN = 12, NST_CB = 1024, NST_KEYS = 8192 };
-typedef struct { float out_size[4], in_size[4]; uint32_t frame, prev_ok, pad[2]; } nst_params;   // sizes: w, h, 1 / w, 1 / h (the first texture input's in in_size)
+typedef struct { float out_size[4], in_size[4]; uint32_t frame, prev_ok; float time; uint32_t pad; } nst_params;   // sizes: w, h, 1 / w, 1 / h (the first texture input's in in_size); time: seconds, from 1 to 3601 and round again, one value for a whole frame
+// What moves in an added pass goes by the clock: a game's frames come at 30, 60 or 120 a second. Every step of a frame gets the same time
+static float nst_clock(uint64_t f) { static uint64_t of = ~0ull; static float t; if (f != of) { of = f; t = (float)(1.0 + fmod(CACurrentMediaTime(), 3600.0)); } return t; }
 @interface NstTex : NSObject { @public id<MTLTexture> t; } @end
 @implementation NstTex @end
 typedef struct { char name[24], (*key)[17]; int nkey, cb, ds, vs, reg; uint32_t off, len; uint64_t frame, seq; __strong id<MTLTexture> tex; tex_t t; uint8_t bytes[NST_CB]; } nst_watch;
@@ -232,7 +234,7 @@ static void nst_run(nst_step *s, uint64_t f, const nst_watch *at) {   // at: the
     id<MTLRenderPipelineState> rps = nil; if (s->draw && !(rps = nst_rps(s, d.pixelFormat))) return;
     size_t len = 256; for (int i = 0; i < nb; i++) len += (cb[i]->len + 255) & ~255u;
     id<MTLBuffer> pb; size_t po = arena_alloc(len, &pb); if (!pb) return; uint8_t *p = (uint8_t *)pb.contents + po;
-    nst_params q = {.out_size = {d.width, d.height, 1.f / d.width, 1.f / d.height}, .in_size = {tx[0].width, tx[0].height, 1.f / tx[0].width, 1.f / tx[0].height}, .frame = (uint32_t)f, .prev_ok = prev_ok}; memcpy(p, &q, sizeof q);
+    nst_params q = {.out_size = {d.width, d.height, 1.f / d.width, 1.f / d.height}, .in_size = {tx[0].width, tx[0].height, 1.f / tx[0].width, 1.f / tx[0].height}, .frame = (uint32_t)f, .prev_ok = prev_ok, .time = nst_clock(f)}; memcpy(p, &q, sizeof q);
     size_t o = 256; at_addr(s->at, pb.gpuAddress + po, 0, "added step table slot", 0);
     for (int i = 0; i < nb; i++) { memcpy(p + o, cb[i]->bytes, cb[i]->len); at_addr(s->at, pb.gpuAddress + po + o, (NSUInteger)i + 1, "added step table slot", 0); o += (cb[i]->len + 255) & ~255u; }
     for (int i = 0; i < nt; i++) [s->at setTexture:tx[i].gpuResourceID atIndex:(NSUInteger)i + !s->draw];
