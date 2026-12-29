@@ -103,6 +103,12 @@ int main(void) { @autoreleasepool {
     // `target` is what the game's next draw goes to (here the last picture of the frame before), and `mix mul` multiplies
     fill(tex_mtl(&last), 128); write_file(list, "watch scene tex 2222222222222222 2\nstep half before 2222222222222222 fx.metal half_of size 2 in target\ndraw times before 2222222222222222 fx.metal times onto scene mix mul in half\n");
     CHECK(nst_load(), "a file with target and mix loads"); frame(11, 1); CHECK(near_to(value(&scene), 25), "100 x 128 / 255 / 2 is 25: %d", value(&scene));
+    // Draws one after the other onto one texture share a pass and still see each other's result: (100 x 0.5 + 50 + 25) x 50 / 255 is 25, the other way round it would be 85
+    char two[1200]; snprintf(two, sizeof two, "%sdraw times before 2222222222222222 fx.metal times onto scene mix mul in half\n", good); write_file(list, two);
+    CHECK(nst_load(), "a file with two draws in a row loads"); frame(80, 1); CHECK(near_to(value(&scene), 25), "two draws in one pass, in order: %d, expected 25", value(&scene));
+    CHECK(near_to(value(&last), 25), "the game reads what both have drawn: %d", value(&last));
+    write_file(list, "watch src tex 1111111111111111 2\nstep half before 2222222222222222 fx.metal half_of size 2 most 1 in src\n"); CHECK(nst_load(), "a file with most loads"); frame(81, 1);
+    { id<MTLTexture> o = g_nst_s[0].out[g_nst_s[0].cur]; CHECK(o && o.height == 1, "at most 1 high: %lu", (unsigned long)o.height); }
     // Reading the file again while frames are on their way (DM_NVN_STEPS_LIVE)
     write_file(list, good); for (uint64_t f = 12; f < 72; f++) { CHECK(nst_load(), "reload %llu", (unsigned long long)f); frame(f, 1); } CHECK(near_to(value(&scene), 126), "after 60 reloads: %d", value(&scene));
     unlink(list); unlink(metal); rmdir(dir);

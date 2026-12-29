@@ -10,8 +10,10 @@
 //
 // Every <fs key> can be a list, key,key,...: the variants of one pass, or of a game's whole shader program. A step runs before the first draw of any of them.
 //
-//   step  <name> before <fs key> <file.metal> <kernel>   size <n> [fmt rgba16f|r16f|rg16f|r8|rg11b10f] in <input> ...
+//   step  <name> before <fs key> <file.metal> <kernel>   size <n> [most <n>] [fmt rgba16f|r16f|rg16f|r8|rg11b10f] in <input> ...
 //   draw  <name> before <fs key> <file.metal> <fragment> onto <texture watch>|target [mix mul] in <input> ...
+//
+// `size 2 most 900`: half the size, and smaller than that where the result would be more than 900 high. Soft light costs no more at 4K than at 1800p then.
 //
 // `after <fs key>` in place of `before`: right before the draw that follows the first one of these, whatever it is. For a pass every scene has, when what follows it differs from scene to
 // scene (Super Mario Odyssey's light). `target` is then what that pass drew to.
@@ -36,7 +38,7 @@ static float nst_clock(uint64_t f) { static uint64_t of = ~0ull; static float t;
 @implementation NstTex @end
 typedef struct { char name[24], (*key)[17]; int nkey, cb, ds, vs, reg; uint32_t off, len; uint64_t frame, seq; __strong id<MTLTexture> tex; tex_t t; uint8_t bytes[NST_CB]; } nst_watch;
 typedef struct { int kind; char name[24]; } nst_in;   // 0 watch, 1 step, 2 the step's result of the frame before, 3 the target of the game's draw
-typedef struct { char name[24], (*key)[17], onto[24], file[512], func[64]; int nkey, after, draw, mul, div, nin; MTLPixelFormat fmt; nst_in in[NST_IN];
+typedef struct { char name[24], (*key)[17], onto[24], file[512], func[64]; int nkey, after, draw, mul, div, most, nin; MTLPixelFormat fmt; nst_in in[NST_IN];
                  __strong id<MTLComputePipelineState> cps; __strong id<MTLFunction> ff; __strong NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *rps;
                  __strong id<MTL4ArgumentTable> at; __strong id<MTLTexture> out[2]; int cur; uint64_t frame, before, tried, due; int bad, told; } nst_step;   // out[cur]: the result of `frame`, the other one that of `before`
 static int g_nst_on = -1; static char g_nst_path[1024]; static uint64_t g_nst_gen = 1, g_nst_seq; static long g_nst_mtime; static int g_nst_live;
@@ -95,6 +97,7 @@ static const char *nst_line(char *line, const char *dir) {
     strlcpy(s->func, a[5], sizeof s->func); int i = 6;
     for (; i + 1 < n && strcmp(a[i], "in"); i += 2) {
         if (!draw && !strcmp(a[i], "size")) { s->div = atoi(a[i + 1]); if (s->div < 1 || s->div > 16) return "size is 1 to 16"; }
+        else if (!draw && !strcmp(a[i], "most")) { s->most = atoi(a[i + 1]); if (s->most < 1) return "most is a height in pixels"; }
         else if (!draw && !strcmp(a[i], "fmt")) { if (!nst_pf(a[i + 1], &s->fmt)) return "unknown fmt"; }
         else if (draw && !strcmp(a[i], "onto")) { strlcpy(s->onto, a[i + 1], sizeof s->onto); int w = nst_watch_named(s->onto); if (strcmp(s->onto, "target") && (w < 0 || g_nst_w[w].cb || g_nst_w[w].ds)) return "onto names no texture watch"; }
         else if (draw && !strcmp(a[i], "mix") && !strcmp(a[i + 1], "mul")) s->mul = 1;
@@ -206,6 +209,14 @@ static void nst_target(nst_watch *w) {   // the draw's first colour target, when
 }
 // Why a step has not run, once a step: a scene drawn another way is normal, a step that never runs is a mistake in the recipe
 static void nst_out(nst_step *s, const char *what, const char *name) { if (!s->told++) MLOG("added step %s left out of frame %llu: %s %s", s->name, (unsigned long long)atomic_load(&g_cur_frame), what, name); }
+// Draws that follow each other onto one texture share a render pass: a 4K picture is then read into the tiles and written back once, not once a draw. What a draw reads of the picture
+// is still what the draw before it left ([[color(0)]] keeps the order). nst_close ends the pass: before a kernel, before a draw onto something else, and when a place's steps are done
+static struct { __strong id<MTL4RenderCommandEncoder> en; __strong id<MTLTexture> d; tex_t rt, pair; int paired; } g_nst_open;
+static void nst_close(void) {
+    if (!g_nst_open.en) return;
+    id<MTLTexture> d = g_nst_open.d; const tex_t *rt = &g_nst_open.rt; enc_r_end(g_nst_open.en); g_nst_open.en = nil; g_nst_open.d = nil;
+    NVNcopyRegion rr = {0, 0, 0, (int)d.width, (int)d.height, 1}; gsb_store(rt, d, 0, 0, 1, &rr); if (g_nst_open.paired) bcp_after_to(rt, &g_nst_open.pair, 0, 0, &rr); ua_note_write(rt, d, 0, 0);
+}
 static void nst_run(nst_step *s, uint64_t f, const nst_watch *at) {   // at: the target of the draw it runs after, NULL for the draw about to be made
     nst_watch rt = {0}; if (at) { rt.t = at->t; rt.tex = at->tex; } else nst_target(&rt);
     __strong id<MTLTexture> tx[NST_IN]; const nst_watch *cb[NST_IN]; int nt = 0, nb = 0; uint32_t prev_ok = 1;
@@ -227,7 +238,7 @@ static void nst_run(nst_step *s, uint64_t f, const nst_watch *at) {   // at: the
         d = tex_mtl_replay(&onto->t); if (!d || (d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) || fmt_int_or_ds(d.pixelFormat) || mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget)) { RED_ONCE(208, "added step %s: its target (format %lu) cannot be drawn to", s->name, d ? (unsigned long)d.pixelFormat : 0ul); s->bad = 1; return; }
         for (int i = 0; i < nt; i++) { id<MTLTexture> r = tx[i]; while (r.parentTexture) r = r.parentTexture; id<MTLTexture> q = d; while (q.parentTexture) q = q.parentTexture; if (r == q) { RED_ONCE(209, "added step %s reads the texture it draws onto", s->name); s->bad = 1; return; } }
     } else {
-        NSUInteger w = (tx[0].width + s->div - 1) / s->div, h = (tx[0].height + s->div - 1) / s->div; int k = !s->cur;
+        NSUInteger by = s->most ? MAX((NSUInteger)s->div, (tx[0].height + s->most - 1) / s->most) : s->div, w = (tx[0].width + by - 1) / by, h = (tx[0].height + by - 1) / by; int k = !s->cur;
         if (!s->out[k] || s->out[k].width != w || s->out[k].height != h) { if (s->out[k]) defer_obj_release(s->out[k]); s->out[k] = nst_new(s->fmt, w, h); if (!s->out[k]) { RED_ONCE(210, "added step %s: no %lux%lu output", s->name, (unsigned long)w, (unsigned long)h); return; } }
         d = s->out[k];
     }
@@ -239,14 +250,16 @@ static void nst_run(nst_step *s, uint64_t f, const nst_watch *at) {   // at: the
     for (int i = 0; i < nb; i++) { memcpy(p + o, cb[i]->bytes, cb[i]->len); at_addr(s->at, pb.gpuAddress + po + o, (NSUInteger)i + 1, "added step table slot", 0); o += (cb[i]->len + 255) & ~255u; }
     for (int i = 0; i < nt; i++) [s->at setTexture:tx[i].gpuResourceID atIndex:(NSUInteger)i + !s->draw];
     if (s->draw) {
-        const tex_t *rt = &onto->t; sparse_gpu_wrote(rt); tu_wrote(d); fb_snap_invalidate(rt->serial); tex_t pair; int paired = bcp_before(rt, d, &pair); ua_before_read(rt, d); enc_close_blit();
-        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new]; MTLRenderPassColorAttachmentDescriptor *a = rp.colorAttachments[0]; a.texture = d; a.loadAction = MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
-        id<MTL4RenderCommandEncoder> en = enc_r_begin(rp); [en setArgumentTable:s->at atStages:MTLRenderStageFragment]; [en setViewport:(MTLViewport){0, 0, d.width, d.height, 0, 1}]; [en setScissorRect:(MTLScissorRect){0, 0, d.width, d.height}];
-        [en setRenderPipelineState:rps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
-        NVNcopyRegion rr = {0, 0, 0, (int)d.width, (int)d.height, 1}; gsb_store(rt, d, 0, 0, 1, &rr); if (paired) bcp_after_to(rt, &pair, 0, 0, &rr); ua_note_write(rt, d, 0, 0);
+        if (g_nst_open.d != d) {
+            nst_close(); const tex_t *rt = &onto->t; sparse_gpu_wrote(rt); tu_wrote(d); fb_snap_invalidate(rt->serial); g_nst_open.paired = bcp_before(rt, d, &g_nst_open.pair); ua_before_read(rt, d); enc_close_blit();
+            MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new]; MTLRenderPassColorAttachmentDescriptor *a = rp.colorAttachments[0]; a.texture = d; a.loadAction = MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
+            g_nst_open.en = enc_r_begin(rp); g_nst_open.d = d; g_nst_open.rt = *rt;
+            [g_nst_open.en setViewport:(MTLViewport){0, 0, d.width, d.height, 0, 1}]; [g_nst_open.en setScissorRect:(MTLScissorRect){0, 0, d.width, d.height}];
+        }
+        [g_nst_open.en setArgumentTable:s->at atStages:MTLRenderStageFragment]; [g_nst_open.en setRenderPipelineState:rps]; [g_nst_open.en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     } else {
         NSUInteger tw = s->cps.threadExecutionWidth ?: 1, th = s->cps.maxTotalThreadsPerThreadgroup / tw ?: 1; if (th > 32) th = 32;
-        id<MTL4ComputeCommandEncoder> ce = enc_c_begin(); [ce setArgumentTable:s->at]; [ce setComputePipelineState:s->cps];
+        nst_close(); id<MTL4ComputeCommandEncoder> ce = enc_c_begin(); [ce setArgumentTable:s->at]; [ce setComputePipelineState:s->cps];
         [s->at setTexture:d.gpuResourceID atIndex:0]; [ce dispatchThreadgroups:MTLSizeMake((d.width + tw - 1) / tw, (d.height + th - 1) / th, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)]; enc_c_end(ce); s->cur = !s->cur;
     }
     s->before = s->frame; s->frame = f; PD("N %llu added step %s (%lux%lu)", g_stat_pass, s->name, (unsigned long)d.width, (unsigned long)d.height);
@@ -262,6 +275,7 @@ static __attribute__((noinline)) void nst_draw(__unsafe_unretained NvShader *fs)
             if (!any++) { rp_flush(); rp_end(); enc_close_blit(); }
             nst_run(s, f, &late); s->tried = f;
         }
+        nst_close();
         late.tex = nil;
     }
     uint64_t r = nst_role(fs);
@@ -272,6 +286,7 @@ static __attribute__((noinline)) void nst_draw(__unsafe_unretained NvShader *fs)
         if (!any++) { rp_flush(); rp_end(); enc_close_blit(); }   // clears the game has asked for land first
         nst_run(s, f, NULL); s->tried = f;
     }
+    nst_close();
     for (int i = 0; r >> 62 & 1 && i < g_nst_ns; i++) {
         nst_step *s = &g_nst_s[i]; if (!s->after || s->bad || s->tried == f || s->due == f || !nst_has(s->key, s->nkey, fs->key)) continue;
         s->due = f; if (!pend++) { late.tex = nil; nst_target(&late); }
