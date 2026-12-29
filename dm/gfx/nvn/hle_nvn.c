@@ -3742,8 +3742,15 @@ static const char *fps40_refused(void) {
 }
 // A free rate: a target above 60 on a frame step page (profile fps_max 120), on a screen of 120 Hz or more or with no window. Whole vsyncs of 1/60 s cannot step it, so each
 // frame is shown as soon as it is ready, at most one per 1/120 s, and the game steps by the time that passed: free_tick. A movie and the thermal cap take the whole vsyncs back
+// DM_FPS_60_FREE=1: a target of 60 as well. In whole vsyncs a frame that takes 17 ms is held for 33; here it is shown a refresh of 1/120 s later at most, and the game steps by that
+static int fps_60_free(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_FPS_60_FREE"); on = e && atoi(e) == 1 && DM_GAME_FPS_MAX >= 120 && !nvn_fstep_t120(dm_fps_state); }
+    return on;
+}
+static int fps_free_hz(void) { return nvn_fstep_target(dm_fps_state) > 60 ? 120 : 60; }   // the most frames a second the free rate shows
 static int fps_free(void) {
-    if (!dm_fps_state || nvn_fstep_target(dm_fps_state) <= 60 || dm_movie_hz() || thermal_capped()) return 0;
+    if (!dm_fps_state || nvn_fstep_target(dm_fps_state) < (fps_60_free() ? 60 : 61) || dm_movie_hz() || thermal_capped()) return 0;
     if (!mtl_has_window()) return 1;
     int hz = dm_low_power_now() ? 60 : front_screen_capable_fps(); if (hz <= 0) hz = mtl_display_hz();
     return hz >= 120;
@@ -3956,7 +3963,7 @@ static int window_interval(const win_t *o) { present_cfg(o); if (!g_display_mode
 // The acquire's wait for the display link: the present interval's vsyncs (60 Hz units), or with VRR / present_interval display above 60 Hz (DM_PRESENT_HZ=120 on a 120 Hz link,
 // DM_PRESENT_LINK=2) one tick of the present rate, as many link ticks as that takes. Before, a 120 Hz link waited two ticks per frame there, and display mode never went past 60 fps
 static int g_link_hz_was, g_link_rate_was, g_link_rem;   // protected by acq_mu
-static int link_target_hz(void) { if (native_120()) return 120; int v = nvn_vrr_fps(); return v ? v : g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0; }
+static int link_target_hz(void) { if (native_120()) return fps_free() ? fps_free_hz() : 120; int v = nvn_vrr_fps(); return v ? v : g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0; }
 static int link_ready(const win_t *o) {
     if (fps_high() || fstep_t120()) { int t = (present_itv(o) * mtl_link_rate() + 119) / 120; return mtl_link_ready_ticks(t < 1 ? 1 : t); }
     int hz = link_target_hz(), rate = mtl_link_rate();
@@ -4004,7 +4011,7 @@ static uint64_t present_period(const win_t *o) {
         if (want < 2 || want % 2) atomic_store(&g_itv2_since, 0);   // an odd interval needs the 60 Hz link: 3 vsyncs on a 30 Hz link were 2 ticks, 15 fps for 20
         else if (was < 2 || was % 2) atomic_store(&g_itv2_since, now_ns() | 1);   // | 1: the start is never 0
     }
-    int itv = present_itv(o), hz = g_hz > 0 && native_120() ? 120 : g_hz;
+    int itv = present_itv(o), hz = g_hz > 0 && native_120() ? (fps_free() ? fps_free_hz() : 120) : g_hz;
     return hz > 0 ? (uint64_t)itv * 1000000000ull / (uint64_t)hz : 0;
 }
 // The period the acquire thread declares to the scheduler (rt_declare), which the frame threads follow: the present period, except that a hold the frame step raised for late frames keeps the cap's deadline.
