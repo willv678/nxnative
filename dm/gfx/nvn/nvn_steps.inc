@@ -6,7 +6,7 @@
 //   watch <name> tex <fs key> <reg>                   the texture a draw of this fragment shader has in NVN texture slot <reg> (the pass dump's `tex reg`)
 //   watch <name> cb  <fs key> <reg> <offset> <bytes>  a piece of its uniform block in slot <reg>, copied when the draw is replayed
 //
-// A watch's <fs key> can be a list, key,key,...: the variants of one pass.
+// Every <fs key> can be a list, key,key,...: the variants of one pass, or of a game's whole shader program. A step runs before the first draw of any of them.
 //
 //   step  <name> before <fs key> <file.metal> <kernel>   size <n> [fmt rgba16f|r16f|rg16f|r8|rg11b10f] in <input> ...
 //   draw  <name> before <fs key> <file.metal> <fragment> onto <texture watch>|target [mix mul] in <input> ...
@@ -19,17 +19,17 @@
 // Kernel:   texture(0) its output (write), texture(1..) the texture inputs in order; buffer(0) nst_params, buffer(1..) the cb inputs in order; dispatched over the output's pixels.
 // Fragment: texture(0..) the texture inputs, the same buffers; [[position]] is in the target's pixels. The target becomes  colour.rgb + target.rgb * colour.a : light is added, shade multiplies.
 //           With `mix mul` it becomes  target.rgb * colour.rgb : one channel can be shaded alone.
-//           It cannot read the texture it draws onto; a step before it can.
+//           It cannot sample the texture it draws onto, but [[color(0)]] is this pixel of it; a step before it can sample it.
 // With DM_NVN_STEPS_LIVE=1 the file and its shaders are read again when they change (a tuning aid).
-enum { NST_WATCH = 48, NST_STEP = 24, NST_IN = 12, NST_CB = 1024, NST_KEYS = 40 };
+enum { NST_WATCH = 48, NST_STEP = 24, NST_IN = 12, NST_CB = 1024, NST_KEYS = 2048 };
 typedef struct { float out_size[4], in_size[4]; uint32_t frame, prev_ok, pad[2]; } nst_params;   // sizes: w, h, 1 / w, 1 / h (the first texture input's in in_size)
 @interface NstTex : NSObject { @public id<MTLTexture> t; } @end
 @implementation NstTex @end
-typedef struct { char name[24], key[NST_KEYS][17]; int nkey, cb, reg; uint32_t off, len; uint64_t frame, seq; __strong id<MTLTexture> tex; tex_t t; uint8_t bytes[NST_CB]; } nst_watch;
+typedef struct { char name[24], (*key)[17]; int nkey, cb, reg; uint32_t off, len; uint64_t frame, seq; __strong id<MTLTexture> tex; tex_t t; uint8_t bytes[NST_CB]; } nst_watch;
 typedef struct { int kind; char name[24]; } nst_in;   // 0 watch, 1 step, 2 the step's result of the frame before, 3 the target of the game's draw
-typedef struct { char name[24], key[17], onto[24], file[512], func[64]; int draw, mul, div, nin; MTLPixelFormat fmt; nst_in in[NST_IN];
+typedef struct { char name[24], (*key)[17], onto[24], file[512], func[64]; int nkey, draw, mul, div, nin; MTLPixelFormat fmt; nst_in in[NST_IN];
                  __strong id<MTLComputePipelineState> cps; __strong id<MTLFunction> ff; __strong NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *rps;
-                 __strong id<MTL4ArgumentTable> at; __strong id<MTLTexture> out[2]; int cur; uint64_t frame, before, tried; int bad; } nst_step;   // out[cur]: the result of `frame`, the other one that of `before`
+                 __strong id<MTL4ArgumentTable> at; __strong id<MTLTexture> out[2]; int cur; uint64_t frame, before, tried; int bad, told; } nst_step;   // out[cur]: the result of `frame`, the other one that of `before`
 static int g_nst_on = -1; static char g_nst_path[1024]; static uint64_t g_nst_gen = 1, g_nst_seq; static long g_nst_mtime; static int g_nst_live;
 static nst_watch *g_nst_w; static nst_step *g_nst_s; static int g_nst_nw, g_nst_ns; static id<MTLFunction> g_nst_vf; static id<MTLTexture> g_nst_zero;
 
@@ -44,6 +44,14 @@ static int nst_pf(const char *s, MTLPixelFormat *out) {
     return 0;
 }
 static int nst_key(char d[17], const char *s) { if (strlen(s) < 16 || strspn(s, "0123456789abcdef") < 16) return 0; memcpy(d, s, 16); d[16] = 0; return 1; }
+// key,key,... into a list of its own
+static const char *nst_keys(char *l, char (**list)[17], int *n) {
+    int most = 1; for (const char *c = l; *c; c++) most += *c == ','; if (most > NST_KEYS) return "too many keys";
+    *list = calloc((size_t)most, sizeof **list); *n = 0; if (!*list) return "no memory";
+    for (char *k; (k = strsep(&l, ","));) if (!nst_key((*list)[(*n)++], k)) return "a shader key is 16 hex digits";
+    return NULL;
+}
+static int nst_has(char (*list)[17], int n, const char *key) { for (int i = 0; i < n; i++) if (!strncmp(key, list[i], 16)) return 1; return 0; }
 static const char *nst_input(nst_step *s, const char *w) {
     if (s->nin >= NST_IN) return "too many inputs";
     nst_in *in = &s->in[s->nin++]; const char *n = !strncmp(w, "prev:", 5) ? w + 5 : w; strlcpy(in->name, n, sizeof in->name);
@@ -60,8 +68,8 @@ static const char *nst_line(char *line, const char *dir) {
     if (!strcmp(a[0], "watch")) {
         if (g_nst_nw >= NST_WATCH) return "too many watches"; nst_watch *w = &g_nst_w[g_nst_nw];
         int cb = n == 7 && !strcmp(a[2], "cb"); if (!cb && !(n == 5 && !strcmp(a[2], "tex"))) return "expected watch <name> tex <key> <reg>, or watch <name> cb <key> <reg> <offset> <bytes>";
-        strlcpy(w->name, a[1], sizeof w->name); w->cb = cb; w->nkey = 0;
-        for (char *k, *l = a[3]; (k = strsep(&l, ","));) { if (w->nkey >= NST_KEYS) return "too many keys in one watch"; if (!nst_key(w->key[w->nkey++], k)) return "a shader key is 16 hex digits"; }
+        strlcpy(w->name, a[1], sizeof w->name); w->cb = cb;
+        const char *bad = nst_keys(a[3], &w->key, &w->nkey); if (bad) return bad;
         w->reg = atoi(a[4]); if (cb) { w->off = (uint32_t)strtoul(a[5], NULL, 0); w->len = (uint32_t)strtoul(a[6], NULL, 0); if (!w->len || w->len > NST_CB || (w->len | w->off) & 15) return "a cb piece is 16 to 1024 bytes, in steps of 16"; }
         if (w->reg < 0 || w->reg >= (cb ? 16 : NTEX)) return "no such slot";
         g_nst_nw++; return NULL;
@@ -70,7 +78,7 @@ static const char *nst_line(char *line, const char *dir) {
     if (g_nst_ns >= NST_STEP) return "too many steps";
     if (n < 8 || strcmp(a[2], "before")) return "expected step|draw <name> before <key> <file> <function> ...";
     nst_step *s = &g_nst_s[g_nst_ns]; s->draw = draw; s->div = 1; s->fmt = MTLPixelFormatRGBA16Float; strlcpy(s->name, a[1], sizeof s->name);
-    if (!nst_key(s->key, a[3])) return "a shader key is 16 hex digits";
+    const char *bad = nst_keys(a[3], &s->key, &s->nkey); if (bad) return bad;
     if (a[4][0] == '/') strlcpy(s->file, a[4], sizeof s->file); else snprintf(s->file, sizeof s->file, "%s/%s", dir, a[4]);
     strlcpy(s->func, a[5], sizeof s->func); int i = 6;
     for (; i + 1 < n && strcmp(a[i], "in"); i += 2) {
@@ -90,15 +98,16 @@ static void nst_free(void) {
     for (int i = 0; i < g_nst_ns; i++) { nst_step *s = &g_nst_s[i]; if (s->cps) defer_obj_unref(s->cps); if (s->at) defer_obj_unref(rec_table_real(s->at)); for (NSNumber *k in s->rps) defer_obj_unref(s->rps[k]); }
     for (int i = 0; i < g_nst_ns; i++) for (int k = 0; k < 2; k++) if (g_nst_s[i].out[k]) defer_obj_release(g_nst_s[i].out[k]);
     for (int i = 0; i < NST_STEP; i++) { nst_step *s = &g_nst_s[i]; s->cps = nil; s->ff = nil; s->rps = nil; s->at = nil; s->out[0] = s->out[1] = nil; }
-    for (int i = 0; i < NST_WATCH; i++) g_nst_w[i].tex = nil;
+    for (int i = 0; i < NST_WATCH; i++) { g_nst_w[i].tex = nil; free(g_nst_w[i].key); }   // also of the line that was wrong
+    for (int i = 0; i < NST_STEP; i++) free(g_nst_s[i].key);
     memset((void *)g_nst_w, 0, sizeof(nst_watch) * NST_WATCH); memset((void *)g_nst_s, 0, sizeof(nst_step) * NST_STEP); g_nst_nw = g_nst_ns = 0;
 }
 static int nst_load(void) {
     nst_free(); g_nst_gen++;
     FILE *f = fopen(g_nst_path, "r"); if (!f) { MLOG("[RED] DM_NVN_STEPS=%s: cannot be read; no added steps", g_nst_path); return 0; }
     char dir[1024]; strlcpy(dir, g_nst_path, sizeof dir); char *sl = strrchr(dir, '/'); if (sl) *sl = 0; else strlcpy(dir, ".", sizeof dir);
-    char line[2048]; int no = 0; const char *err = NULL; while (!err && fgets(line, sizeof line, f)) { no++; err = nst_line(line, dir); }
-    fclose(f);
+    char *line = NULL; size_t room = 0; int no = 0; const char *err = NULL; while (!err && getline(&line, &room, f) > 0) { no++; err = nst_line(line, dir); }
+    free(line); fclose(f);
     for (int i = 0; !err && i < g_nst_ns; i++) for (int k = 0; k < g_nst_s[i].nin; k++) if (g_nst_s[i].in[k].kind == 2 && nst_step_named(g_nst_s[i].in[k].name, g_nst_ns) < 0) err = "prev: names no step";
     if (err) { MLOG("[RED] DM_NVN_STEPS=%s line %d: %s; no added steps", g_nst_path, no, err); nst_free(); return 0; }
     NSMutableDictionary<NSString *, id<MTLLibrary>> *libs = [NSMutableDictionary dictionary];
@@ -124,8 +133,8 @@ static __attribute__((noinline, cold)) int nst_init(void) {
 // What this fragment shader is to the file: bit i of the low half a watch line, 1 << 63 a step's place. Looked up once per shader
 static uint64_t nst_role(__unsafe_unretained NvShader *fs) {
     if (fs->nst_gen == g_nst_gen) return fs->nst_role;
-    uint64_t r = 0; for (int i = 0; i < g_nst_nw; i++) for (int k = 0; k < g_nst_w[i].nkey; k++) if (!strncmp(fs->key, g_nst_w[i].key[k], 16)) r |= 1ull << i;
-    for (int i = 0; i < g_nst_ns; i++) if (!strncmp(fs->key, g_nst_s[i].key, 16)) r |= 1ull << 63;
+    uint64_t r = 0; for (int i = 0; i < g_nst_nw; i++) if (nst_has(g_nst_w[i].key, g_nst_w[i].nkey, fs->key)) r |= 1ull << i;
+    for (int i = 0; i < g_nst_ns; i++) if (nst_has(g_nst_s[i].key, g_nst_s[i].nkey, fs->key)) r |= 1ull << 63;
     fs->nst_gen = g_nst_gen; return fs->nst_role = r;
 }
 static void nst_take(nst_watch *w, uint64_t f) {   // the draw about to be made has it bound
@@ -147,6 +156,21 @@ static id<MTLTexture> nst_new(MTLPixelFormat pf, NSUInteger w, NSUInteger h) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate;
     id<MTLTexture> t = [g_dev newTextureWithDescriptor:d]; if (t) res_add(t); return t;
 }
+// The first layer of an array texture as a plain one: the steps' shaders declare texture2d, and some games make every target an array of one (Super Mario Odyssey). Made from the texture
+// under it (see tex_fit_view); kept while it is used, and a second longer
+static id<MTLTexture> nst_flat(id<MTLTexture> t, uint64_t f) {
+    static struct { __strong id<MTLTexture> v; uint64_t frame; } c[24]; int at = 0; if (t.textureType != MTLTextureType2DArray) return t;
+    id<MTLTexture> base = t; NSUInteger l0 = 0, s0 = 0; while (base.parentTexture) { l0 += base.parentRelativeLevel; s0 += base.parentRelativeSlice; base = base.parentTexture; }
+    MTLTextureSwizzleChannels w = t.swizzle;
+    for (int i = 0; i < 24; i++) {
+        id<MTLTexture> v = c[i].v; if (v && c[i].frame + 60 < f) { defer_obj_unref(v); v = c[i].v = nil; c[i].frame = 0; }
+        if (c[i].frame < c[at].frame) at = i; if (!v || v.parentTexture != base || v.pixelFormat != t.pixelFormat || v.parentRelativeLevel != l0 || v.parentRelativeSlice != s0 || v.mipmapLevelCount != t.mipmapLevelCount) continue;
+        MTLTextureSwizzleChannels q = v.swizzle; if (!memcmp(&q, &w, sizeof q)) { c[i].frame = f; return v; }
+    }
+    id<MTLTexture> v = [base newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(l0, t.mipmapLevelCount) slices:NSMakeRange(s0, 1) swizzle:w];
+    if (!v) { RED_ONCE(211, "added steps: no plain view of an array texture (format %lu)", (unsigned long)t.pixelFormat); return t; }
+    if (c[at].v) defer_obj_unref(c[at].v); c[at].v = v; c[at].frame = f; return v;
+}
 static id<MTLRenderPipelineState> nst_rps(nst_step *s, MTLPixelFormat pf) {
     id<MTLRenderPipelineState> ps = s->rps[@(pf)]; if (ps) return ps;
     NSError *e = nil; if (!g_nst_vf) { id<MTLLibrary> l = dev_lib(@"#include <metal_stdlib>\nvertex float4 nst_vs(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0); }", &e); g_nst_vf = [l newFunctionWithName:@"nst_vs"]; }
@@ -155,30 +179,33 @@ static id<MTLRenderPipelineState> nst_rps(nst_step *s, MTLPixelFormat pf) {
     ps = dev_rps(pd, &e); if (!ps) { MLOG("[RED] added step %s: no pipeline for target format %lu: %s", s->name, (unsigned long)pf, e.localizedDescription.UTF8String); s->bad = 1; return nil; }
     return s->rps[@(pf)] = ps;
 }
-static void nst_target(nst_watch *w) {   // the draw's first colour target, when it is a plain whole texture
+static void nst_target(nst_watch *w) {   // the draw's first colour target, when it is a whole texture or the first layer of an array
     const tex_t *t = R.rt.n > 0 ? R.rt.color[0] : NULL; uint64_t ser; int lv, sl; if (!t) return;
     rt_sub(&R.rt, 0, &ser, &lv, &sl); id<MTLTexture> m = tex_mtl_replay(t);
-    if (m && m.textureType == MTLTextureType2D && m.sampleCount == 1 && !lv && !sl && fam_is_valid(m)) { w->t = *t; w->tex = m; }
+    if (m && (m.textureType == MTLTextureType2D || m.textureType == MTLTextureType2DArray) && m.sampleCount == 1 && !lv && !sl && fam_is_valid(m)) { w->t = *t; w->tex = m; }
+    else if (m) { static int told; if (!told++) MLOG("added steps: the draw's target is of type %lu, %lu samples, level %d, layer %d, valid %d: not used", (unsigned long)m.textureType, (unsigned long)m.sampleCount, lv, sl, fam_is_valid(m)); }
 }
+// Why a step has not run, once a step: a scene drawn another way is normal, a step that never runs is a mistake in the recipe
+static void nst_out(nst_step *s, const char *what, const char *name) { if (!s->told++) MLOG("added step %s left out of frame %llu: %s %s", s->name, (unsigned long long)atomic_load(&g_cur_frame), what, name); }
 static void nst_run(nst_step *s, uint64_t f) {
     nst_watch rt = {0}; nst_target(&rt);
     __strong id<MTLTexture> tx[NST_IN]; const nst_watch *cb[NST_IN]; int nt = 0, nb = 0; uint32_t prev_ok = 1;
     for (int i = 0; i < s->nin; i++) {
-        const nst_in *in = &s->in[i]; if (in->kind == 3) { if (!rt.tex) return; tx[nt++] = rt.tex; continue; }
+        const nst_in *in = &s->in[i]; if (in->kind == 3) { if (!rt.tex) { nst_out(s, "no plain whole texture is the", "target"); return; } tx[nt++] = nst_flat(rt.tex, f); continue; }
         if (in->kind) {
             nst_step *o = &g_nst_s[nst_step_named(in->name, g_nst_ns)]; int prev = in->kind == 2;
-            if (!prev) { if (o->frame != f) return; tx[nt++] = o->out[o->cur]; continue; }
+            if (!prev) { if (o->frame != f) { nst_out(s, "without step", in->name); return; } tx[nt++] = o->out[o->cur]; continue; }
             int own = o->frame == f;   // its step has run in this frame: the result before is the other one
             id<MTLTexture> p = (own ? o->before : o->frame) + 1 == f ? o->out[own ? !o->cur : o->cur] : nil;
             if (!p) { prev_ok = 0; if (!g_nst_zero) g_nst_zero = nst_new(MTLPixelFormatRGBA16Float, 1, 1); p = g_nst_zero; } tx[nt++] = p; continue;
         }
-        nst_watch *w = nst_seen(in->name, f); if (!w) return;
-        if (w->cb) cb[nb++] = w; else tx[nt++] = w->tex;
+        nst_watch *w = nst_seen(in->name, f); if (!w) { nst_out(s, "not seen yet: watch", in->name); return; }
+        if (w->cb) cb[nb++] = w; else tx[nt++] = nst_flat(w->tex, f);
     }
     if (!nt) return;
-    nst_watch *onto = !s->draw ? NULL : strcmp(s->onto, "target") ? nst_seen(s->onto, f) : rt.tex ? &rt : NULL; id<MTLTexture> d = nil; if (s->draw && !onto) return;
+    nst_watch *onto = !s->draw ? NULL : strcmp(s->onto, "target") ? nst_seen(s->onto, f) : rt.tex ? &rt : NULL; id<MTLTexture> d = nil; if (s->draw && !onto) { nst_out(s, "nothing to draw onto:", s->onto); return; }
     if (s->draw) {
-        d = tex_mtl_replay(&onto->t); if (!d || d.textureType != MTLTextureType2D || fmt_int_or_ds(d.pixelFormat) || mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget)) { RED_ONCE(208, "added step %s: its target (format %lu) cannot be drawn to", s->name, d ? (unsigned long)d.pixelFormat : 0ul); s->bad = 1; return; }
+        d = tex_mtl_replay(&onto->t); if (!d || (d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) || fmt_int_or_ds(d.pixelFormat) || mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget)) { RED_ONCE(208, "added step %s: its target (format %lu) cannot be drawn to", s->name, d ? (unsigned long)d.pixelFormat : 0ul); s->bad = 1; return; }
         for (int i = 0; i < nt; i++) { id<MTLTexture> r = tx[i]; while (r.parentTexture) r = r.parentTexture; id<MTLTexture> q = d; while (q.parentTexture) q = q.parentTexture; if (r == q) { RED_ONCE(209, "added step %s reads the texture it draws onto", s->name); s->bad = 1; return; } }
     } else {
         NSUInteger w = (tx[0].width + s->div - 1) / s->div, h = (tx[0].height + s->div - 1) / s->div; int k = !s->cur;
@@ -213,7 +240,7 @@ static __attribute__((noinline)) void nst_draw(__unsafe_unretained NvShader *fs)
     if (!(r >> 63)) return;
     int any = 0;
     for (int i = 0; i < g_nst_ns; i++) {
-        nst_step *s = &g_nst_s[i]; if (s->bad || s->tried == f || strncmp(fs->key, s->key, 16)) continue;
+        nst_step *s = &g_nst_s[i]; if (s->bad || s->tried == f || !nst_has(s->key, s->nkey, fs->key)) continue;
         if (!any++) { rp_flush(); rp_end(); enc_close_blit(); }   // clears the game has asked for land first
         nst_run(s, f); s->tried = f;
     }
