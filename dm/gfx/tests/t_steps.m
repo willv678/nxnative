@@ -1,5 +1,5 @@
 // DM_NVN_STEPS=<file>: a recipe's own passes inside the game's frame (nvn_steps.inc): what a draw reads is remembered, the steps run before the first draw of their shader,
-// a step whose inputs were not seen in the frame leaves the game's picture alone, and a step can read its result of the frame before.
+// a step whose inputs were not seen in the frame leaves the game's picture alone, one with nothing to add (`idle`) costs no pass, and a step can read its result of the frame before.
 #include "../nvn/nvn_mtl.m"
 #include <unistd.h>
 
@@ -63,6 +63,19 @@ static void frame(uint64_t f, int with_draw) {
     CHECK(!mtl_last_commit_error(), "frame %llu completes with no GPU error", (unsigned long long)f);
 }
 
+// Two draws of the game onto one target, the second (which leaves no mark) with the steps' shader: one render pass, unless a step runs between them. → the encoders the frame took
+static float *g_block; static tex_t many[6]; static prog_t pg_none = {.serial = 991103};
+static uint32_t shared_frame(uint64_t f, tex_t *to, float wet, float roof, int wait) {
+    atomic_store(&g_cur_frame, f); chain c = {0}; p_draw tri = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
+    p_set_rt rt = {.n = 1}; rt.color[0] = to; p_bind_program b1 = {.prog = &pg_draw, .stages = 3}, b2 = {.prog = &pg_none, .stages = 3}; p_bind_tex1 t1 = {.stage = 1, .slot = 2, .h = 10};
+    p_bind_buf ub = {.stage = 0, .index = 5, .addr = (uint64_t)g_block, .size = 32}; g_block[0] = wet; g_block[4] = roof;
+    emit(&c, OP_SET_RT, &rt, sizeof rt); emit(&c, OP_BIND_UBO, &ub, sizeof ub); emit(&c, OP_BIND_TEX1, &t1, sizeof t1); emit(&c, OP_BIND_PROGRAM, &b1, sizeof b1); emit(&c, OP_DRAW, &tri, sizeof tri);
+    emit(&c, OP_BIND_PROGRAM, &b2, sizeof b2); emit(&c, OP_DRAW, &tri, sizeof tri); emit(&c, OP_END, NULL, 0);
+    uint32_t n = (uint32_t)g_cm_enc; state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(c.p); n = (uint32_t)g_cm_enc - n; mtl_sub_commit();
+    if (wait) { mtl_drain(); CHECK(!mtl_last_commit_error(), "frame %llu completes with no GPU error", (unsigned long long)f); }
+    return n;
+}
+
 int main(void) { @autoreleasepool {
     char dir[] = "/tmp/dm_t_steps_XXXXXX"; if (!mkdtemp(dir)) return 1;
     char list[256], metal[256]; snprintf(list, sizeof list, "%s/steps.txt", dir); snprintf(metal, sizeof metal, "%s/fx.metal", dir);
@@ -82,7 +95,8 @@ int main(void) { @autoreleasepool {
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nstruct AB { texture2d<float> t [[id(0)]]; };\n"
         "vertex float4 vs(uint id [[vertex_id]]) { return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n"
         "fragment float4 fs_a(float4 p [[position]], constant AB& ab [[buffer(0)]]) { return ab.t.read(uint2(p.xy), 0); }\n"
-        "fragment float4 fs_b(float4 p [[position]], constant AB& ab [[buffer(0)]]) { return ab.t.read(uint2(p.xy), 0); }\n" options:nil error:&err];
+        "fragment float4 fs_b(float4 p [[position]], constant AB& ab [[buffer(0)]]) { return ab.t.read(uint2(p.xy), 0); }\n"
+        "fragment float4 fs_none(float4 p [[position]], constant AB& ab [[buffer(0)]]) { discard_fragment(); return ab.t.read(uint2(p.xy), 0); }\n" options:nil error:&err];
     if (!lib) { fprintf(stderr, "shader error: %s\n", err.localizedDescription.UTF8String); return 1; }
     NvShader *vs = make_shader(lib, @"vs", "3333333333333333_b", 0);
     NvProg *a = [NvProg new], *b = [NvProg new]; a->sh[0] = b->sh[0] = vs; a->sh[1] = make_shader(lib, @"fs_a", "1111111111111111_b", 1); b->sh[1] = make_shader(lib, @"fs_b", "2222222222222222_b", 1);
@@ -111,6 +125,42 @@ int main(void) { @autoreleasepool {
     { id<MTLTexture> o = g_nst_s[0].out[g_nst_s[0].cur]; CHECK(o && o.height == 1, "at most 1 high: %lu", (unsigned long)o.height); }
     // Reading the file again while frames are on their way (DM_NVN_STEPS_LIVE)
     write_file(list, good); for (uint64_t f = 12; f < 72; f++) { CHECK(nst_load(), "reload %llu", (unsigned long long)f); frame(f, 1); } CHECK(near_to(value(&scene), 126), "after 60 reloads: %d", value(&scene));
+
+    // `idle`: a step with nothing to add is not encoded, and the game's pass is not broken up. 100 x 50 / 255 is 20 where the step draws
+    NvProg *none = [NvProg new]; none->sh[0] = vs; none->sh[1] = make_shader(lib, @"fs_none", "4444444444444444_b", 1); serial_put(pg_none.serial, none);
+    size_t page = (size_t)getpagesize(); if (posix_memalign((void **)&g_block, page, page)) return 1; memset(g_block, 0, page); mtl_pool_add(g_block, page);
+#define INPUTS "watch src tex 1111111111111111 2\nwatch rain cbv 1111111111111111 5 0 32\n"
+#define HALF "step half before 4444444444444444 fx.metal half_of size 2 "
+#define TIMES(n) "draw times" n " before 4444444444444444 fx.metal times onto target mix mul "
+#define DRY "idle rain:0<=0 idle 1<=rain:4 "
+#define LOAD(what, ...) do { write_file(list, INPUTS __VA_ARGS__); CHECK(nst_load(), what); } while (0)
+    uint64_t f = 100; uint32_t n; tex_t *to = &scene;
+#define SEE(wet, roof, want, enc, what) do { n = shared_frame(f++, to, wet, roof, 1); int v = value(to); CHECK(near_to(v, want) && n == (enc), "%s: %d, expected %d; %u encoders, expected %d", what, v, want, n, enc); } while (0)
+    LOAD("rules on both steps", HALF DRY "in src\n" TIMES("") DRY "in half\n");
+    SEE(1, 0, 20, 4, "wet: drawn"); SEE(0, 0, 100, 1, "dry: the game's one pass is all there is"); SEE(1, 0, 20, 4, "wet again in the next frame"); SEE(1, 1, 100, 1, "the second rule alone"); SEE(1, .5f, 20, 4, "and neither");
+    SEE(NAN, 0, 20, 4, "what is no number holds no rule");
+    LOAD("a rule on the kernel alone", HALF DRY "in src\n" TIMES("") "in half\n");
+    SEE(0, 0, 100, 1, "what reads a resting step rests too"); SEE(1, 0, 20, 4, "and draws again");
+    LOAD("a rule on the draw alone", HALF "in src\n" TIMES("") DRY "in half\n"); SEE(0, 0, 100, 3, "the kernel runs, the draw's pass does not"); SEE(1, 0, 20, 4, "both");
+    // Two draws that share a pass: 100 x 50 / 255 x 50 / 255 is 4
+    LOAD("the first of two rests", HALF "in src\n" TIMES("") DRY "in half\n" TIMES("2") "in half\n"); SEE(0, 0, 20, 4, "the second draw alone"); SEE(1, 0, 4, 4, "both in one pass");
+    LOAD("the second of two rests", HALF "in src\n" TIMES("") "in half\n" TIMES("2") DRY "in half\n"); SEE(0, 0, 20, 4, "the first draw alone"); SEE(1, 0, 4, 4, "both in one pass");
+    LOAD("the largest of several, and a factor", HALF "idle rain:0,1,2<=0.5*rain:3 in src\n" TIMES("") "in half\n");
+    g_block[2] = 3; g_block[3] = 8; SEE(5, 0, 20, 4, "5 is more than half of 8"); SEE(4, 0, 100, 1, "4 is not"); g_block[2] = 6; SEE(4, 0, 20, 4, "the third is"); g_block[2] = g_block[3] = 0;
+    write_file(list, INPUTS HALF "idle rain:0<=0 in src\ndraw times after 1111111111111111 fx.metal times onto target mix mul idle rain:0<=0 in src\n"); CHECK(nst_load(), "a rule on a step that runs after"); f = 140;
+    SEE(0, 0, 100, 1, "after: rests");
+    // A result of the frame before is gone after a rest
+    LOAD("a count that can rest", "step count before 4444444444444444 fx.metal count size 2 idle rain:0<=0 in src prev:count\n" "draw add before 4444444444444444 fx.metal add onto target in count count\n");
+    SEE(1, 0, 101, 4, "50 + 2 x 0.1"); SEE(1, 0, 152, 4, "50 + 2 x 0.2"); SEE(0, 0, 100, 1, "a rest"); SEE(1, 0, 101, 4, "from the start again");
+    // Frames on their way to the GPU at once, by turns: each keeps its own answer though the block is written again right away
+    LOAD("by turns", HALF DRY "in src\n" TIMES("") DRY "in half\n"); for (int i = 0; i < 6; i++) many[i] = make_tex(720 + (uint64_t)i);
+    for (int round = 0; round < 5; round++) {
+        for (int i = 0; i < 6; i++) shared_frame(f++, &many[i], (float)((i + round) & 1), 0, 0);
+        mtl_drain(); CHECK(!mtl_last_commit_error(), "round %d completes with no GPU error", round);
+        for (int i = 0; i < 6; i++) { int v = value(&many[i]), want = (i + round) & 1 ? 20 : 100; CHECK(near_to(v, want), "round %d, frame %d: %d, expected %d", round, i, v, want); }
+    }
+    static const char *odd[] = {"rain:0", "rain:0<=", "rain:8<=0", "src:0<=0", "snow:0<=0", "x*rain:0<=0", "2*3<=0", "rain:<=0", "rain:0,<=0", "rain:0<=rain:-1", "rain:0<=1e999"};
+    for (size_t i = 0; i < sizeof odd / sizeof *odd; i++) { char s[600]; snprintf(s, sizeof s, INPUTS HALF "idle %s in src\n", odd[i]); write_file(list, s); CHECK(!nst_load(), "the rule %s is refused", odd[i]); }
     unlink(list); unlink(metal); rmdir(dir);
     printf("t_steps: %s (%d/%d checks, enc_thread=%d)\n", failed ? "FAILED" : "ok", checks - failed, checks, rec_on());
     return failed != 0;
