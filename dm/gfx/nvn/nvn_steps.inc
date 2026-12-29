@@ -156,7 +156,7 @@ static id<MTLTexture> nst_new(MTLPixelFormat pf, NSUInteger w, NSUInteger h) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate;
     id<MTLTexture> t = [g_dev newTextureWithDescriptor:d]; if (t) res_add(t); return t;
 }
-// The first layer of an array texture as a plain one: the steps' shaders declare texture2d, and some games make every target an array of one (Super Mario Odyssey). Made from the texture
+// The first layer of an array texture as a plain one, for targets and arrays of one layer: the steps' shaders declare texture2d, and some games make every target an array of one (Super Mario Odyssey). Made from the texture
 // under it (see tex_fit_view); kept while it is used, and a second longer
 static id<MTLTexture> nst_flat(id<MTLTexture> t, uint64_t f) {
     static struct { __strong id<MTLTexture> v; uint64_t frame; } c[24]; int at = 0; if (t.textureType != MTLTextureType2DArray) return t;
@@ -200,7 +200,7 @@ static void nst_run(nst_step *s, uint64_t f) {
             if (!p) { prev_ok = 0; if (!g_nst_zero) g_nst_zero = nst_new(MTLPixelFormatRGBA16Float, 1, 1); p = g_nst_zero; } tx[nt++] = p; continue;
         }
         nst_watch *w = nst_seen(in->name, f); if (!w) { nst_out(s, "not seen yet: watch", in->name); return; }
-        if (w->cb) cb[nb++] = w; else tx[nt++] = nst_flat(w->tex, f);
+        if (w->cb) cb[nb++] = w; else tx[nt++] = w->tex.arrayLength == 1 ? nst_flat(w->tex, f) : w->tex;   // an array of several layers stays one: a sun's shadow map has a layer for each stretch of distance
     }
     if (!nt) return;
     nst_watch *onto = !s->draw ? NULL : strcmp(s->onto, "target") ? nst_seen(s->onto, f) : rt.tex ? &rt : NULL; id<MTLTexture> d = nil; if (s->draw && !onto) { nst_out(s, "nothing to draw onto:", s->onto); return; }
