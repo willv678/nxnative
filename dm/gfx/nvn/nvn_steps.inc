@@ -135,8 +135,10 @@ static int nst_load(void) {
     return g_nst_ns > 0;
 }
 static __attribute__((noinline, cold)) int nst_init(void) {
-    const char *p = getenv("DM_NVN_STEPS"); if (!p || !*p) return g_nst_on = 0;
-    strlcpy(g_nst_path, p, sizeof g_nst_path); const char *l = getenv("DM_NVN_STEPS_LIVE"); g_nst_live = l && atoi(l);
+    const char *p = getenv("DM_NVN_STEPS"); if (!p || !*p || !strcmp(p, "0")) return g_nst_on = 0;
+    const char *m = strchr(p, '/') ? NULL : getenv("DM_NVN_SHMAP"), *e = m ? strrchr(m, '/') : NULL;   // a bare name: beside the app's shader map, as DM_NVN_TEXPACK
+    if (e) snprintf(g_nst_path, sizeof g_nst_path, "%.*s/%s", (int)(e - m), m, p); else strlcpy(g_nst_path, p, sizeof g_nst_path);
+    const char *l = getenv("DM_NVN_STEPS_LIVE"); g_nst_live = l && atoi(l);
     g_nst_w = calloc(NST_WATCH, sizeof *g_nst_w); g_nst_s = calloc(NST_STEP, sizeof *g_nst_s);
     int ok = nst_load(); g_nst_mtime = nst_time(); return g_nst_on = ok || g_nst_live;
 }
