@@ -44,12 +44,12 @@
 //   NST_LOG, NST_RED, NST_NOTE   a line in the log; a [RED] one, once per key; a line of the pass dump
 //   nst_frame, nst_home, nst_slot, nst_key_of, nst_reads, nst_width                nst_lib, nst_cps, nst_pso, nst_table, nst_table_drop, nst_drop, nst_drop_tex, nst_made
 // and after it, declared here: nst_take, nst_target, nst_forget, nst_input_tex, nst_onto, nst_encode, nst_close, nst_cut
+#include <sys/stat.h>
+#include <QuartzCore/QuartzCore.h>   // CACurrentMediaTime
 enum { NST_WATCH = 48, NST_STEP = 24, NST_IN = 12, NST_CB = 1024, NST_KEYS = 8192, NST_IDLE = 4 };
 typedef struct { float out_size[4], in_size[4]; uint32_t frame, prev_ok; float time; uint32_t pad; } nst_params;   // sizes: w, h, 1 / w, 1 / h (the first texture input's in in_size); time: seconds, from 1 to 3601 and round again, one value for a whole frame
 // What moves in an added pass goes by the clock: a game's frames come at 30, 60 or 120 a second. Every step of a frame gets the same time
 static float nst_clock(uint64_t f) { static uint64_t of = ~0ull; static float t; if (f != of) { of = f; t = (float)(1.0 + fmod(CACurrentMediaTime(), 3600.0)); } return t; }
-@interface NstTex : NSObject { @public id<MTLTexture> t; } @end
-@implementation NstTex @end
 typedef struct { char name[24], (*key)[17]; int nkey, cb, ds, vs, reg; uint32_t off, len; uint64_t frame, seq; __strong id<MTLTexture> tex; nst_more t; uint8_t bytes[NST_CB]; } nst_watch;
 typedef struct { int kind; char name[24]; } nst_in;   // 0 watch, 1 step, 2 the step's result of the frame before, 3 the target of the game's draw
 typedef struct { char name[24]; float k; int n; uint16_t at[8]; } nst_side;   // k times the largest of these floats of a watch; without a watch the number k

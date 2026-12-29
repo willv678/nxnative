@@ -45,7 +45,7 @@ $(OBJ_DIR)/t/t_host_stubs.c.o: t_host_stubs.c $(GFX_H)
 $(OBJ_DIR)/t/%.o: % $(MTL_T_DEP)
 	@mkdir -p $(dir $@)
 	$(CLANG) $(CFLAGS) -fobjc-arc -c $< -o $@
-$(OBJ_DIR)/vk/t/%.o: % ../vk/hle_vk.m $(MTL_T_DEP)
+$(OBJ_DIR)/vk/t/%.o: % ../vk/hle_vk.m $(wildcard ../vk/*.inc) $(MTL_T_DEP)
 	@mkdir -p $(dir $@)
 	$(CLANG) $(CFLAGS) -I../../third_party/vulkan-headers/include -fobjc-arc -c $< -o $@
 TSAN_OBJ_FLAGS = $(CFLAGS) -fobjc-arc -fsanitize=thread
@@ -1193,6 +1193,10 @@ check_t_vk_clear_attachments: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_VALIDA
 check_t_vk_cmds: RUN_ENV = MTL_DEBUG_LAYER=1
 check_t_vk_compute: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 check_t_vk_argbuf: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+# Added steps (DM_NVN_STEPS) and the pass dump in a Vulkan game's frame: ../vk/vk_steps.inc
+t_vk_steps: $(OBJ_DIR)/vk/t/t_vk_steps.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_vk_steps: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1 MTL_DEBUG_LAYER_VALIDATE_STORE_ACTIONS=1
 t_vk_renderdragon: $(OBJ_DIR)/vk/t/t_vk_renderdragon.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_vk_renderdragon: RUN_ENV = MTL_DEBUG_LAYER=1
