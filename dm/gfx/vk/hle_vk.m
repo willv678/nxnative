@@ -955,6 +955,9 @@ VK(vkGetImageSparseMemoryRequirements, void, VkDevice d, VkImage i, uint32_t *n,
 
 // ---------- Surface ----------
 static VkExtent2D surf_ext(void) {
+    // DM_VK_RES=<W>x<H>: the size a run asks for, for a game whose own targets are set to it (docs/env_switches.tsv)
+    const char *e = getenv("DM_VK_RES"); unsigned rw = 0, rh = 0;
+    if (e && sscanf(e, "%ux%u", &rw, &rh) == 2 && rw >= 640 && rh >= 360 && rw <= 7680 && rh <= 4320) return (VkExtent2D){rw, rh};
     // Match Switch 2 VI: 1080p handheld, the selected TV tier when docked.
     // A smaller Vulkan surface clips content drawn in the VI coordinates.
     int w, h;
