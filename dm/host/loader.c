@@ -779,6 +779,8 @@ void dm_fps_state_apply(void) {
             const char *hv = getenv("DM_SCREEN_HUD");
             if (hv && sscanf(hv, "%f,%f,%f,%f,%f", &anc[2], &anc[3], &anc[4], &anc[5], &anc[6]) < 4) LOG("[RED] DM_SCREEN_HUD=%s: <edge>,<listed>,<full width>,<full height>[,<tallest>]; keeping the rest", hv);
             memcpy(dm_fps_state + 0x80, anc, sizeof anc);
+            // +0xa0..+0xac: what a game's code knows of a 1920x1080 layout space (Tears of the Kingdom's stubs): half its height, that below the middle, its height, and its height downwards
+            float sp[4] = {lh * 0.75f, lh * -0.75f, lh * 1.5f, lh * -1.5f}; memcpy(dm_fps_state + 0xa0, sp, sizeof sp);
             LOG("%s: screen shape: HUD moves out by %.0f (edge %.0f, listed widgets %.0f), panes %.0fx%.0f or larger stretched %.3f", g_fps_mod, anc[0], anc[2], anc[3], anc[4], anc[5], anc[1]);
             LOG("%s: screen shape %.3f: output %ux%u, layout 1280x%u (DM_SCREEN_ASPECT; only builds with screen-shape stubs follow it)", g_fps_mod, a, ow, oh, lh);
         }
