@@ -11,6 +11,11 @@
 //   step  <name> before <fs key> <file.metal> <kernel>   size <n> [fmt rgba16f|r16f|rg16f|r8|rg11b10f] in <input> ...
 //   draw  <name> before <fs key> <file.metal> <fragment> onto <texture watch>|target [mix mul] in <input> ...
 //
+// `after <fs key>` in place of `before`: right before the draw that follows the first one of these, whatever it is. For a pass every scene has, when what follows it differs from scene to
+// scene (Super Mario Odyssey's light). `target` is then what that pass drew to.
+//
+//   view  <width>                                     only draws to a colour target at least this wide count, for every line: a game that lights a small second view with the same shaders
+//
 // `target` needs no watch: it is the first colour target the game's draw at the step's place is about to draw to, as an input of a step or in `onto`.
 // A name can have several watch lines (the variants of one pass): the latest one seen in the frame counts. A step runs once a frame, right before the first draw of its `before` shader,
 // in the file's order. `size 2` is half the first texture input's width and height, rounded up. An input is a watch, an earlier step's name, or prev:<step>, its result of the frame before.
@@ -21,17 +26,17 @@
 //           With `mix mul` it becomes  target.rgb * colour.rgb : one channel can be shaded alone.
 //           It cannot sample the texture it draws onto, but [[color(0)]] is this pixel of it; a step before it can sample it.
 // With DM_NVN_STEPS_LIVE=1 the file and its shaders are read again when they change (a tuning aid).
-enum { NST_WATCH = 48, NST_STEP = 24, NST_IN = 12, NST_CB = 1024, NST_KEYS = 2048 };
+enum { NST_WATCH = 48, NST_STEP = 24, NST_IN = 12, NST_CB = 1024, NST_KEYS = 8192 };
 typedef struct { float out_size[4], in_size[4]; uint32_t frame, prev_ok, pad[2]; } nst_params;   // sizes: w, h, 1 / w, 1 / h (the first texture input's in in_size)
 @interface NstTex : NSObject { @public id<MTLTexture> t; } @end
 @implementation NstTex @end
 typedef struct { char name[24], (*key)[17]; int nkey, cb, reg; uint32_t off, len; uint64_t frame, seq; __strong id<MTLTexture> tex; tex_t t; uint8_t bytes[NST_CB]; } nst_watch;
 typedef struct { int kind; char name[24]; } nst_in;   // 0 watch, 1 step, 2 the step's result of the frame before, 3 the target of the game's draw
-typedef struct { char name[24], (*key)[17], onto[24], file[512], func[64]; int nkey, draw, mul, div, nin; MTLPixelFormat fmt; nst_in in[NST_IN];
+typedef struct { char name[24], (*key)[17], onto[24], file[512], func[64]; int nkey, after, draw, mul, div, nin; MTLPixelFormat fmt; nst_in in[NST_IN];
                  __strong id<MTLComputePipelineState> cps; __strong id<MTLFunction> ff; __strong NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *rps;
-                 __strong id<MTL4ArgumentTable> at; __strong id<MTLTexture> out[2]; int cur; uint64_t frame, before, tried; int bad, told; } nst_step;   // out[cur]: the result of `frame`, the other one that of `before`
+                 __strong id<MTL4ArgumentTable> at; __strong id<MTLTexture> out[2]; int cur; uint64_t frame, before, tried, due; int bad, told; } nst_step;   // out[cur]: the result of `frame`, the other one that of `before`
 static int g_nst_on = -1; static char g_nst_path[1024]; static uint64_t g_nst_gen = 1, g_nst_seq; static long g_nst_mtime; static int g_nst_live;
-static nst_watch *g_nst_w; static nst_step *g_nst_s; static int g_nst_nw, g_nst_ns; static id<MTLFunction> g_nst_vf; static id<MTLTexture> g_nst_zero;
+static nst_watch *g_nst_w; static nst_step *g_nst_s; static int g_nst_nw, g_nst_ns, g_nst_view; static id<MTLFunction> g_nst_vf; static id<MTLTexture> g_nst_zero;
 
 static int fmt_int_or_ds(MTLPixelFormat f);
 static long nst_file_time(const char *p) { struct stat st; return stat(p, &st) ? 0 : (long)st.st_mtimespec.tv_sec * 1000 + st.st_mtimespec.tv_nsec / 1000000; }
@@ -74,10 +79,11 @@ static const char *nst_line(char *line, const char *dir) {
         if (w->reg < 0 || w->reg >= (cb ? 16 : NTEX)) return "no such slot";
         g_nst_nw++; return NULL;
     }
-    int draw = !strcmp(a[0], "draw"); if (!draw && strcmp(a[0], "step")) return "a line is watch, step or draw";
+    if (!strcmp(a[0], "view")) { if (n != 2 || (g_nst_view = atoi(a[1])) < 1) return "expected view <width>"; return NULL; }
+    int draw = !strcmp(a[0], "draw"); if (!draw && strcmp(a[0], "step")) return "a line is watch, step, draw or view";
     if (g_nst_ns >= NST_STEP) return "too many steps";
-    if (n < 8 || strcmp(a[2], "before")) return "expected step|draw <name> before <key> <file> <function> ...";
-    nst_step *s = &g_nst_s[g_nst_ns]; s->draw = draw; s->div = 1; s->fmt = MTLPixelFormatRGBA16Float; strlcpy(s->name, a[1], sizeof s->name);
+    if (n < 8 || (strcmp(a[2], "before") && strcmp(a[2], "after"))) return "expected step|draw <name> before|after <key> <file> <function> ...";
+    nst_step *s = &g_nst_s[g_nst_ns]; s->draw = draw; s->after = !strcmp(a[2], "after"); s->div = 1; s->fmt = MTLPixelFormatRGBA16Float; strlcpy(s->name, a[1], sizeof s->name);
     const char *bad = nst_keys(a[3], &s->key, &s->nkey); if (bad) return bad;
     if (a[4][0] == '/') strlcpy(s->file, a[4], sizeof s->file); else snprintf(s->file, sizeof s->file, "%s/%s", dir, a[4]);
     strlcpy(s->func, a[5], sizeof s->func); int i = 6;
@@ -100,7 +106,7 @@ static void nst_free(void) {
     for (int i = 0; i < NST_STEP; i++) { nst_step *s = &g_nst_s[i]; s->cps = nil; s->ff = nil; s->rps = nil; s->at = nil; s->out[0] = s->out[1] = nil; }
     for (int i = 0; i < NST_WATCH; i++) { g_nst_w[i].tex = nil; free(g_nst_w[i].key); }   // also of the line that was wrong
     for (int i = 0; i < NST_STEP; i++) free(g_nst_s[i].key);
-    memset((void *)g_nst_w, 0, sizeof(nst_watch) * NST_WATCH); memset((void *)g_nst_s, 0, sizeof(nst_step) * NST_STEP); g_nst_nw = g_nst_ns = 0;
+    memset((void *)g_nst_w, 0, sizeof(nst_watch) * NST_WATCH); memset((void *)g_nst_s, 0, sizeof(nst_step) * NST_STEP); g_nst_nw = g_nst_ns = g_nst_view = 0;
 }
 static int nst_load(void) {
     nst_free(); g_nst_gen++;
@@ -130,11 +136,13 @@ static __attribute__((noinline, cold)) int nst_init(void) {
     g_nst_w = calloc(NST_WATCH, sizeof *g_nst_w); g_nst_s = calloc(NST_STEP, sizeof *g_nst_s);
     int ok = nst_load(); g_nst_mtime = nst_time(); return g_nst_on = ok || g_nst_live;
 }
-// What this fragment shader is to the file: bit i of the low half a watch line, 1 << 63 a step's place. Looked up once per shader
+// Whether the shader reads this uniform slot. A watch may list a whole program, and a variant without the block has whatever an earlier draw left in the slot (Super Mario Odyssey's haze on the Moon)
+static int nst_reads(__unsafe_unretained NvShader *fs, int reg) { for (int i = 0; i < fs->rf.nb; i++) if ((fs->rf.b[i].kind == NVN_RB_CBUF || fs->rf.b[i].kind == NVN_RB_UBOP) && fs->rf.b[i].reg == reg) return 1; return 0; }
+// What this fragment shader is to the file: bit i a watch line (NST_WATCH), 1 << 63 a step's place, 1 << 62 one a step runs after. Looked up once per shader
 static uint64_t nst_role(__unsafe_unretained NvShader *fs) {
     if (fs->nst_gen == g_nst_gen) return fs->nst_role;
-    uint64_t r = 0; for (int i = 0; i < g_nst_nw; i++) if (nst_has(g_nst_w[i].key, g_nst_w[i].nkey, fs->key)) r |= 1ull << i;
-    for (int i = 0; i < g_nst_ns; i++) if (nst_has(g_nst_s[i].key, g_nst_s[i].nkey, fs->key)) r |= 1ull << 63;
+    uint64_t r = 0; for (int i = 0; i < g_nst_nw; i++) if (nst_has(g_nst_w[i].key, g_nst_w[i].nkey, fs->key) && (!g_nst_w[i].cb || nst_reads(fs, g_nst_w[i].reg))) r |= 1ull << i;
+    for (int i = 0; i < g_nst_ns; i++) if (nst_has(g_nst_s[i].key, g_nst_s[i].nkey, fs->key)) r |= 1ull << (g_nst_s[i].after ? 62 : 63);
     fs->nst_gen = g_nst_gen; return fs->nst_role = r;
 }
 static void nst_take(nst_watch *w, uint64_t f) {   // the draw about to be made has it bound
@@ -187,8 +195,8 @@ static void nst_target(nst_watch *w) {   // the draw's first colour target, when
 }
 // Why a step has not run, once a step: a scene drawn another way is normal, a step that never runs is a mistake in the recipe
 static void nst_out(nst_step *s, const char *what, const char *name) { if (!s->told++) MLOG("added step %s left out of frame %llu: %s %s", s->name, (unsigned long long)atomic_load(&g_cur_frame), what, name); }
-static void nst_run(nst_step *s, uint64_t f) {
-    nst_watch rt = {0}; nst_target(&rt);
+static void nst_run(nst_step *s, uint64_t f, const nst_watch *at) {   // at: the target of the draw it runs after, NULL for the draw about to be made
+    nst_watch rt = {0}; if (at) { rt.t = at->t; rt.tex = at->tex; } else nst_target(&rt);
     __strong id<MTLTexture> tx[NST_IN]; const nst_watch *cb[NST_IN]; int nt = 0, nb = 0; uint32_t prev_ok = 1;
     for (int i = 0; i < s->nin; i++) {
         const nst_in *in = &s->in[i]; if (in->kind == 3) { if (!rt.tex) { nst_out(s, "no plain whole texture is the", "target"); return; } tx[nt++] = nst_flat(rt.tex, f); continue; }
@@ -235,14 +243,27 @@ static void nst_run(nst_step *s, uint64_t f) {
 static __attribute__((noinline)) void nst_draw(__unsafe_unretained NvShader *fs) {
     uint64_t f = atomic_load(&g_cur_frame);
     if (g_nst_live) { static uint64_t at; if (f >= at) { at = f + 30; long t = nst_time(); if (t != g_nst_mtime) { nst_load(); g_nst_mtime = nst_time(); } } }
-    uint64_t r = nst_role(fs); if (!r) return;
-    for (int i = 0; i < g_nst_nw; i++) if (r >> i & 1 && g_nst_w[i].frame != f) nst_take(&g_nst_w[i], f);   // its first draw of the frame
-    if (!(r >> 63)) return;
-    int any = 0;
-    for (int i = 0; i < g_nst_ns; i++) {
-        nst_step *s = &g_nst_s[i]; if (s->bad || s->tried == f || !nst_has(s->key, s->nkey, fs->key)) continue;
+    static nst_watch late; static int pend; int any = 0;   // late: the target of the draw before, which `after` steps wait behind
+    if (pend) {
+        pend = 0;
+        for (int i = 0; i < g_nst_ns; i++) {
+            nst_step *s = &g_nst_s[i]; if (!s->after || s->bad || s->due != f || s->tried == f) continue;
+            if (!any++) { rp_flush(); rp_end(); enc_close_blit(); }
+            nst_run(s, f, &late); s->tried = f;
+        }
+        late.tex = nil;
+    }
+    uint64_t r = nst_role(fs);
+    if (r && g_nst_view) { id<MTLTexture> m = R.rt.n > 0 && R.rt.color[0] ? tex_mtl_replay(R.rt.color[0]) : nil; if (!m || (int)m.width < g_nst_view) r = 0; }
+    for (int i = 0; r && i < g_nst_nw; i++) if (r >> i & 1 && g_nst_w[i].frame != f) nst_take(&g_nst_w[i], f);   // its first draw of the frame
+    for (int i = 0; r >> 63 && i < g_nst_ns; i++) {
+        nst_step *s = &g_nst_s[i]; if (s->after || s->bad || s->tried == f || !nst_has(s->key, s->nkey, fs->key)) continue;
         if (!any++) { rp_flush(); rp_end(); enc_close_blit(); }   // clears the game has asked for land first
-        nst_run(s, f); s->tried = f;
+        nst_run(s, f, NULL); s->tried = f;
+    }
+    for (int i = 0; r >> 62 & 1 && i < g_nst_ns; i++) {
+        nst_step *s = &g_nst_s[i]; if (!s->after || s->bad || s->tried == f || s->due == f || !nst_has(s->key, s->nkey, fs->key)) continue;
+        s->due = f; if (!pend++) { late.tex = nil; nst_target(&late); }
     }
     if (any) { args_dirty_all(); g_dss_dirty = 1; PSO_DIRTY(); }
 }
