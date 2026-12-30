@@ -4513,6 +4513,7 @@ static void done_advance(uint64_t v, int failed) {
     pthread_cond_broadcast(&g_done_cv);
     pthread_mutex_unlock(&g_done_mu);
 }
+static _Atomic uint64_t g_gpu_ns;   // GPU time of the completed command buffers, for a record every 60 frames
 static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence, int last) {
     uint64_t v = ++g_ev_val;
     uint32_t ts_from = q->ts_seg_start, ts_count = q->nts - ts_from;
@@ -4521,6 +4522,7 @@ static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence
     if (fence) atomic_store(&fence->val, v);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
         int failed = c.status == MTLCommandBufferStatusError || c.error != nil;
+        { static double till; double a = fmax(c.GPUStartTime, till), b = c.GPUEndTime; if (b > a) { atomic_fetch_add(&g_gpu_ns, (uint64_t)((b - a) * 1e9)); till = b; } }   // buffers may overlap: time is counted once (the handlers run one at a time, in order)
         if (c.error) { static int k; if (k++ < 20) LOG("[vk] [RED] command buffer error (submission %llu): %s", (unsigned long long)v, c.error.localizedDescription.UTF8String); }
         uint64_t at = c.GPUEndTime > 0 ? (uint64_t)(c.GPUEndTime * 1e9) : now_ns();
         const uint64_t *visibility = q->vis.contents;
@@ -4973,6 +4975,7 @@ static void frame_end(void) {
         VLOG("frame %llu: draws %llu (skipped %llu), dispatches %llu (skipped %llu), passes %llu, submits %llu, copies %llu (since the last record, %llu frames); pipelines so far %llu, buffer memory %.1f MB",
              (unsigned long long)f, (unsigned long long)(dr - pd), (unsigned long long)(sk - pq), (unsigned long long)(di - pdisp), (unsigned long long)(sd - psdisp),
              (unsigned long long)(pa - pp), (unsigned long long)(su - ps), (unsigned long long)(co - pc), (unsigned long long)(f <= 3 ? 1 : 300), (unsigned long long)g_n_pso, g_mem_bytes / 1048576.0);
+    if (f % 60 == 0) { static uint64_t t0; uint64_t t1 = now_ns(); double ms = atomic_exchange(&g_gpu_ns, 0) / 60e6; VLOG("frame %llu: %.1f fps, GPU time %.2f ms a frame", (unsigned long long)f, t0 ? 60e9 / (double)(t1 - t0) : 0, ms); t0 = t1; }
     if (f <= 3 || f % 300 == 0) { pd = dr; pp = pa; ps = su; pc = co; pdisp = di; pq = sk; psdisp = sd; }
     dm_guest_frame_tick();
 }

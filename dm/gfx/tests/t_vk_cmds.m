@@ -28,6 +28,7 @@ static id<MTLLibrary> lib;
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value { (void)event; self.encodedVal = value; }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block { self.handler = block; }
 - (void)commit { if (self.handler) self.handler((id<MTLCommandBuffer>)self); }
+- (CFTimeInterval)GPUStartTime { return 0; }
 - (CFTimeInterval)GPUEndTime { return 0; }
 @end
 
