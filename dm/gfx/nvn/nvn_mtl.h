@@ -150,6 +150,7 @@ int mtl_hdr_mode_allowed(int mode, int game_native, int screen_edr); // Off alwa
 int mtl_hdr_mode_next(int shown, int game_native, int screen_edr);  // the next allowed mode after shown (a cycling shortcut)
 int mtl_hdr_vi(uint16_t *peak);   // vi::QueryDisplayHdrStatus (hle_vi.c): 1 = HDR output with that peak in nits (DM_HDR=2 on a screen with EDR headroom), 0 = SDR
 int mtl_hdr_vi_answer(void);   // the last answer mtl_hdr_vi gave the game, taken on the game's thread when it queues a present (nvn_queue_present, mtl_present_ext)
+extern _Atomic long g_passdump_ask;   // how many frames' passes DM_CTL has asked for (dm_gfx_passdump_next), until the Vulkan layer takes it
 void mtl_present_wait(uint64_t ticket);   // as in nvn_obj.h: wait until that present has been handed to the GPU
 int mtl_present_texture_ready(uint64_t ticket, uint64_t copy);   // non-blocking readiness check (copy == 0 checks ticket only)
 int mtl_present_wait_timeout(uint64_t ticket, uint64_t timeout_ns);   // bounded ticket wait: 1 ready, 0 timed out

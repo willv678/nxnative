@@ -630,7 +630,7 @@ struct VkDescriptorSetLayout_T { _Atomic int refs; uint32_t n, total, ndyn; VkDe
 // used to point at this layer's view / sampler / buffer structs, and Super Mario Galaxy 2 crashed reading a freed view's texture from element 1 of its 8-texture array
 // when the ship took off after its first galaxy (GitHub issue 68). buf / off: the buffer's memory and its offset there plus the descriptor's; tex: an image view's
 // texture or a texel buffer's
-typedef struct { __strong id<MTLBuffer> buf; VkDeviceSize off; __strong id<MTLTexture> tex; __strong VkSamplerMetal *smp; } desc_t;
+typedef struct { __strong id<MTLBuffer> buf; VkDeviceSize off, len; __strong id<MTLTexture> tex; __strong VkSamplerMetal *smp; } desc_t;   // len: the bytes of buf the shader may read from off (0: not known)
 struct VkDescriptorPool_T { struct VkDescriptorSet_T *sets; };
 struct VkDescriptorSet_T { VkDescriptorSetLayout L; VkDescriptorPool pool; struct VkDescriptorSet_T *prev, *next; desc_t *d; uint64_t gen; };   // d: L->total descriptors (ARC objects: no flexible array)
 static _Atomic uint64_t g_set_gen;   // a new value at allocation and after every write/copy: cached argument buffers become stale
@@ -678,6 +678,7 @@ struct VkPipeline_T {
     int bias, dyn_bias, dyn_blend; float bias_c, bias_s, bias_cl; float blend[4]; uint32_t sref_f, sref_b;
     int db_ok, db_en, dyn_db, dbk; float db[2];   // depth bounds test (nvn_dbnd.h): format/rasterizer eligibility, pipeline enable, dynamic flag, and static resolved state
     char keys[64]; int told;   // its shaders' keys, for the report of draws skipped (told: reported)
+    char vkey[17], fkey[17]; int blend_on; uint64_t nst_gen, nst_role;   // vk_steps.inc: its vertex and fragment shaders' keys, whether colour 0 blends, and what it is to the file of added steps
     uint32_t nviewport, eds;
     MTLViewport vp0, *vp; VkRect2D sc0, *sc;   // static state, with heap storage only for multiple viewports
     abuf_t ab[ST_COUNT][2]; int nab[ST_COUNT];   // at most two argument buffers per stage
@@ -954,6 +955,9 @@ VK(vkGetImageSparseMemoryRequirements, void, VkDevice d, VkImage i, uint32_t *n,
 
 // ---------- Surface ----------
 static VkExtent2D surf_ext(void) {
+    // DM_VK_RES=<W>x<H>: the size a run asks for, for a game whose own targets are set to it (docs/env_switches.tsv)
+    const char *e = getenv("DM_VK_RES"); unsigned rw = 0, rh = 0;
+    if (e && sscanf(e, "%ux%u", &rw, &rh) == 2 && rw >= 640 && rh >= 360 && rw <= 7680 && rh <= 4320) return (VkExtent2D){rw, rh};
     // Match Switch 2 VI: 1080p handheld, the selected TV tier when docked.
     // A smaller Vulkan surface clips content drawn in the VI coordinates.
     int w, h;
@@ -1452,7 +1456,7 @@ static void desc_write(desc_t *e, const lbind *lb, VkDescriptorType t, const VkD
         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: e->tex = ii[i].imageView ? ii[i].imageView->tex : nil; break;
         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: e->tex = bv[i] ? bview_tex(bv[i]) : nil; break;
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
-            VkBuffer b = bi[i].buffer; e->buf = b && b->mem ? mem_buf(b->mem) : nil; e->off = b ? b->off + bi[i].offset : 0; break;   // bound before the descriptor is written
+            VkBuffer b = bi[i].buffer; e->buf = b && b->mem ? mem_buf(b->mem) : nil; e->off = b ? b->off + bi[i].offset : 0; e->len = !b ? 0 : bi[i].range != VK_WHOLE_SIZE ? bi[i].range : b->size > bi[i].offset ? b->size - bi[i].offset : 0; break;   // bound before the descriptor is written
         }
         default: RED1("descriptor type %d not implemented", t); break;
     }
@@ -1801,7 +1805,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s]; VkShaderModule m = st->module;
             if (st->stage == VK_SHADER_STAGE_VERTEX_BIT) {
-                vs_stage = st;
+                vs_stage = st; strlcpy(p->vkey, m->key, sizeof p->vkey);
                 const shinfo *si = shader_entry(m, st);
                 id<MTLFunction> fn = shader_function(m, si);
                 if (geom_vp) {
@@ -1812,7 +1816,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                 pd.vertexFunction = spec_fn(shader_lib(m, si), fn, st->pSpecializationInfo); p->vs = si;
             }
             else if (st->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
-                const shinfo *si = shader_entry(m, st);
+                const shinfo *si = shader_entry(m, st); strlcpy(p->fkey, m->key, sizeof p->fkey);
                 id<MTLFunction> fn = shader_function(m, si), variant = nil;
                 id<MTLLibrary> flib = shader_lib(m, si);
                 if (dual && m->rt) {
@@ -1975,6 +1979,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             if (cb && i < cb->attachmentCount) {
                 const VkPipelineColorBlendAttachmentState *b = &cb->pAttachments[cb->attachmentCount > 1 ? i : 0];
                 ca.writeMask = write_mask(b->colorWriteMask);
+                if (!i) p->blend_on = b->blendEnable != 0;
                 if (b->blendEnable && f && f->kind == K_COLOR) {
                     ca.blendingEnabled = YES;
                     ca.sourceRGBBlendFactor = blend_f(b->srcColorBlendFactor); ca.destinationRGBBlendFactor = blend_f(b->dstColorBlendFactor); ca.rgbBlendOperation = (MTLBlendOperation)b->colorBlendOp;
@@ -4117,15 +4122,16 @@ static void clear_replayed_pushes(replay_set *sets) {
     for (uint32_t i = 0; i < 8; i++)
         if (sets[i].s && !sets[i].s->pool) sets[i] = (replay_set){0};
 }
+#include "vk_steps.inc"   // DM_NVN_STEPS: a recipe's own full-screen passes inside the frame; DM_NVN_PASSDUMP
 static void replay_ops(rs_t *s, VkCommandBuffer cb) {
     const chdr *prev_cmd = s->cmd; const uint8_t *prev_end = s->cmd_end;
     s->cmd_end = cb->buf + cb->n;
     for (size_t o = 0; o < cb->n;) {
         const chdr *h = (const chdr *)(cb->buf + o); const void *c = h + 1; o += h->size; s->cmd = h;
         switch (h->op) {
-            case C_BRP: begin_rp(s, c); break;
-            case C_BREND: begin_rend(s, c); break;
-            case C_ERP: end_rp(s, 1); s->cut = 0; s->rpd = nil; break;
+            case C_BRP: begin_rp(s, c); vpd_pass(s); break;
+            case C_BREND: begin_rend(s, c); vpd_pass(s); break;
+            case C_ERP: vst_pass_end(s); end_rp(s, 1); s->cut = 0; s->rpd = nil; break;
             case C_PIPE: { const c_pipe *x = c; if (x->compute) s->cpipe = x->p; else s->pipe = x->p; break; }
             case C_SETS: {
                 const c_sets *x = c; uint32_t k = 0; replay_set *sets = x->compute ? s->cset : s->set;
@@ -4181,6 +4187,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             case C_DRAWIND: {
                 const c_drawind *x = c;
                 if (!x->count) break;
+                vst_draw(s, x->count, 1);
                 if (s->pipe && s->pipe->input_points) { RED1("indirect tessellation draw not implemented"); break; }
                 if (s->pipe && s->pipe->geom) { RED1("indirect geometry draw not implemented"); break; }
                 if (!pre_draw(s)) break;
@@ -4295,7 +4302,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 s->have_sc |= ((1u << x->n) - 1) << x->first; s->sc_dirty = 1; break;
             }
             case C_DRAWI: {
-                const c_drawi *x = c;
+                const c_drawi *x = c; vst_draw(s, x->count, x->inst);
                 if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, x->voff, x->first_inst, 1); break; }
                 if (s->pipe && s->pipe->geom) { geom_draw(s, x->count, x->inst, x->first, x->voff, x->first_inst, 1); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
@@ -4336,7 +4343,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 break;
             }
             case C_DRAW: {
-                const c_draw *x = c;
+                const c_draw *x = c; vst_draw(s, x->count, x->inst);
                 if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
                 if (s->pipe && s->pipe->geom) { geom_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
@@ -4675,7 +4682,7 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
             for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
                 for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
             if (sq->cap) {
-                sq->cap += nsplit;
+                sq->cap += nsplit + vst_splits();
                 sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);
             }
             if (nts && g_ts_ok) {
@@ -4946,7 +4953,7 @@ VKB(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR sc, uint64_t tim
 static uint64_t g_frames;
 static void frame_end(void) {
     static uint64_t pd, pp, ps, pc, pdisp, pq, psdisp;
-    uint64_t f = ++g_frames, dr = g_n_draw, pa = g_n_pass, su = g_n_submit, co = g_n_copy, di = g_n_disp, sk = g_n_skip, sd = g_n_skip_disp;
+    uint64_t f = ++g_frames; vpd_frame(); uint64_t dr = g_n_draw, pa = g_n_pass, su = g_n_submit, co = g_n_copy, di = g_n_disp, sk = g_n_skip, sd = g_n_skip_disp;
     if (f <= 3 || f % 300 == 0)
         VLOG("frame %llu: draws %llu (skipped %llu), dispatches %llu (skipped %llu), passes %llu, submits %llu, copies %llu (since the last record, %llu frames); pipelines so far %llu, buffer memory %.1f MB",
              (unsigned long long)f, (unsigned long long)(dr - pd), (unsigned long long)(sk - pq), (unsigned long long)(di - pdisp), (unsigned long long)(sd - psdisp),

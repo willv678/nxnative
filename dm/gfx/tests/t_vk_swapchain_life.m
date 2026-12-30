@@ -42,6 +42,16 @@ static void test_surface_extent(void) {
                   docked ? "docked" : "handheld", caps.maxImageExtent.width, caps.maxImageExtent.height);
         }
     }
+    // DM_VK_RES asks for a size of its own, and one out of range is not taken
+    const struct { const char *res; uint32_t w, h; } asked[] = {{"3840x2160", 3840, 2160}, {"7680x4320", 7680, 4320}, {"9000x9000", 0, 0}, {"4k", 0, 0}};
+    for (size_t i = 0; i < sizeof asked / sizeof *asked; i++) {
+        VkSurfaceCapabilitiesKHR was, caps;
+        h_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(NULL, NULL, &was);
+        setenv("DM_VK_RES", asked[i].res, 1); h_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(NULL, NULL, &caps); unsetenv("DM_VK_RES");
+        uint32_t w = asked[i].w ? asked[i].w : was.currentExtent.width, h = asked[i].h ? asked[i].h : was.currentExtent.height;
+        CHECK(caps.currentExtent.width == w && caps.currentExtent.height == h && caps.maxImageExtent.width >= w && caps.maxImageExtent.height >= h,
+              "DM_VK_RES=%s: %ux%u, expected %ux%u", asked[i].res, caps.currentExtent.width, caps.currentExtent.height, w, h);
+    }
     const uint32_t tiers[][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
     for (unsigned i = 0; i < sizeof tiers / sizeof *tiers; i++) {
         g_test_ounce = 1; g_test_opmode = 1; g_test_tv_w = tiers[i][0]; g_test_tv_h = tiers[i][1];
