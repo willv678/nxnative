@@ -45,7 +45,7 @@ $(OBJ_DIR)/t/t_host_stubs.c.o: t_host_stubs.c $(GFX_H)
 $(OBJ_DIR)/t/%.o: % $(MTL_T_DEP)
 	@mkdir -p $(dir $@)
 	$(CLANG) $(CFLAGS) -fobjc-arc -c $< -o $@
-$(OBJ_DIR)/vk/t/%.o: % ../vk/hle_vk.m $(wildcard ../vk/*.inc) $(MTL_T_DEP)
+$(OBJ_DIR)/vk/t/%.o: % ../vk/hle_vk.m $(wildcard ../vk/*.inc ../vk/*.h) $(MTL_T_DEP)
 	@mkdir -p $(dir $@)
 	$(CLANG) $(CFLAGS) -I../../third_party/vulkan-headers/include -fobjc-arc -c $< -o $@
 TSAN_OBJ_FLAGS = $(CFLAGS) -fobjc-arc -fsanitize=thread
@@ -1197,6 +1197,11 @@ check_t_vk_argbuf: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 t_vk_steps: $(OBJ_DIR)/vk/t/t_vk_steps.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_vk_steps: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1 MTL_DEBUG_LAYER_VALIDATE_STORE_ACTIONS=1
+# Sun shadows for Hagi's GameCube games (DM_VK_LIGHT), alone and with added steps: ../vk/vk_light.h
+$(OBJ_DIR)/vk/t/t_vk_light.m.o: t_vk_steps.m
+t_vk_light: $(OBJ_DIR)/vk/t/t_vk_light.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_vk_light: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1 MTL_DEBUG_LAYER_VALIDATE_STORE_ACTIONS=1
 t_vk_renderdragon: $(OBJ_DIR)/vk/t/t_vk_renderdragon.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_vk_renderdragon: RUN_ENV = MTL_DEBUG_LAYER=1

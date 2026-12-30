@@ -570,7 +570,7 @@ static id<MTLFunction> rt_dual_function(vk_rt_mod *rt, const shinfo *s, id<MTLLi
     return [dlib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", s->entry[0] ? s->metal : rt->key]];
 }
 
-struct VkShaderModule_T { const shinfo *si; vk_rt_mod *rt; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d; };   // fn_d: the dual-source variant vk_<key>_d, looked up on first use
+struct VkShaderModule_T { const shinfo *si; vk_rt_mod *rt; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d, cuts; };   // cuts: a fragment shader that decides which pixels exist (vk_light.h); fn_d: the dual-source variant vk_<key>_d, looked up on first use
 static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageCreateInfo *stage) {
     const shinfo *s = m->si;
     if (!s || !s->entry[0]) return s;   // single-entry libraries, and in-memory test shaders
@@ -679,6 +679,7 @@ struct VkPipeline_T {
     int db_ok, db_en, dyn_db, dbk; float db[2];   // depth bounds test (nvn_dbnd.h): format/rasterizer eligibility, pipeline enable, dynamic flag, and static resolved state
     char keys[64]; int told;   // its shaders' keys, for the report of draws skipped (told: reported)
     char vkey[17], fkey[17]; int blend_on; uint64_t nst_gen, nst_role;   // vk_steps.inc: its vertex and fragment shaders' keys, whether colour 0 blends, and what it is to the file of added steps
+    __strong MTLRenderPipelineDescriptor *pd; __strong id<MTLRenderPipelineState> pso_sh; int sh_bad, cuts; uint8_t blend_src, blend_dst;   // vk_light.h: its description, the depth-only variant made from it, its fragment shader's `cuts`, colour 0's blending
     uint32_t nviewport, eds;
     MTLViewport vp0, *vp; VkRect2D sc0, *sc;   // static state, with heap storage only for multiple viewports
     abuf_t ab[ST_COUNT][2]; int nab[ST_COUNT];   // at most two argument buffers per stage
@@ -1587,6 +1588,10 @@ VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *
     VkShaderModule m = zalloc(sizeof *m);
     for (int i = 0; i < 8; i++) snprintf(m->key + 2 * i, 3, "%02x", h[i]);
     int capturing = sh_capture(m->key, ci->pCode, ci->codeSize);
+    for (size_t i = 5, n = ci->codeSize / 4; i < n && ci->pCode[i] >> 16; i += ci->pCode[i] >> 16) {   // OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation, or OpExecutionMode DepthReplacing
+        uint32_t w = ci->pCode[i], op = w & 0xFFFF;
+        if (op == 252 || op == 4416 || op == 5380 || (op == 16 && w >> 16 > 2 && i + 2 < n && ci->pCode[i + 2] == 12)) { m->cuts = 1; break; }
+    }
     m->si = sh_find(m->key);
     @autoreleasepool {
         if (m->si && !m->si->entry[0] && !m->si->geom_vp && (!m->si->tess_domain || m->si->tess_points) && g_lib) {
@@ -1783,6 +1788,7 @@ static int tess_build(VkPipeline p, MTLRenderPipelineDescriptor *pd, MTLVertexDe
     p->input_points = points;
     return ab_init(p, ST_TESS_VERT, vertex, p->vs) && ab_init(p, ST_TESS_CTRL, control, p->tc) && ab_init(p, ST_TESS_EVAL, eval, p->te);
 }
+static int light_on(void);
 static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
     VkPipeline p = zalloc(sizeof *p);
     pipe_layout_hold(p, ci->layout);
@@ -1816,7 +1822,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                 pd.vertexFunction = spec_fn(shader_lib(m, si), fn, st->pSpecializationInfo); p->vs = si;
             }
             else if (st->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
-                const shinfo *si = shader_entry(m, st); strlcpy(p->fkey, m->key, sizeof p->fkey);
+                const shinfo *si = shader_entry(m, st); strlcpy(p->fkey, m->key, sizeof p->fkey); p->cuts = m->cuts;
                 id<MTLFunction> fn = shader_function(m, si), variant = nil;
                 id<MTLLibrary> flib = shader_lib(m, si);
                 if (dual && m->rt) {
@@ -1979,7 +1985,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             if (cb && i < cb->attachmentCount) {
                 const VkPipelineColorBlendAttachmentState *b = &cb->pAttachments[cb->attachmentCount > 1 ? i : 0];
                 ca.writeMask = write_mask(b->colorWriteMask);
-                if (!i) p->blend_on = b->blendEnable != 0;
+                if (!i) { p->blend_on = b->blendEnable != 0; p->blend_src = (uint8_t)b->srcColorBlendFactor; p->blend_dst = (uint8_t)b->dstColorBlendFactor; }
                 if (b->blendEnable && f && f->kind == K_COLOR) {
                     ca.blendingEnabled = YES;
                     ca.sourceRGBBlendFactor = blend_f(b->srcColorBlendFactor); ca.destinationRGBBlendFactor = blend_f(b->dstColorBlendFactor); ca.rgbBlendOperation = (MTLBlendOperation)b->colorBlendOp;
@@ -2040,6 +2046,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             p->pso = [g_dev newRenderPipelineStateWithMeshDescriptor:mpd options:MTLPipelineOptionNone reflection:NULL error:&err];
         } else {
             p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            if (light_on()) p->pd = pd;
         }
         if (!p->pso) { static int n; if (n++ < 20) LOG("[vk] [RED] cannot build the pipeline (%s): %s", keys, err.localizedDescription.UTF8String); }
         else if ((geom && (!ab_init(p, ST_TESS_VERT, geom_vtx_fn, p->vs) || !ab_init(p, ST_GEOM, geom_mesh_fn, p->gs))) ||
@@ -2095,7 +2102,7 @@ VKB(vkCreateComputePipelines, VkResult, VkDevice d, VkPipelineCache c, uint32_t 
 VKB(vkDestroyPipeline, void, VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) {
     (void)d; (void)a;
     if (!p) return;
-    p->pso = nil; p->dss = nil; p->cpso = nil; p->dss_dyn = nil; ab_free(p);
+    p->pso = nil; p->pd = nil; p->pso_sh = nil; p->dss = nil; p->cpso = nil; p->dss_dyn = nil; ab_free(p);
     p->tess_control = nil;
     for (int i = 0; i < 3; i++) p->tess_vertex[i] = nil;
     for (uint32_t i = 0; i < p->nset; i++) dsl_put(p->set[i]);
@@ -2565,6 +2572,7 @@ typedef struct {
     VkViewport vp[MAX_VIEWPORTS]; VkRect2D sc[MAX_VIEWPORTS]; uint32_t have_vp, have_sc, vp_n, sc_n; int vp_dirty, sc_dirty;
     uint8_t pc[ST_COUNT][256];   // push writes can address the same bytes independently by shader stage
     subq_t *sq;
+    VkCommandBuffer top;   // the command buffer submitted; replay_ops may be in a secondary one of it
     // The current render pass: its descriptor (attachments created with deferred store actions) and the store actions it ends with; cut = its encoder was ended
     // for a copy or dispatch in the middle of the pass and is resumed (loading the attachments) at the next draw
     MTLRenderPassDescriptor *rpd; const fmt_t *rt_color[8]; MTLStoreAction st_col[8], st_d, st_s; int cut;
@@ -4122,36 +4130,41 @@ static void clear_replayed_pushes(replay_set *sets) {
     for (uint32_t i = 0; i < 8; i++)
         if (sets[i].s && !sets[i].s->pool) sets[i] = (replay_set){0};
 }
+static void bind_sets(replay_set *sets, const c_sets *x) {   // vkCmdBindDescriptorSets and pushed descriptors
+    uint32_t k = 0;
+    int push = x->s[0] && !x->s[0]->pool;
+    for (uint32_t i = 0; i < x->first; i++) {
+        VkDescriptorSet old = sets[i].s;
+        if (sets[i].compat != x->compat[i] && (!old || push || !old->pool)) {
+            sets[i].s = NULL; sets[i].compat = x->compat[i];
+        }
+    }
+    for (uint32_t i = 0; i < x->n && x->first + i < 8; i++) {
+        uint32_t si = x->first + i;
+        if (sets[si].compat && sets[si].compat != x->compat[si])
+            for (uint32_t j = si + 1; j < 8; j++) {
+                VkDescriptorSet old = sets[j].s;
+                if (!old || push || !old->pool) { sets[j].s = NULL; sets[j].compat = x->compat[j]; }
+            }
+        VkDescriptorSet ds = x->s[i]; sets[si].s = ds; sets[si].compat = x->compat[si];
+        for (uint32_t j = 0; ds && j < ds->L->ndyn; j++, k++) if (j < 16) sets[si].dyn[j] = k < x->ndyn ? x->dyn[k] : 0;
+    }
+}
 #include "vk_steps.inc"   // DM_NVN_STEPS: a recipe's own full-screen passes inside the frame; DM_NVN_PASSDUMP
+#include "vk_light.h"   // DM_VK_LIGHT: sun shadows for Hagi's GameCube games
 static void replay_ops(rs_t *s, VkCommandBuffer cb) {
     const chdr *prev_cmd = s->cmd; const uint8_t *prev_end = s->cmd_end;
     s->cmd_end = cb->buf + cb->n;
     for (size_t o = 0; o < cb->n;) {
         const chdr *h = (const chdr *)(cb->buf + o); const void *c = h + 1; o += h->size; s->cmd = h;
         switch (h->op) {
-            case C_BRP: begin_rp(s, c); vpd_pass(s); break;
-            case C_BREND: begin_rend(s, c); vpd_pass(s); break;
-            case C_ERP: vst_pass_end(s); end_rp(s, 1); s->cut = 0; s->rpd = nil; break;
+            case C_BRP: light_pass(s, ((const c_brp *)c)->rp->depth >= 0); begin_rp(s, c); vpd_pass(s); break;
+            case C_BREND: light_pass(s, ((const c_brend *)c)->has_depth); begin_rend(s, c); vpd_pass(s); break;
+            case C_ERP: vst_pass_end(s); light_pass_end(s); end_rp(s, 1); s->cut = 0; s->rpd = nil; break;
             case C_PIPE: { const c_pipe *x = c; if (x->compute) s->cpipe = x->p; else s->pipe = x->p; break; }
             case C_SETS: {
-                const c_sets *x = c; uint32_t k = 0; replay_set *sets = x->compute ? s->cset : s->set;
-                int push = x->s[0] && !x->s[0]->pool;
-                for (uint32_t i = 0; i < x->first; i++) {
-                    VkDescriptorSet old = sets[i].s;
-                    if (sets[i].compat != x->compat[i] && (!old || push || !old->pool)) {
-                        sets[i].s = NULL; sets[i].compat = x->compat[i];
-                    }
-                }
-                for (uint32_t i = 0; i < x->n && x->first + i < 8; i++) {
-                    uint32_t si = x->first + i;
-                    if (sets[si].compat && sets[si].compat != x->compat[si])
-                        for (uint32_t j = si + 1; j < 8; j++) {
-                            VkDescriptorSet old = sets[j].s;
-                            if (!old || push || !old->pool) { sets[j].s = NULL; sets[j].compat = x->compat[j]; }
-                        }
-                    VkDescriptorSet ds = x->s[i]; sets[si].s = ds; sets[si].compat = x->compat[si];
-                    for (uint32_t j = 0; ds && j < ds->L->ndyn; j++, k++) if (j < 16) sets[si].dyn[j] = k < x->ndyn ? x->dyn[k] : 0;
-                }
+                const c_sets *x = c; replay_set *sets = x->compute ? s->cset : s->set;
+                bind_sets(sets, x);
                 if (!x->compute) s->res_dirty = ~0u;
                 break;
             }
@@ -4303,6 +4316,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_DRAWI: {
                 const c_drawi *x = c; vst_draw(s, x->count, x->inst);
+                if (light_draw(s)) break;
                 if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, x->voff, x->first_inst, 1); break; }
                 if (s->pipe && s->pipe->geom) { geom_draw(s, x->count, x->inst, x->first, x->voff, x->first_inst, 1); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
@@ -4344,6 +4358,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_DRAW: {
                 const c_draw *x = c; vst_draw(s, x->count, x->inst);
+                if (light_draw(s)) break;
                 if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
                 if (s->pipe && s->pipe->geom) { geom_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
@@ -4472,9 +4487,9 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
     s->cmd = prev_cmd; s->cmd_end = prev_end;
 }
 static void replay(rs_t *s, VkCommandBuffer cb) {
-    replay_ops(s, cb);
+    s->top = cb; replay_ops(s, cb);
     if (s->re || s->cut) { RED1("render pass not ended when the command buffer ended"); end_rp(s, 1); s->cut = 0; }
-    end_blit(s); end_comp(s);
+    end_blit(s); end_comp(s); light_submit_end(s, cb);
     free(s->fj); s->fj = NULL; s->nfj = s->fjcap = 0; s->fan_out = nil;
 }
 // Per command buffer, before it is replayed: occlusion queries begun, encoders a query may span (a pass, or what splits a pass's encoder), and timestamp markers, secondary buffers included
@@ -4498,6 +4513,7 @@ static void done_advance(uint64_t v, int failed) {
     pthread_cond_broadcast(&g_done_cv);
     pthread_mutex_unlock(&g_done_mu);
 }
+static _Atomic uint64_t g_gpu_ns;   // GPU time of the completed command buffers, for a record every 60 frames
 static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence, int last) {
     uint64_t v = ++g_ev_val;
     uint32_t ts_from = q->ts_seg_start, ts_count = q->nts - ts_from;
@@ -4506,6 +4522,7 @@ static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence
     if (fence) atomic_store(&fence->val, v);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
         int failed = c.status == MTLCommandBufferStatusError || c.error != nil;
+        { static double till; double a = fmax(c.GPUStartTime, till), b = c.GPUEndTime; if (b > a) { atomic_fetch_add(&g_gpu_ns, (uint64_t)((b - a) * 1e9)); till = b; } }   // buffers may overlap: time is counted once (the handlers run one at a time, in order)
         if (c.error) { static int k; if (k++ < 20) LOG("[vk] [RED] command buffer error (submission %llu): %s", (unsigned long long)v, c.error.localizedDescription.UTF8String); }
         uint64_t at = c.GPUEndTime > 0 ? (uint64_t)(c.GPUEndTime * 1e9) : now_ns();
         const uint64_t *visibility = q->vis.contents;
@@ -4958,6 +4975,7 @@ static void frame_end(void) {
         VLOG("frame %llu: draws %llu (skipped %llu), dispatches %llu (skipped %llu), passes %llu, submits %llu, copies %llu (since the last record, %llu frames); pipelines so far %llu, buffer memory %.1f MB",
              (unsigned long long)f, (unsigned long long)(dr - pd), (unsigned long long)(sk - pq), (unsigned long long)(di - pdisp), (unsigned long long)(sd - psdisp),
              (unsigned long long)(pa - pp), (unsigned long long)(su - ps), (unsigned long long)(co - pc), (unsigned long long)(f <= 3 ? 1 : 300), (unsigned long long)g_n_pso, g_mem_bytes / 1048576.0);
+    if (f % 60 == 0) { static uint64_t t0; uint64_t t1 = now_ns(); double ms = atomic_exchange(&g_gpu_ns, 0) / 60e6; VLOG("frame %llu: %.1f fps, GPU time %.2f ms a frame", (unsigned long long)f, t0 ? 60e9 / (double)(t1 - t0) : 0, ms); t0 = t1; }
     if (f <= 3 || f % 300 == 0) { pd = dr; pp = pa; ps = su; pc = co; pdisp = di; pq = sk; psdisp = sd; }
     dm_guest_frame_tick();
 }

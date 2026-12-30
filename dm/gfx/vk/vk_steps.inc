@@ -9,17 +9,22 @@
 //              steps like one whose picture fills its buffer. Depth is then also counted from the viewport's own depth range (minDepth 1, maxDepth 0 turns it round), so 0 to 1 is what the projection
 //              matrix gave. A step reads a copy; a draw goes onto the game's texture, only inside that part, which has to start at the top left corner.
 //
+//   light      watch <name> light map     the shadow map DM_VK_LIGHT (vk_light.h) draws from the sun: a depth2d_array of two layers, the near one finer
+//              watch <name> light block   256 bytes: a position's place in each layer, the sun's direction, the camera (vk_light.h, light_block)
+//              Both are there from where the light goes into the picture, in a frame that has one. Without DM_VK_LIGHT, or in a menu, they are not seen, and a step that reads them is left out.
+//
 // `after` runs before the next draw or where the render pass of its draw ends, whichever comes first: what a copy or a resolve takes from the target then has the step in it.
 // The game's render pass is ended for a place's steps and goes on with its attachments loaded (end_rp, resume_rp), dynamic rendering alike. A target of several samples is drawn to in all of them;
 // a step reads it, and a depth buffer of several samples, resolved (depth: sample 0). Images have no layouts here and Metal orders the passes by the textures they use, so no barrier is needed.
 // Blocks are read by the CPU at submit: a block the GPU writes in the same submission (vkCmdUpdateBuffer, vkCmdCopyBuffer) is seen as it was before.
-typedef struct { char crop[24]; VkRect2D view; float zn, zf; } nst_more;   // the watched draw's viewport, in its target's pixels, and its depth range
+typedef struct { char crop[24]; VkRect2D view; float zn, zf; int light; } nst_more;   // the watched draw's viewport, in its target's pixels, and its depth range; light: 1 the light's map, 2 its block
 #define NST_TABLE id
 #define NST_DRAWN VkPipeline
 #define NST_LOG(...) LOG("[vk] " __VA_ARGS__)
 #define NST_RED(k, ...) RED1(__VA_ARGS__)
 #define NST_NOTE(fmt, ...) VPD("N %llu " fmt, (unsigned long long)g_n_pass, __VA_ARGS__)
 #define NST_CROP g_vst_crop
+#define NST_LIGHT 256               // bytes of vk_light.h's light_block
 static char g_vst_crop[24];        // the part of `target`
 static rs_t *g_vst;                // the replay whose draw is looked at (under g_qmu)
 static uint64_t g_frames;
