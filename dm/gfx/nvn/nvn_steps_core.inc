@@ -42,6 +42,7 @@
 // What the including file has defined before this one:
 //   nst_more                     type: what a watch keeps besides its texture      NST_TABLE, NST_DRAWN   types: a step's argument table; what a draw is known by (it has nst_gen and nst_role)
 //   NST_LOG, NST_RED, NST_NOTE   a line in the log; a [RED] one, once per key; a line of the pass dump
+//   NST_LIGHT                    only where the host adds a light of its own to the picture (../vk/vk_light.h): the bytes of its block. It comes with nst_light
 //   nst_frame, nst_home, nst_slot, nst_key_of, nst_reads, nst_width                nst_lib, nst_cps, nst_pso, nst_table, nst_table_drop, nst_drop, nst_drop_tex, nst_made
 // and after it, declared here: nst_take, nst_target, nst_forget, nst_input_tex, nst_onto, nst_encode, nst_close, nst_cut
 #include <sys/stat.h>
@@ -66,6 +67,9 @@ static void nst_forget(nst_watch *w);                                // let go o
 static id<MTLTexture> nst_input_tex(nst_watch *w, uint64_t f, int target);   // as a step reads it; nil: it cannot be read (said why)
 static id<MTLTexture> nst_onto(nst_step *s, nst_watch *w, uint64_t f, MTLSize *size);   // as a step draws onto it, and how much of it; nil: it cannot be drawn to
 static int nst_encode(nst_step *s, nst_job *j, id<MTLTexture> d, const nst_watch *onto, id<MTLRenderPipelineState> rps);   // d: the target of a draw (rps), or a kernel's output
+#ifdef NST_LIGHT
+static void nst_light(const nst_step *s, uint64_t f, const nst_watch *at);   // before a step runs: whether the host's own light has to come first
+#endif
 static void nst_close(void);                                         // ends what the steps have open
 static void nst_cut(void);                                           // ends the game's render pass, before the first step of a place
 
@@ -117,6 +121,12 @@ static const char *nst_line(char *line, const char *dir) {
         if (g_nst_nw >= NST_WATCH) return "too many watches"; nst_watch *w = &g_nst_w[g_nst_nw];
 #ifdef NST_CROP
         if (n > 5 && !strcmp(a[n - 2], "crop")) { strlcpy(w->t.crop, a[n - 1], sizeof w->t.crop); n -= 2; }
+#endif
+#ifdef NST_LIGHT
+        if (n == 4 && !strcmp(a[2], "light")) {
+            int map = !strcmp(a[3], "map"); if ((!map && strcmp(a[3], "block")) || w->t.crop[0]) return "expected watch <name> light map|block";
+            strlcpy(w->name, a[1], sizeof w->name); w->t.light = map ? 1 : 2; w->cb = !map; w->len = map ? 0 : NST_LIGHT; g_nst_nw++; return NULL;
+        }
 #endif
         int vs = n == 7 && !strcmp(a[2], "cbv"), cb = vs || (n == 7 && !strcmp(a[2], "cb")), ds = n == 4 && !strcmp(a[2], "depth");
         if (!cb && !ds && !(n == 5 && !strcmp(a[2], "tex"))) return "expected watch <name> tex <key> <reg>, watch <name> depth <key>, or watch <name> cb|cbv <key> <reg> <offset> <bytes>";
@@ -252,6 +262,9 @@ static id<MTLRenderPipelineState> nst_rps(nst_step *s, MTLPixelFormat pf, NSUInt
 // Why a step has not run, once a step: a scene drawn another way is normal, a step that never runs is a mistake in the recipe
 static void nst_out(nst_step *s, const char *what, const char *name) { if (!s->told++) NST_LOG("added step %s left out of frame %llu: %s %s", s->name, (unsigned long long)nst_frame(), what, name); }
 static void nst_run(nst_step *s, uint64_t f, const nst_watch *at) {   // at: the target of the draw it runs after, NULL for the draw about to be made
+#ifdef NST_LIGHT
+    nst_light(s, f, at);
+#endif
     nst_watch rt = {0}; if (at) { rt.t = at->t; rt.tex = at->tex; } else nst_target(&rt);
     nst_job j = {0}; uint32_t prev_ok = 1;
     for (int i = 0; i < s->nin; i++) {

@@ -14,7 +14,10 @@ int dm_opmode(void) { return 1; }
 static int checks, fails;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
-enum { N = 8 };   // every image is N x N
+#ifndef T_SIZE
+#define T_SIZE 8
+#endif
+enum { N = T_SIZE };   // every image is N x N. t_vk_light.m includes this file for what is above main, with larger ones
 static VkDevice dev; static VkCommandPool pool; static VkDeviceMemory mem; static VkDeviceSize mem_top;
 static VkBuffer new_buf(VkDeviceSize size) {
     VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
@@ -64,15 +67,15 @@ static const char *const body[NSH] = {
     "fragment float4 vk_%s(float4 p [[position]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(p.xy)); }\n",
     "fragment float4 vk_%s(float4 p [[position]]) { if (p.x > -1.0) discard_fragment(); return float4(1.0); }\n",
     "fragment float4 vk_%s(float4 p [[position]]) { return float4(0.25); }\n"};
-static void make_shaders(void) {
-    static shres world_vs[] = {{'p', 0, 9, 1, 0, 0}}, world_fs[] = {{'u', 0, 1, 1, 1, 0}, {'c', 1, 0, 1, 0, 0}}, post_fs[] = {{'c', 1, 0, 1, 0, 0}};
+static void make_shaders(const char *const *body, shres *world_vs, int nvs) {
+    static shres world_fs[] = {{'u', 0, 1, 1, 1, 0}, {'c', 1, 0, 1, 0, 0}}, post_fs[] = {{'c', 1, 0, 1, 0, 0}};
     static shinfo table[NSH]; uint32_t code[NSH][6]; char src[8192]; size_t n = (size_t)snprintf(src, sizeof src, "#include <metal_stdlib>\nusing namespace metal;\n");
     for (int i = 0; i < NSH; i++) {
         memcpy(code[i], (uint32_t[]){0x07230203, 0x10000, 0, 1, 0, (uint32_t)i}, sizeof code[i]); uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(code[i], sizeof code[i], h);
         for (int k = 0; k < 8; k++) snprintf(key[i] + 2 * k, 3, "%02x", h[k]);
         n += (size_t)snprintf(src + n, sizeof src - n, body[i], key[i]);
         shinfo *s = &table[i]; strcpy(s->key, key[i]); s->frag = i != VS_WORLD && i != VS_FULL;
-        s->res = i == VS_WORLD ? world_vs : i == FS_WORLD ? world_fs : post_fs; s->nres = i == VS_WORLD ? 1 : i == FS_WORLD ? 2 : i == FS_POST ? 1 : 0;
+        s->res = i == VS_WORLD ? world_vs : i == FS_WORLD ? world_fs : post_fs; s->nres = i == VS_WORLD ? nvs : i == FS_WORLD ? 2 : i == FS_POST ? 1 : 0;
     }
     NSError *e = nil; g_lib = [g_dev newLibraryWithSource:@(src) options:nil error:&e]; if (!g_lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); abort(); }
     qsort(table, NSH, sizeof *table, sh_cmp); g_sh = table; g_nsh = NSH;
@@ -81,6 +84,7 @@ static void make_shaders(void) {
         CHECK(mod[i] && !strcmp(mod[i]->key, key[i]) && mod[i]->fn, "module %d is found by the hash of its SPIR-V", i);
     }
 }
+static shres push_vs[] = {{'p', 0, 9, 1, 0, 0}};
 static VkDescriptorSetLayout set0, set1; static VkPipelineLayout layout; static VkDescriptorPool dpool;
 static void make_layouts(void) {
     VkDescriptorSetLayoutBinding b0 = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}, b1 = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
@@ -100,10 +104,10 @@ static VkDescriptorSet tex_set(VkImageView v) {
 }
 #define RGBA VK_FORMAT_R8G8B8A8_UNORM
 #define DEPTH VK_FORMAT_D32_SFLOAT
-// A pass: colour (cleared to black or loaded), depth when `ds` (cleared to `far`, not kept by the game), resolved when `samples` > 1
+// A pass: colour (cleared to black, or loaded: 1), depth when `ds` (the same; kept by the game only with 2), resolved when `samples` > 1
 static VkRenderPass make_pass(int ds, int samples, int load) {
-    VkAttachmentDescription a[3] = {{.format = RGBA, .samples = (VkSampleCountFlagBits)samples, .loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = samples > 1 ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE},
-        {.format = DEPTH, .samples = (VkSampleCountFlagBits)samples, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE}, {.format = RGBA, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE}};
+    VkAttachmentDescription a[3] = {{.format = RGBA, .samples = (VkSampleCountFlagBits)samples, .loadOp = load & 1 ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = samples > 1 ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE},
+        {.format = DEPTH, .samples = (VkSampleCountFlagBits)samples, .loadOp = load & 1 ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = load & 2 ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE}, {.format = RGBA, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE}};
     VkAttachmentReference c = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, d = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}, r = {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &c, .pDepthStencilAttachment = ds ? &d : NULL, .pResolveAttachments = samples > 1 ? &r : NULL};
     VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = samples > 1 ? 3 : ds ? 2 : 1, .pAttachments = a, .subpassCount = 1, .pSubpasses = &sp}; VkRenderPass p; h_vkCreateRenderPass(dev, &ci, NULL, &p); return p;
@@ -194,7 +198,7 @@ int main(void) { @autoreleasepool {
     VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; h_vkCreateCommandPool(dev, &cpi, NULL, &pool);
     VkMemoryAllocateInfo mi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 1 << 20}; h_vkAllocateMemory(dev, &mi, NULL, &mem); g_read = new_buf(N * N * 4); ub = new_buf(1024);
     float *u = (float *)(bytes(ub) + 256); u[0] = 0.75f; u[4] = 1;   // the block is read from its dynamic offset
-    make_shaders(); make_layouts(); VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO}; h_vkCreateSampler(dev, &si, NULL, &smp);
+    make_shaders(body, push_vs, 1); make_layouts(); VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO}; h_vkCreateSampler(dev, &si, NULL, &smp);
     src = new_img(RGBA, 1); scene = new_img(RGBA, 1); last = new_img(RGBA, 1); depth = new_img(DEPTH, 1); scene_ms = new_img(RGBA, 4); depth_ms = new_img(DEPTH, 4);
     v_src = new_view(src, RGBA, VK_IMAGE_VIEW_TYPE_2D); v_scene = new_view(scene, RGBA, VK_IMAGE_VIEW_TYPE_2D); v_last = new_view(last, RGBA, VK_IMAGE_VIEW_TYPE_2D); v_depth = new_view(depth, DEPTH, VK_IMAGE_VIEW_TYPE_2D);
     v_scene_ms = new_view(scene_ms, RGBA, VK_IMAGE_VIEW_TYPE_2D); v_depth_ms = new_view(depth_ms, DEPTH, VK_IMAGE_VIEW_TYPE_2D);
