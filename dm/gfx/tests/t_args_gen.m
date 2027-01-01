@@ -218,7 +218,6 @@ int main(void) { @autoreleasepool {
             {.kind = NVN_RB_TEXH, .reg = 1, .aid = 1},
             {.kind = NVN_RB_SAMPH, .reg = 1, .aid = 1},
             {.kind = NVN_RB_IMGQ, .reg = 1, .aid = 1},
-            {.kind = NVN_RB_SBUFQ, .reg = 1, .aid = 1},
             {.kind = NVN_RB_UBOP, .reg = 1, .aid = 1},
             {.kind = NVN_RB_SBUFU, .rw = 1, .reg = 16, .aid = 1},
             {.kind = NVN_RB_IMGU, .rw = 1, .reg = 1, .aid = 1},
@@ -232,15 +231,19 @@ int main(void) { @autoreleasepool {
             s->rf.b[1] = no_binds[k];
             CHECK(args_cbuf_only(s) == 0, "disallowed bindless/UBO kind stays excluded from patching");
         }
-        {   // Up to 4 writable SBUFU bindings stay patchable (with ab_hu_mask tracking their UBO slot and sbw_note replay); 5+ stay excluded.
-            NvShader *s4 = [NvShader new]; s4->rf.nb = 5;
-            s4->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
-            for (int k = 0; k < 4; k++) s4->rf.b[1 + k] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 2, .off = 8 * k, .aid = 1 + k};
-            CHECK(args_cbuf_only(s4) == 1 && s4->ab_hu_mask == (1u << 2), "up to 4 writable SBUFU bindings allow CBUF patching");
-            NvShader *s5 = [NvShader new]; s5->rf.nb = 6;
-            s5->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
-            for (int k = 0; k < 5; k++) s5->rf.b[1 + k] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 2, .off = 8 * k, .aid = 1 + k};
-            CHECK(args_cbuf_only(s5) == 0, "more than 4 writable SBUFU bindings stay excluded from patching");
+        {   // Up to 8 writable SBUFU/SBUFQ bindings stay patchable (matching sh_ab_rw.sbufu_addr[8]); 9+ stay excluded.
+            NvShader *s8 = [NvShader new]; s8->rf.nb = 9;
+            s8->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+            for (int k = 0; k < 8; k++) s8->rf.b[1 + k] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 2, .off = 8 * k, .aid = 1 + k};
+            CHECK(args_cbuf_only(s8) == 1 && s8->ab_hu_mask == (1u << 2), "up to 8 writable SBUFU bindings allow CBUF patching");
+            NvShader *s9 = [NvShader new]; s9->rf.nb = 10;
+            s9->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+            for (int k = 0; k < 9; k++) s9->rf.b[1 + k] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 2, .off = 8 * k, .aid = 1 + k};
+            CHECK(args_cbuf_only(s9) == 0, "more than 8 writable SBUFU bindings stay excluded from patching");
+            NvShader *sq = [NvShader new]; sq->rf.nb = 2;
+            sq->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+            sq->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .rw = 1, .off = 0, .aid = 1};
+            CHECK(args_cbuf_only(sq) == 1 && args_push_patchable(sq) == 1, "NVN_RB_SBUFQ allows CBUF and push patching");
         }
 
         mtl_sub_begin(); state_reset();
@@ -709,6 +712,237 @@ int main(void) { @autoreleasepool {
         CHECK(outs[3] == (42u | (4u << 8) | (1u << 16)), "stage-5 slot 3 received live sblen length after sb_live flip");
         mtl_reg_tex(930, NULL, NULL); mtl_reg_tex(931, NULL, NULL);
         mtl_tex_release(&st1); mtl_tex_release(&st2);
+    }
+
+    // 7. Lazy c[1] materialization on first NVN_RB_C1 bind, content deduplication across keys, dedicated isolation, and ae == nil dispatch.
+    {
+        NSError *c1err = nil;
+        id<MTLLibrary> c1lib = [g_dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "struct Args { constant uint *c1 [[id(0)]]; device uint *out [[id(1)]]; };\n"
+             "kernel void rd_c1(constant Args &a [[buffer(0)]]) { a.out[0] = a.c1[0]; a.out[1] = a.c1[1]; }\n"
+            options:nil error:&c1err];
+        if (!c1lib) { fprintf(stderr, "c1 compile: %s\n", c1err.localizedDescription.UTF8String); return 1; }
+        id<MTLFunction> c1fn = [c1lib newFunctionWithName:@"rd_c1"];
+        id<MTLComputePipelineState> c1ps = [g_dev newComputePipelineStateWithFunction:c1fn error:&c1err];
+        if (!c1ps) { fprintf(stderr, "c1 pso: %s\n", c1err.localizedDescription.UTF8String); return 1; }
+
+        uint32_t vals[4] = {0x11223344u, 0x55667788u, 0, 0};
+        uint64_t cnt0 = g_c1_count;
+        int saved_c1_valid = g_c1_full_valid;
+        NSMutableSet<NSString *> *saved_c1_full = g_c1_full;
+        g_c1_full_valid = 1;
+        g_c1_full = [NSMutableSet setWithObject:@"c1ded00000000003"];
+
+        NvShader *sa = [[NvShader alloc] initCompact];
+        NvShader *sb = [[NvShader alloc] initCompact];
+        NvShader *sd = [[NvShader alloc] initCompact];
+        NvShader *sz = [[NvShader alloc] initCompact];
+        NvShader *arr[4] = {sa, sb, sd, sz};
+        const char *keys[4] = {"c1nza00000000001_b", "c1nzb00000000002_b", "c1ded00000000003_b", "c1zer00000000004_b"};
+        for (int i = 0; i < 4; i++) {
+            arr[i]->stage = 5; arr[i]->fn = c1fn;
+            strlcpy(arr[i]->key, keys[i], sizeof arr[i]->key);
+            arr[i]->rf.nb = 2;
+            arr[i]->rf.b = calloc(2, sizeof(nvn_rbind));
+            arr[i]->rf.b_cap = 2;
+            arr[i]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_C1, .aid = 0};
+            arr[i]->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1, .rw = 1};
+            size_t c1len = sizeof vals;
+            arr[i]->rf.has_c1 = 1; arr[i]->rf.c1_len = (uint16_t)c1len;
+            arr[i]->rf.c1 = calloc(c1len, sizeof(uint8_t));
+            if (i < 3) memcpy(arr[i]->rf.c1, vals, sizeof vals);
+        }
+
+        uint8_t *c1pool = NULL;
+        if (posix_memalign((void **)&c1pool, getpagesize(), 4096) != 0) abort();
+        memset(c1pool, 0xaa, 4096);
+        mtl_pool_add(c1pool, 4096);
+        uint32_t *c1out = (uint32_t *)c1pool;
+        mtl_sub_begin();
+        id<MTL4ComputeCommandEncoder> en_c1 = enc_c_begin();
+        p_bind_buf b_out = {.stage = 5, .index = 0, .addr = (uint64_t)(uintptr_t)c1out, .size = 64};
+        state_op(OP_BIND_SSBO, &b_out);
+        CHECK(sa->ae == nil && sa->c1buf == nil && g_c1_count == cnt0, "lazy c1 has no allocation and ae==nil before first bind");
+        enc_c_pso(en_c1, c1ps);
+        encode_args((id)en_c1, sa, 5, 0);
+        enc_c_dispatch(en_c1, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+        CHECK(sa->c1buf != nil && !sa->rf.c1 && g_c1_count == cnt0 + 1 && sa->ae == nil && sa->arg_len == 16,
+              "first NVN_RB_C1 bind lazily allocates slice, frees rf.c1, and encodes with ae==nil");
+        c1_ensure(sb);
+        CHECK(sb->c1buf == sa->c1buf && sb->c1_gpu == sa->c1_gpu && sb->c1off == sa->c1off && !sb->rf.c1 && g_c1_count == cnt0 + 1,
+              "identical non-zero c1 deduplicates across distinct keys");
+        c1_ensure(sd);
+        CHECK(sd->c1buf != nil && !(sd->c1buf == sa->c1buf && sd->c1off == sa->c1off) && !sd->rf.c1 && g_c1_count == cnt0 + 2,
+              "dedicated c1 stays isolated from non-dedicated slice");
+        b_out.addr = (uint64_t)(uintptr_t)(c1out + 4);
+        state_op(OP_BIND_SSBO, &b_out);
+        encode_args((id)en_c1, sz, 5, 0);
+        enc_c_dispatch(en_c1, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+        CHECK(sz->c1_zero && !sz->c1buf && !sz->rf.c1 && g_c1_count == cnt0 + 2,
+              "all-zero c1 binds shared zero_bank without allocating a c1 slice");
+        enc_c_end(en_c1);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "lazy c1 GPU submission completed"); mtl_drain();
+        CHECK(c1out[0] == 0x11223344u && c1out[1] == 0x55667788u, "GPU read materialized lazy c1 values");
+        CHECK(c1out[4] == 0u && c1out[5] == 0u, "GPU read zeros from shared zero_bank for all-zero c1");
+
+        mtl_pool_del(c1pool); free(c1pool);
+        g_c1_full_valid = saved_c1_valid;
+        g_c1_full = saved_c1_full;
+    }
+    // NVN2 argument-block reuse/patching: NVN_RB_SAMPI slot patchable, OP_PUSH_CONST spares non-push shaders, cross-pass reuse respects drv_read[0].
+    {
+        NvShader *s_sampi = [NvShader new]; s_sampi->rf.nb = 2;
+        s_sampi->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .aid = 0};
+        s_sampi->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SAMPI, .reg = 0, .aid = 1, .ptex = 1};
+        CHECK(args_slot_patchable(s_sampi) == 1 && s_sampi->ab_sp_samp_n == 1, "NVN_RB_SAMPI is accepted by args_slot_patchable");
+
+        NvShader *s_nopush = [NvShader new]; s_nopush->rf.nb = 1;
+        s_nopush->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+        NvShader *s_push = [NvShader new]; s_push->rf.nb = 1;
+        s_push->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .off = 0, .aid = 0};
+        CHECK(args_uses_push(s_nopush) == 0 && args_uses_push(s_push) == 1, "args_uses_push distinguishes push-constant shaders");
+
+        uint64_t og0 = g_args_other_gen[0], og1 = g_args_other_gen[1], pg0 = g_push_gen[0];
+        uint8_t pc_buf[sizeof(p_push_const) + 16] = {0};
+        p_push_const *pc = (p_push_const *)pc_buf;
+        pc->compute = 0; pc->offset = 0; pc->size = 16; pc_buf[sizeof(p_push_const)] = 1;
+        state_op(OP_PUSH_CONST, pc);
+        CHECK(g_push_gen[0] != pg0 && g_args_other_gen[0] == og0 && g_args_other_gen[1] == og1,
+              "OP_PUSH_CONST bumps g_push_gen without dirtying g_args_other_gen");
+
+        // Cross-pass graphics reuse: allowed for non-mesh drv_read[0] when sample count matches; refused when sample count differs or mesh_kind is set.
+        id<MTLBuffer> dummy = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        NvShader *s_xpass = [NvShader new]; s_xpass->ab_buf = dummy; s_xpass->ab_epoch = g_arena_epoch; s_xpass->ab_ubs_gen = g_ubs_gen; s_xpass->ab_pass = g_pass.serial + 99;
+        s_xpass->ab_gmem_aid = 0xff; s_xpass->ab_drv0_samples = (uint8_t)g_pass.samples;
+        CHECK(ab_block_live(s_xpass, 1) == 1, "graphics argument block stays live across render passes when !drv_read[0]");
+        s_xpass->rf.drv_read[0] = 1;
+        CHECK(ab_block_live(s_xpass, 1) == 1, "graphics non-mesh argument block with drv_read[0] stays live across passes with matching sample count");
+        s_xpass->ab_drv0_samples = (uint8_t)(g_pass.samples + 4);
+        CHECK(ab_block_live(s_xpass, 1) == 0, "graphics argument block with drv_read[0] does not reuse across passes when sample count changes");
+        s_xpass->ab_drv0_samples = (uint8_t)g_pass.samples; s_xpass->mesh_kind = 2;
+        CHECK(ab_block_live(s_xpass, 3) == 0, "mesh argument block with drv_read[0] does not reuse across passes");
+
+        // End-to-end GPU test of NVN2 incremental push-constant patching (NVN_RB_PUSH + NVN_RB_SBUFQ + CBUF + cached DRV0/DRV2)
+        // and non-push shader zero-copy reuse across OP_PUSH_CONST.
+        id<MTLLibrary> lib_p = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct ArgsPush { constant uint *push [[id(0)]]; device uint *dst [[id(1)]]; const device uint *src [[id(2)]]; constant uint *c [[id(3)]]; constant uint *d0 [[id(4)]]; constant uint *d2 [[id(5)]]; };\n"
+            "kernel void vpush(constant ArgsPush &a [[buffer(0)]]) { a.dst[0] = a.push[0] + a.src[0] + a.c[0] + a.d0[0x644/4]; }\n" options:nil error:&error];
+        CHECK(lib_p != nil, "synthetic push-patch shader compiles");
+        NvShader *sp = [NvShader new]; sp->stage = 2; sp->fn = [lib_p newFunctionWithName:@"vpush"]; sp->rf.nb = 6;
+        sp->rf.drv_read[0] = 1; sp->rf.drv_read[2] = 1;
+        snprintf(sp->key, sizeof sp->key, "72000000000000a1_p");
+        sp->rf.b[0] = (nvn_rbind){.kind = NVN_RB_PUSH, .aid = 0};
+        sp->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .rw = 1, .off = 16, .aid = 1};
+        sp->rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .rw = 0, .off = 24, .aid = 2};
+        sp->rf.b[3] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 3};
+        sp->rf.b[4] = (nvn_rbind){.kind = NVN_RB_DRV0, .aid = 4};
+        sp->rf.b[5] = (nvn_rbind){.kind = NVN_RB_DRV2, .aid = 5};
+        id<MTLComputePipelineState> psp = [g_dev newComputePipelineStateWithFunction:sp->fn error:&e];
+        CHECK(psp != nil, "push-patch pipeline");
+        if (psp) {
+            uint32_t *out1 = (uint32_t *)(data + 20480), *out2 = (uint32_t *)(data + 24576), *in1 = (uint32_t *)(data + 28672);
+            out1[0] = 0; out2[0] = 0; in1[0] = 100; u1[0] = 7; u2[0] = 20;
+            mtl_sub_begin(); state_reset();
+            id<MTL4ComputeCommandEncoder> enp = enc_c_begin(); args_dirty_all();
+            p_bind_buf bu = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)u1, .size = 16};
+            state_op(OP_BIND_UBO, &bu);
+            // Non-push shader on stage 2 to verify OP_PUSH_CONST preserves its block
+            NvShader *snp = [NvShader new]; snp->stage = 2; snp->fn = a->fn; snp->rf.nb = 2;
+            snprintf(snp->key, sizeof snp->key, "72000000000000a2_n");
+            snp->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
+            snp->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+            p_bind_buf bs = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)x, .size = 64};
+            state_op(OP_BIND_SSBO, &bs);
+            g_draw_binst = 3;
+            uint8_t pcb[sizeof(p_push_const) + 32] = {0};
+            p_push_const *pp = (p_push_const *)pcb;
+            pp->compute = 0; pp->offset = 0; pp->size = 32;
+            uint32_t v0 = 10; uint64_t dst1 = (uint64_t)(uintptr_t)out1, src1 = (uint64_t)(uintptr_t)in1;
+            memcpy(pcb + sizeof(p_push_const) + 0, &v0, 4);
+            memcpy(pcb + sizeof(p_push_const) + 16, &dst1, 8);
+            memcpy(pcb + sizeof(p_push_const) + 24, &src1, 8);
+            state_op(OP_PUSH_CONST, pp);
+            CHECK(encode_args((id<MTLCommandEncoder>)enp, snp, 2, 0), "non-push shader initial encode");
+            uint64_t ep = enc_n(), pp_n = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)enp, sp, 2, 0), "push shader initial encode");
+            CHECK(enc_n() == ep + 1, "push shader first encode uses full path");
+            enc_c_pso(enp, psp); enc_c_dispatch(enp, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            [enp barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // Update push constants + SBUFQ dst + UBO + binst: sp should take incremental push-patch path, snp should stay reusable once UBO matches!
+            v0 = 50; uint64_t dst2 = (uint64_t)(uintptr_t)out2; uint64_t src_zero = 0;
+            memcpy(pcb + sizeof(p_push_const) + 0, &v0, 4);
+            memcpy(pcb + sizeof(p_push_const) + 16, &dst2, 8);
+            memcpy(pcb + sizeof(p_push_const) + 24, &src_zero, 8);
+            state_op(OP_PUSH_CONST, pp);
+            uint64_t r_before = reuse_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)enp, snp, 2, 0), "non-push shader after OP_PUSH_CONST");
+            CHECK(reuse_n() == r_before + 1, "OP_PUSH_CONST preserves non-push shader reuse");
+            bu.addr = (uint64_t)(uintptr_t)u2; state_op(OP_BIND_UBO, &bu);
+            g_draw_binst = 5;
+            ep = enc_n(); pp_n = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)enp, sp, 2, 0), "push shader patched encode");
+            CHECK(enc_n() == ep && patch_n() == pp_n + 1, "push + SBUFQ (including null slot) + UBO + binst took incremental push-patch path");
+            enc_c_pso(enp, psp); enc_c_dispatch(enp, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            enc_c_end(enp);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "push-patch GPU submission completed"); mtl_drain();
+            CHECK(out1[0] == 10u + 100u + 7u + 3u, "first push dispatch read push + SBUFQ + CBUF + DRV0");
+            CHECK(out2[0] == 50u + 0u + 20u + 5u, "patched push dispatch read updated push + null SBUFQ dummy + CBUF + DRV0");
+        }
+    }
+    // Compute stage (stage 5) slot patching with DRV0 + DRV2 + SBLEN + SBUFP + CBUF:
+    // changing dispatch grid dims, SSBO, and UBO takes encode_args_patch_slots (with incremental drv0_cs + sblen patching),
+    // and args_dirty_all() invalidates the incremental drv0_cs cache cleanly.
+    {
+        id<MTLLibrary> lib_cs = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct ArgsCs { device uint *dst [[id(0)]]; constant uint *cb [[id(1)]]; constant uint *sblen [[id(2)]]; constant uint *d0 [[id(3)]]; constant uint *d2 [[id(4)]]; };\n"
+            "kernel void vcs(constant ArgsCs &a [[buffer(0)]]) { a.dst[0] = a.cb[0] + a.d0[0x200/4] + (a.sblen[0] > 0u ? 1000u : 0u); }\n" options:nil error:&error];
+        CHECK(lib_cs != nil, "synthetic compute drv0+drv2+sblen shader compiles");
+        NvShader *sc = [NvShader new]; sc->stage = 5; sc->fn = [lib_cs newFunctionWithName:@"vcs"]; sc->rf.nb = 5;
+        sc->rf.drv_read[0] = 1; sc->rf.drv_read[2] = 1; sc->rf.sblen = 1;
+        snprintf(sc->key, sizeof sc->key, "72000000000000b1_c");
+        sc->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0, .sbx = 1};
+        sc->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+        sc->rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBLEN, .aid = 2};
+        sc->rf.b[3] = (nvn_rbind){.kind = NVN_RB_DRV0, .aid = 3};
+        sc->rf.b[4] = (nvn_rbind){.kind = NVN_RB_DRV2, .aid = 4};
+        id<MTLComputePipelineState> psc = [g_dev newComputePipelineStateWithFunction:sc->fn error:&e];
+        CHECK(psc != nil, "compute drv0+drv2+sblen pipeline");
+        if (psc) {
+            uint32_t *o1 = (uint32_t *)(data + 20480), *o2 = (uint32_t *)(data + 24576), *o3 = (uint32_t *)(data + 28672);
+            o1[0] = 0; o2[0] = 0; o3[0] = 0; u1[0] = 11; u2[0] = 22;
+            mtl_sub_begin(); state_reset();
+            id<MTL4ComputeCommandEncoder> encs = enc_c_begin(); args_dirty_all();
+            g_dispatch_ind = 0; g_dispatch_dim[0] = 3; g_dispatch_dim[1] = 1; g_dispatch_dim[2] = 1;
+            p_bind_buf bs = {.stage = 5, .index = 0, .addr = (uint64_t)(uintptr_t)o1, .size = 64};
+            p_bind_buf bu = {.stage = 5, .index = 0, .addr = (uint64_t)(uintptr_t)u1, .size = 16};
+            state_op(OP_BIND_SSBO, &bs); state_op(OP_BIND_UBO, &bu);
+            uint64_t ec0 = enc_n(), pc0 = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)encs, sc, 5, 0), "compute drv0+drv2+sblen initial encode");
+            CHECK(enc_n() == ec0 + 1, "compute drv0+drv2+sblen initial encode uses full path");
+            enc_c_pso(encs, psc); enc_c_dispatch(encs, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            [encs barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // Change dispatch grid dims, SSBO, and UBO -> must take encode_args_patch_slots
+            g_dispatch_dim[0] = 7;
+            bs.addr = (uint64_t)(uintptr_t)o2; bs.size = 128; state_op(OP_BIND_SSBO, &bs);
+            bu.addr = (uint64_t)(uintptr_t)u2; state_op(OP_BIND_UBO, &bu);
+            ec0 = enc_n(); pc0 = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)encs, sc, 5, 0), "compute drv0+drv2+sblen slot-patched encode");
+            CHECK(enc_n() == ec0 && patch_n() == pc0 + 1, "compute drv0+drv2+sblen took incremental slot-patch path");
+            enc_c_dispatch(encs, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            [encs barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // args_dirty_all() must invalidate incremental drv0_cs cache and rebuild cleanly
+            args_dirty_all();
+            g_dispatch_dim[0] = 9;
+            bs.addr = (uint64_t)(uintptr_t)o3; bs.size = 64; state_op(OP_BIND_SSBO, &bs);
+            CHECK(encode_args((id<MTLCommandEncoder>)encs, sc, 5, 0), "compute drv0+drv2+sblen after args_dirty_all");
+            enc_c_dispatch(encs, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            enc_c_end(encs);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "compute drv0+drv2+sblen submission completed"); mtl_drain();
+            CHECK(o1[0] == 11u + 3u + 1000u, "first compute dispatch read u1 + dim 3 + sblen");
+            CHECK(o2[0] == 22u + 7u + 1000u, "slot-patched compute dispatch read u2 + dim 7 + patched sblen");
+            CHECK(o3[0] == 22u + 9u + 1000u, "post-dirty compute dispatch read u2 + dim 9 + sblen");
+        }
     }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

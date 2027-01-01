@@ -179,6 +179,37 @@ int main(void) { @autoreleasepool {
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
         CHECK(!pool_mark_off(), "pool_mark_off stays disabled at >=75% working set");
 
+        // At 74% (bp == 0), tu_tick_step keeps TU_IDLE (3 s); at 76% (bp == 1), it uses the 0.5 s warn cutoff
+        // without waiting for 85% mem_trim, while sparing targets still below 0.5 s (critical-only 0.2 s).
+        {
+            g_pm_skipped_since_tu = 0; g_pm_probe_tu = 0;
+            g_budget_trim_last = 0; g_budget_trim_lv = 0;
+            at(390);
+            tex_t t1a = target(&pool, 97026, (6 << 20) + (512 << 10), NVN_FORMAT_RGBA8, 64), t1b = target(&pool, 97027, (6 << 20) + (512 << 10), NVN_FORMAT_R32F, 64);
+            id<MTLTexture> mt1a = tex_mtl(&t1a); drawn(mt1a);
+            at(391);
+            id<MTLTexture> mt1b = tex_mtl(&t1b); drawn(mt1b);
+            at(393);
+            tex_t t2a = target(&pool, 97028, (6 << 20) + (640 << 10), NVN_FORMAT_RGBA8, 64), t2b = target(&pool, 97029, (6 << 20) + (640 << 10), NVN_FORMAT_R32F, 64);
+            id<MTLTexture> mt2a = tex_mtl(&t2a); drawn(mt2a);
+            at(394);
+            id<MTLTexture> mt2b = tex_mtl(&t2b); drawn(mt2b);
+            atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "bp==1 tick setup submission completes");
+            mtl_sub_begin();
+            at(396);   // t1a idle 0.6 s (>= 0.5 s warn, < 3 s), t2a idle 0.3 s (< 0.5 s warn)
+            g_tu_last = 385;
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 74ull);
+            tu_tick_step();
+            CHECK(shared(mt1a) && shared(mt2a), "74% (bp==0) tu_tick_step keeps 0.6 s idle target under 3 s TU_IDLE");
+            g_tu_last = 385;
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+            tu_tick_step();
+            CHECK(!shared(mt1a) && shared(mt1b) && shared(mt2a) && g_budget_trim_lv == 0,
+                  "76% (bp==1) tu_tick_step evicts 0.6 s drawn-over target while sparing 0.3 s target and without triggering 85% mem_trim");
+            mtl_tex_release(&t1a); mtl_tex_release(&t1b); mtl_tex_release(&t2a); mtl_tex_release(&t2b);
+        }
+
         g_pm_skipped_since_tu = 0; g_pm_probe_tu = 0;
         g_budget_trim_last = 0; g_budget_trim_lv = 0;
         at(400);
@@ -366,18 +397,22 @@ int main(void) { @autoreleasepool {
             CHECK(g_pm_probe_tu == 446 && !g_pm_skipped_since_tu, "completing frame 1141 advances g_pm_probe_tu to 446");
 
             // Critical mem_trim GPU drain: when residency is >= 92% and >= 32 MB of evicted targets wait behind an in-flight GPU submission,
-            // mem_trim waits for g_fence, drains g_deferred, releases the texture's placement heap via rh_trim_n(1), and drops g_res before returning.
+            // mem_trim waits for g_fence, drains g_deferred, releases the texture's placement heap via rh_trim_n(1), drops g_res before returning,
+            // and credits g_mp_freed once for the reclaimed heap (without double-counting the placed texture).
             {
                 const int64_t boff = 16 << 20;   // 16..48 MB of the 64 MB pool
                 at(460);
                 tex_t big_a = target(&pool, 97050, boff, NVN_FORMAT_RGBA16F, 2048);   // 32 MB render target
                 tex_t big_b = target(&pool, 97051, boff, NVN_FORMAT_RGBA8, 2048);     // 16 MB writer over big_a
+                uint64_t big_heap_sz = 0;
                 @autoreleasepool {
                     id<MTLTexture> t_biga = tex_mtl(&big_a); drawn(t_biga);
                     at(461);
                     id<MTLTexture> t_bigb = tex_mtl(&big_b); drawn(t_bigb);
                     CHECK(t_biga && t_biga.heap && t_bigb, "32 MB target and overlapping writer allocated on placement heaps");
+                    big_heap_sz = t_biga.heap.size;
                 }
+                rh_trim_n(1, NULL);
                 res_commit();
                 uint64_t res_before = atomic_load(&g_res_alloc_bytes);
                 atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
@@ -392,14 +427,71 @@ int main(void) { @autoreleasepool {
                 at(465);
                 g_budget_trim_lv = 2; g_budget_trim_last = 465;
                 g_pm_skipped_since_tu = 0;
+                uint64_t mp_freed_before = atomic_load(&g_mp_freed);
                 atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
                 mtl_sub_begin();   // escalates bp 2 -> 3, evicts 32 MB big_a, waits for f_big, drains g_deferred + g_rh + g_res
                 uint64_t res_after = atomic_load(&g_res_alloc_bytes);
+                uint64_t mp_freed_delta = atomic_load(&g_mp_freed) - mp_freed_before;
                 pthread_mutex_lock(&g_deferred_mu); unsigned long big_wait = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
                 os_unfair_lock_lock(&g_rh_lk); unsigned big_rh = g_rh_n; os_unfair_lock_unlock(&g_rh_lk);
                 CHECK(tex_get(big_a.serial) == nil && tex_get(big_b.serial) != nil, "critical mem_trim evicts 32 MB overwritten target while keeping writer");
                 CHECK(mtl_completed_fence() >= f_big && big_wait == 0 && big_rh == 0 && res_after + (32ull << 20) <= res_before, "critical mem_trim drains in-flight GPU work and frees >=32 MB placement heap from g_res before returning");
+                CHECK(big_heap_sz >= (32ull << 20) && mp_freed_delta == big_heap_sz && g_tu_last == 465,
+                      "critical mem_trim counts reclaimed placement heap once in g_mp_freed and updates g_tu_last");
                 mtl_tex_release(&big_a); mtl_tex_release(&big_b);
+            }
+
+            // Pre-evicted placed target in g_deferred: when an earlier pass (tu_tick_step or a prior warn trim) already evicted a >=32 MB
+            // placed target behind an in-flight fence before critical mem_trim runs, pend_bytes must count its unique placement heap so
+            // critical mem_trim still waits, drains g_deferred + g_rh + g_res, and counts the reclaimed heap once in g_mp_freed.
+            {
+                const int64_t poff = 32 << 20;   // 32..64 MB of the 64 MB pool (disjoint from big_b at 16..32 MB)
+                at(470);
+                tex_t pre_a = target(&pool, 97052, poff, NVN_FORMAT_RGBA16F, 2048);   // 32 MB render target
+                tex_t pre_b = target(&pool, 97053, poff, NVN_FORMAT_RGBA8, 2048);     // 16 MB writer over pre_a
+                uint64_t pre_heap_sz = 0;
+                @autoreleasepool {
+                    id<MTLTexture> t_prea = tex_mtl(&pre_a); drawn(t_prea);
+                    at(471);
+                    id<MTLTexture> t_preb = tex_mtl(&pre_b); drawn(t_preb);
+                    CHECK(t_prea && t_prea.heap && t_preb, "pre-eviction test target and writer allocated on placement heaps");
+                    pre_heap_sz = t_prea.heap.size;
+                }
+                rh_trim_n(1, NULL);
+                res_commit();
+                uint64_t res_before = atomic_load(&g_res_alloc_bytes);
+                atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+                id<MTLSharedEvent> pre_gate = [g_dev newSharedEvent];
+                mtl_wait_gl_event((__bridge void *)pre_gate, 1);
+                uint64_t f_pre = mtl_sub_commit();
+                CHECK(mtl_completed_fence() < f_pre, "pre-eviction setup submission starts in flight");
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    pre_gate.signaledValue = 1;
+                });
+                at(475);
+                g_tu_last = 465;
+                g_pm_skipped_since_tu = 0;
+                atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
+                // Periodic pass runs before critical mem_trim and moves pre_a into g_deferred behind in-flight f_pre.
+                tu_tick_step();
+                pthread_mutex_lock(&g_deferred_mu); unsigned long pre_queued = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+                CHECK(tex_get(pre_a.serial) == nil && tex_get(pre_b.serial) != nil && pre_queued > 0 && mtl_completed_fence() < f_pre,
+                      "earlier tu_tick_step evicts 32 MB placed target into g_deferred while f_pre is still in flight");
+                // Critical re-trim fires 1 s after previous trim (g_budget_trim_last == 465): tu_pass_pressure finds 0 new targets,
+                // so pend_bytes must recognize pre_a's placement heap in g_deferred and drain f_pre.
+                g_budget_trim_lv = 3; g_budget_trim_last = 465;
+                uint64_t mp_freed_before = atomic_load(&g_mp_freed);
+                atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
+                mtl_sub_begin();
+                uint64_t res_after = atomic_load(&g_res_alloc_bytes);
+                uint64_t mp_freed_delta = atomic_load(&g_mp_freed) - mp_freed_before;
+                pthread_mutex_lock(&g_deferred_mu); unsigned long pre_wait = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+                os_unfair_lock_lock(&g_rh_lk); unsigned pre_rh = g_rh_n; os_unfair_lock_unlock(&g_rh_lk);
+                CHECK(mtl_completed_fence() >= f_pre && pre_wait == 0 && pre_rh == 0 && res_after + (32ull << 20) <= res_before,
+                      "critical mem_trim counts pre-evicted placement heap in g_deferred, waits for f_pre, and drops g_res");
+                CHECK(pre_heap_sz >= (32ull << 20) && mp_freed_delta == pre_heap_sz,
+                      "critical mem_trim counts pre-evicted reclaimed placement heap once in g_mp_freed");
+                mtl_tex_release(&pre_a); mtl_tex_release(&pre_b);
             }
 
             mtl_reg_tex(tid, NULL, NULL);
@@ -435,6 +527,34 @@ int main(void) { @autoreleasepool {
         CHECK(g_tu_n - n0 == N, "every target drawn over goes, TU_MAX a pass");
         CHECK(ms < 20, "a pass stays short");
         for (int k = 0; k < 2 * N; k++) mtl_tex_release(&ts[k]);
+    }
+    {   // Periodic tu_pass prunes idle unheld NVN_TEXTURE_TARGET_BUFFER views from g_alias while sparing g_treg-held ones and leaving g_tu_n unchanged
+        void *bmem = NULL; posix_memalign(&bmem, 16384, 1 << 20); memset(bmem, 0, 1 << 20);
+        pool_t bpool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = bmem, .size = 1 << 20};
+        mtl_pool_add(bmem, bpool.size); nvn_dirty_add_range(bmem, bpool.size);
+        tex_t b_idle = {.magic = MAGIC('T','E','X',0), .serial = 99501, .pool = &bpool, .mem = bmem, .off = 0};
+        b_idle.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&b_idle.d, &b_idle.L); mtl_tex_init(&b_idle);
+        tex_t b_held = {.magic = MAGIC('T','E','X',0), .serial = 99502, .pool = &bpool, .mem = (uint8_t *)bmem + 4096, .off = 4096};
+        b_held.d = b_idle.d;
+        nvn_tex_layout(&b_held.d, &b_held.L); mtl_tex_init(&b_held);
+        id<MTLTexture> t_bi = tex_mtl(&b_idle), t_bh = tex_mtl(&b_held);
+        CHECK(t_bi && t_bh && shared(t_bi) && shared(t_bh), "buffer textures published to sharing table");
+        mtl_reg_tex(20, &b_held, NULL);
+        mtl_tex_release(&b_idle); mtl_tex_release(&b_held);
+        os_unfair_lock_lock(&g_rmu); void *v20 = NULL; tex_fast_rid(20, &v20); os_unfair_lock_unlock(&g_rmu);
+        CHECK(v20 != NULL, "retired registered buffer texture has a cached treg view");
+        uint64_t tu_n_before = g_tu_n;
+        atomic_fetch_add(&g_cur_frame, ALIAS_BUF_IDLE);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "buffer-trim setup submission completes");
+        mtl_sub_begin();
+        at(600); g_tu_last = 590; tu_pass();
+        CHECK(!shared(t_bi) && shared(t_bh), "tu_pass prunes idle unheld buffer texture while sparing treg-held retired buffer texture");
+        CHECK(g_tu_n == tu_n_before, "buffer-texture pruning does not distort overwritten render-target counter g_tu_n");
+        mtl_reg_tex(20, NULL, NULL);
+        mtl_alias_drop_pool(&bpool); nvn_dirty_remove_range(bmem); mtl_pool_del(bmem); free(bmem);
+        os_unfair_lock_lock(&g_smu); char why3[256] = ""; int ok3 = own_check_locked(why3, sizeof why3); os_unfair_lock_unlock(&g_smu);
+        CHECK(ok3, why3);
     }
     mtl_tex_release(&a); mtl_tex_release(&b); mtl_tex_release(&c); mtl_tex_release(&d); mtl_tex_release(&e); mtl_tex_release(&f); mtl_tex_release(&g); mtl_tex_release(&h); mtl_tex_release(&i);
     mtl_sub_commit(); mtl_drain(); CHECK(!mtl_last_commit_error(), "no GPU error");

@@ -61,7 +61,7 @@ static void nst_target(nst_watch *w) {   // the draw's first colour target, when
 static id<MTLTexture> nst_input_tex(nst_watch *w, uint64_t f, int target) { return target || w->tex.arrayLength == 1 ? nst_flat(w->tex, f) : w->tex; }
 static id<MTLTexture> nst_onto(nst_step *s, nst_watch *w, uint64_t f, MTLSize *size) {
     id<MTLTexture> d = tex_mtl_replay(&w->t); (void)f;
-    if (!d || (d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) || fmt_int_or_ds(d.pixelFormat) || mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget)) { RED_ONCE(208, "added step %s: its target (format %lu) cannot be drawn to", s->name, d ? (unsigned long)d.pixelFormat : 0ul); s->bad = 1; return nil; }
+    if (!d || (d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) || fmt_int_or_ds(d.pixelFormat) || mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget)) { RED_ONCE(213, "added step %s: its target (format %lu) cannot be drawn to", s->name, d ? (unsigned long)d.pixelFormat : 0ul); s->bad = 1; return nil; }
     *size = MTLSizeMake(d.width, d.height, 1); return d;
 }
 static void nst_cut(void) { rp_flush(); rp_end(); enc_close_blit(); }

@@ -53,8 +53,12 @@ def make_targets(d):
     ts = re.findall(r'^(t_[a-z0-9_]+):', (REPO / d / 'Makefile').read_text(), re.M)
     return sorted({t for t in ts if not re.search(r'tsan|asan|sanitize', t)})
 
+MAKE_ENV_STRIP = ('MAKEFLAGS', 'GNUMAKEFLAGS', 'MFLAGS', 'MAKELEVEL')
+
 def dry_run(d, targets, game):
-    r = subprocess.run(['make', '-n', '-B', '-k', '-w', 'CCACHE=', f'GAME={game}', *targets], cwd=REPO / d, capture_output=True, text=True)
+    # Run serially and isolate ambient Make flags so recursive submakes cannot interleave or suppress Entering/Leaving directory lines.
+    env = {k: v for k, v in os.environ.items() if k not in MAKE_ENV_STRIP}
+    r = subprocess.run(['make', '-j1', '-n', '-B', '-k', '-w', 'CCACHE=', f'GAME={game}', *targets], cwd=REPO / d, env=env, capture_output=True, text=True)
     dirs, out = [REPO / d], []   # make -w names the folder each recursive make enters and leaves
     for line in r.stdout.split('\n'):
         m = re.match(r"make(?:\[\d+\])?: (Entering|Leaving) directory [`']([^']+)'", line)
@@ -261,12 +265,31 @@ def sdk_identity():
     return f'{r.stdout.strip()}|{p.stdout.strip()}'
 
 
+INC_RE = re.compile(r'^\s*#\s*include\s+"([^"]+\.inc)"', re.M)
+
+
 def order_files(files):
-    # Largest translation units first (e.g. nvn_mtl.m) so heavy files start immediately instead of trailing at the end.
-    def size_of(f):
-        try: return os.path.getsize(f)
-        except OSError: return 0
-    return sorted(files, key=lambda f: (-size_of(f), f))
+    # Largest translation units first (e.g. nvn_mtl.m, including its transitively included .inc files) so heavy files start immediately instead of trailing at the end.
+    memo = {}
+
+    def size_of(f, seen):
+        p = os.path.realpath(f)
+        if p in seen: return 0
+        if p in memo: return memo[p]
+        seen.add(p)
+        try:
+            st = os.path.getsize(p)
+            txt = pathlib.Path(p).read_text(errors='replace')
+        except OSError:
+            return 0
+        total = st
+        base = os.path.dirname(p)
+        for target in INC_RE.findall(txt):
+            total += size_of(os.path.join(base, target), seen)
+        memo[p] = total
+        return total
+
+    return sorted(files, key=lambda f: (-size_of(f, set()), f))
 
 def parse_diags(text):
     # clang-tidy's findings in dm/host and dm/gfx as (file, line, column, check, message); a finding of several checks counts for each

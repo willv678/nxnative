@@ -1,5 +1,6 @@
 // The launcher's storage (LauncherSettings.swift LauncherModel), run by test_launcher_storage.py on macOS: only choices that differ from the game's default are
-// stored, Reset to tested defaults followed by Play forgets the choices, an env file's values are kept. Arguments: the iOS and the Mac launcher.json of Breath of the Wild (settings.py, GFXAPI=nvn), and a temporary folder
+// stored, Reset to tested defaults followed by Play forgets the choices, an env file's values are kept. Arguments: the iOS and the Mac launcher.json of Breath of the Wild (settings.py, GFXAPI=nvn), and a temporary folder;
+// or --cloud-saves, the Mac launcher.json and the folder (launcher_layout_check.swift checkCloudSavesDuringPlay)
 import CryptoKit
 import Foundation
 import zlib
@@ -44,6 +45,12 @@ private func gzipTest(_ text: String) -> Data {
 }
 @main struct Check {
     static func main() {
+        if CommandLine.arguments[1] == "--cloud-saves" {   // a run of its own: this one makes real cloud save checks
+            let mac = try! JSONDecoder().decode(SettingsFile.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])))
+            let failed = checkCloudSavesDuringPlay(mac.settings, scratch: URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true))
+            print("launcher cloud saves: \(failed) failed")
+            exit(failed == 0 ? 0 : 1)
+        }
         var failed = 0
         func expect(_ c: Bool, _ what: String) { print((c ? "PASS " : "FAIL ") + what); if !c { failed += 1 } }
         let file = try! JSONDecoder().decode(SettingsFile.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
@@ -430,6 +437,9 @@ private func gzipTest(_ text: String) -> Data {
         expect(AccountUsers.effectiveSlot(defaults: d) == 0, "unregistered DM_USER falls back to User 1")
         unsetenv("DM_USER")
         expect(AccountUsers.applyToEnv(defaults: d) == 1 && String(cString: getenv("DM_USER")) == "2", "applyToEnv sets DM_USER from saved account.user")
+        setenv("DM_USER", "", 1)
+        expect(AccountUsers.fixedEnvValue() == nil && AccountUsers.effectiveSlot(defaults: d) == 1, "empty DM_USER honors saved account.user")
+        expect(AccountUsers.applyToEnv(defaults: d) == 1 && String(cString: getenv("DM_USER")) == "2", "applyToEnv overwrites empty DM_USER from saved account.user")
         unsetenv("DM_USER")
         AccountUsers.select(0, defaults: d)
         expect(d.object(forKey: AccountUsers.prefKey) == nil && AccountUsers.effectiveSlot(defaults: d) == 0 && AccountUsers.saveDir(slot: 0) == uSave,

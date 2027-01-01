@@ -49,13 +49,14 @@
 #   --os-min: the archives' system (default: for iOS the SDK's major version, e.g. 27.0; for macOS the major version this Mac runs, since the Mac app is built for the Mac that builds it).
 #   A device opens only an archive of its own major version (macOS 27.2 refused archives made for 26.0 and 26.6 and opened those for 27.0 and 27.2), and builds the bases itself
 #   otherwise: the SDK's version on a Mac whose system is older than its Xcode's SDK (macOS 26.6 with Xcode 27.1) left that Mac without them (GitHub issue #673)
-import argparse, concurrent.futures, contextlib, errno, filecmp, gzip, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, threading, time
+import argparse, concurrent.futures, contextlib, ctypes, errno, filecmp, gzip, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import romfs, shader_lib   # the libraries may be one file (shader_lib.py), read in place; metal-tt alone needs files of its own (real_libraries)
 import dmsh_abi as abi, dmsh_side
+import native_c   # nvn_arch_trim.c, the host's own trimmer (trim_archive)
 import vol_space   # the space metal-tt may write, with what APFS frees on demand
 
 _PRINT_LOCK = threading.Lock()
@@ -128,6 +129,7 @@ PART_OBJECT_BYTES = 3 << 30
 PART_BYTES = 7 << 29
 ARCHIVE_MAX_BYTES = 1 << 32
 PART_PIPELINES = 64000
+ARCH_TRIM = Path(__file__).resolve().parents[1] / 'nvn' / 'nvn_arch_trim.c'
 COLOUR = ('pixel_format', 'write_mask', 'blending_state', 'alpha_blend_operation', 'rgb_blend_operation', 'destination_alpha_blend_factor', 'destination_rgb_blend_factor',
           'source_alpha_blend_factor', 'source_rgb_blend_factor')
 
@@ -428,25 +430,12 @@ def _akb_fn3(h, lib_tag, entry, consts):
     _akb_u(h, 1); _akb_s(h, lib_tag); _akb_s(h, entry)
 
 
-def _lib_tag_cache(lib_dir, names):
-    """Map library stem -> host lib_tag_bytes digest (first 16 bytes of SHA-256 in lowercase hex) of the original <lib>.metallib bytes."""
-    def one(name):
-        h = hashlib.sha256()
-        with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
-            while chunk := f.read(1 << 20): h.update(chunk)
-        return h.hexdigest()[:32]
-    uniq = sorted(set(names))
-    if not uniq: return {}
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        return dict(zip(uniq, pool.map(one, uniq)))
-
-
 def bundle_keys3(lib_dir, bases, computes=(), constants_map=None, tags=None, declared=None, sparse_off_false=None):
     """Canonical DMPSOIX3 uint64 keys matching nvn_mtl.m arch_key3() for pair bases and compute pipelines (using original <lib>.metallib bytes even when needs_cut compiled a cut copy).
     Items in sparse_off_false (('b', base) or ('c', compute)) are hashed with dm_sparse_off = False to match the archived fallback descriptor."""
     cmap = HOST_CONSTANTS if constants_map is None else constants_map
     if tags is None:
-        tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [c[0] for c in computes])
+        tags = {name: d[:16].hex() for name, d in _library_digests(lib_dir, bases, computes).items()}
     if declared is None: declared = {}
     def fn_consts(lib, entry, use_sparse_false=False, use_pool_mark_off=False):
         if lib not in declared:
@@ -523,30 +512,38 @@ def outputs(out, work, archs):
     return {'files': files, 'keys': {arch: (work / f'key.{arch}').read_text() if (work / f'key.{arch}').is_file() else None for arch in archs}}
 
 
-def run_reused(work, key, out, archs, most=0):
+def run_reused(work, key, out, archs, most=0, trim=''):
     """Whether the last run had this key (run_key) and its outputs are as it left them → the note to print for each architecture, or None"""
     try: last = json.loads((work / 'run.key').read_text())
     except (OSError, ValueError): return None
     try:
         if not key or not isinstance(last, dict) or last.get('key') != key or last.get('outputs') != outputs(out, work, archs): return None
-        files = {arch: published_parts(out, work, arch, most) for arch in archs}
+        files = {arch: published_parts(out, work, arch, most, trim=trim) for arch in archs}
         if any(k is None for k in last['outputs']['keys'].values()) or not all(files.values()): return None
         if not all(f.with_suffix('.keys').is_file() for flist in files.values() for f in flist): return None
         return [f'pso_offline: {arch}: reused ({files_note(files[arch])}), the library and the lists as at the last run' for arch in archs]
     except (OSError, KeyError, TypeError, AttributeError): return None
 
 
-def library_digest(lib_dir, bases, computes=()):
-    """The bytes metal-tt consumes: a profile/chain stamp does not change when the same shaders are rebuilt by another Metal compiler."""
+def _library_digests(lib_dir, bases, computes=()):
+    """Map sorted library stem -> SHA-256 digest bytes of the original <lib>.metallib bytes (read on 8 threads)."""
     def digest(name):
         lib = hashlib.sha256()
         with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
             while chunk := f.read(1 << 20): lib.update(chunk)
         return lib.digest()
     names = sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {c[0] for c in computes})
-    h = hashlib.sha256()
+    if not names: return {}
     with concurrent.futures.ThreadPoolExecutor(8) as pool:   # the libraries read and hashed on a few threads, their digests taken in order: the same key
-        for name, d in zip(names, pool.map(digest, names)): h.update(name.encode() + b'\0'); h.update(d)
+        return dict(zip(names, pool.map(digest, names)))
+
+
+def library_digest(lib_dir, bases, computes=(), digests=None):
+    """The bytes metal-tt consumes: a profile/chain stamp does not change when the same shaders are rebuilt by another Metal compiler."""
+    names = sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {c[0] for c in computes})
+    if digests is None: digests = _library_digests(lib_dir, bases, computes)
+    h = hashlib.sha256()
+    for name in names: h.update(name.encode() + b'\0'); h.update(digests[name])
     return h.hexdigest()
 
 
@@ -1025,12 +1022,12 @@ def real_libraries(lib_dir, bases, work, computes=()):
 def clear_real_libraries(work): shutil.rmtree(Path(work) / 'libraries', ignore_errors=True)
 
 
-def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), scratch=None, known_bad=None, ever_clean=None, sparse_bad_fns=None):
+def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), scratch=None, known_bad=None, ever_clean=None, sparse_bad_fns=None, digests=None):
     """Cache one bounded group by its actual libraries and descriptors; also used for an isolated pilot. The pipelines it left out are in read_failed(work, arch)"""
     work.mkdir(parents=True, exist_ok=True)
     configuration = script(lib_dir, bases, computes, host_constants(platform, osmin))
     js = work / 'bases.mtl4-json'
-    key = archive_key(configuration, library_digest(lib_dir, bases, computes), arch, platform, osmin, toolchain)
+    key = archive_key(configuration, library_digest(lib_dir, bases, computes, digests=digests), arch, platform, osmin, toolchain)
     del configuration
     dst, kf = work / f'{arch}.mtl4a', work / f'key.{arch}'
     if dst.is_file() and dst.stat().st_size and kf.is_file() and kf.read_text().strip() == key and not failed_needs_sparse_retry(work, arch):
@@ -1132,6 +1129,33 @@ def macho_offsets_ok(path):
     return True
 
 
+def trim_state(platform):
+    """What a published archive depends on besides its pipelines: '' when it stays whole, else the trimmer's digest. The reuse records hold it, so turning the switch or fixing the
+    trimmer publishes again from the cached groups, which stay whole (metal-pack refuses trimmed ones). The Mac's archives only: no iPhone has opened a trimmed one yet (nvn_mtl.m
+    arch_trim_on has the same condition)"""
+    if platform != 'macos' or os.environ.get('DM_PSO_ARCH_TRIM') == '0': return ''
+    return 'trim-' + hashlib.sha256(ARCH_TRIM.read_bytes()).hexdigest()[:12]
+
+
+def trim_archive(src, dst, platform):
+    """Whether dst now holds src, an archive about to be published, without its shader bitcode, which no lookup reads and is half of it (dm/gfx/nvn/nvn_arch_trim.c, what the host does to
+    the files it writes; src may be dst). Not when src is not exactly as that code expects: the whole one is published then"""
+    if not trim_state(platform): return False
+    if src != dst and dst.is_file() and dst.stat().st_size > 0 and dst.stat().st_mtime_ns >= src.stat().st_mtime_ns: return True
+    lib = native_c.load(ARCH_TRIM)
+    if lib is None: return False
+    lib.arch_trim.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
+    lib.arch_trim.restype = ctypes.c_char_p
+    tmp = dst.with_name(dst.name + '.tmp')
+    why = lib.arch_trim(os.fsencode(src), os.fsencode(tmp))
+    if not why and not macho_offsets_ok(tmp): why = b'the copy has wrong offsets'
+    if why:
+        tmp.unlink(missing_ok=True); _say(f'pso_offline: {src.name} keeps its shader bitcode ({why.decode()})')
+        return False
+    os.replace(tmp, dst)
+    return True
+
+
 def parts_of(pieces, counts, most=0):
     """The groups' pieces (in group order) in runs of at most PART_OBJECT_BYTES of pre-__metallib bytes, PART_BYTES of piece bytes, and PART_PIPELINES (most, when given) of
     pipelines (counts, one per piece), one file each; a piece larger than a part has one of its own"""
@@ -1147,20 +1171,21 @@ def parts_of(pieces, counts, most=0):
 def parts_record(work, arch): return work / f'parts.{arch}'
 
 
-def parts_text(n, most=0): return f'{n}\t{most or PART_PIPELINES}\t{PART_BYTES}\t{PART_OBJECT_BYTES}\n'   # parts.<arch>: how many files, by which limits
+def parts_text(n, most=0, trim=''):   # parts.<arch>: how many files, by which limits, trimmed by which trimmer (trim_state)
+    return '\t'.join([str(n), str(most or PART_PIPELINES), str(PART_BYTES), str(PART_OBJECT_BYTES), *filter(None, [trim])]) + '\n'
 
 
-def published_parts(out, work, arch, most=0, legacy_pipelines=None):
-    """The archive's files as the last run published them (parts.<arch> in the work folder), [] when one is missing, an extra file sits beside them, the limits changed, or a
-    pre-parts single file exceeds any limit (merged again from the cached groups). legacy_pipelines is passed only by main() (not run_reused) to allow reusing a pre-parts single file."""
+def published_parts(out, work, arch, most=0, legacy_pipelines=None, trim=''):
+    """The archive's files as the last run published them (parts.<arch> in the work folder), [] when one is missing, an extra file sits beside them, the limits or the trim changed,
+    or a pre-parts single file exceeds any limit (merged again from the cached groups). legacy_pipelines is passed only by main() (not run_reused) to allow reusing a pre-parts single file."""
     single = out / part_name(arch, 1)
     extra = [f for f in out.glob(f'{arch}-part-*.mtl4a') if f.is_file()]
     try: n, *limits = parts_record(work, arch).read_text().split()
     except OSError:
-        if legacy_pipelines is None or most or extra or legacy_pipelines > PART_PIPELINES: return []
+        if legacy_pipelines is None or most or extra or trim or legacy_pipelines > PART_PIPELINES: return []
         if not single.is_file() or single.stat().st_size > PART_BYTES or pre_metallib_bytes(single) > PART_OBJECT_BYTES or not macho_offsets_ok(single): return []
         return [single]
-    if not n.isdigit() or int(n) < 1 or parts_text(n, most).split()[1:] != limits: return []
+    if not n.isdigit() or int(n) < 1 or parts_text(n, most, trim).split()[1:] != limits: return []
     total = int(n)
     files = [out / part_name(arch, i, total) for i in range(1, total + 1)]
     if total == 1 and extra: return []
@@ -1172,7 +1197,7 @@ def files_note(files):   # '820 MB', or '16012 MB in 4 files'
     return f'{sum(f.stat().st_size for f in files) / 2**20:.0f} MB' + (f' in {len(files)} files' if len(files) > 1 else '')
 
 
-def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0, scratch=None, sparse_fallbacks=None, base_jobs=1):
+def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0, scratch=None, sparse_fallbacks=None, base_jobs=1, digests=None):
     """Limit compiler input size, then combine every completed group into the usual single archive, or into one file per part (parts_of) when the groups exceed a part; returns
     (failed_bases, failed_computes, partials, chunk_items) where partials holds [part] for one file or part_name(arch, 1..total, total) + '.partial' beside it for the caller to publish.
 
@@ -1192,7 +1217,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
         _say(f'pso_offline: {arch}: {kind} batch {index}/{kind_total}: {f"{len(group)} bases" if group else f"{len(cgroup)} compute pipelines"}, compiling or checking cache')
         with fb_lock: kb, ec, sbf = (set(known_bad), set(ever_clean), set(sparse_bad_fns)) if group else (None, None, None)
         bdir = work / f'batches.{arch}' / name
-        try: piece, reused = compile_batch(lib_dir, group, bdir, arch, platform, osmin, toolchain, cgroup, scratch=scratch, known_bad=kb, ever_clean=ec, sparse_bad_fns=sbf)
+        try: piece, reused = compile_batch(lib_dir, group, bdir, arch, platform, osmin, toolchain, cgroup, scratch=scratch, known_bad=kb, ever_clean=ec, sparse_bad_fns=sbf, digests=digests)
         except BaseException:
             stopped.set(); raise
         _say(f'pso_offline: {arch}: {kind} batch {index}/{kind_total}: ready ({"reused" if reused else "compiled"})')
@@ -1824,7 +1849,10 @@ def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, li
                         kept.append(e)
                 update_prewarm_keys(ckeys, kept)
             name = f'{arch}-prewarm-{bi - 1:02d}'
-            arch_publish[f'{name}.mtl4a'] = cache
+            cut = arch_dir / f'{stem}.{trim_state(platform)}'   # the trimmed copy is published, the cached batch stays whole
+            arch_publish[f'{name}.mtl4a'] = cut if trim_archive(cache, cut, platform) else cache
+            for old in arch_dir.glob(f'{stem}.trim*'):
+                if old != arch_publish[f'{name}.mtl4a']: old.unlink()
             if ckeys.is_file(): arch_publish[f'{name}.keys'] = ckeys
             arch_files.append(out / f'{name}.mtl4a')
             arch_failed += [(arch, f'prewarm-{bi - 1:02d}', kind, why) for _, kind, why in omitted]
@@ -1945,7 +1973,7 @@ def build(a, lib_dir, out, work, scratch):
     t0 = time.time()
     osmin = a.os_min or (None if a.script_only and a.platform == 'ios' else os_min_default(a.platform))
     quick = None if a.script_only else run_key(a, archs, text, osmin)
-    if quick and (notes := run_reused(work, quick, out, archs, a.part_pipelines)):
+    if quick and (notes := run_reused(work, quick, out, archs, a.part_pipelines, trim_state(a.platform))):
         print('\n'.join(notes))
         prewarm = update_prewarm(a, lib_dir, out, work, archs, zero, scratch=scratch)
         if prewarm is not None:
@@ -1976,17 +2004,20 @@ def build(a, lib_dir, out, work, scratch):
     gpus = archs   # the prewarm files' architectures, also when there is no pair archive
     if not bases and not computes: archs = []   # no pair, or every eligible pair needs device specialization, and no compute pipeline; clear old archives and still write the stamp and the remainder list
     tv = tool_version(a.platform) if bases or computes else 'not used (function constants only)'
-    libraries = library_digest(lib_dir, bases, computes)
+    lib_digests = _library_digests(lib_dir, bases, computes)
+    libraries = library_digest(lib_dir, bases, computes, digests=lib_digests)
     keys = {arch: archive_key(configuration, libraries, arch, a.platform, osmin, tv) for arch in archs}
     del configuration   # the compiler reads the script from disk
     failed_bases, failed_computes = [], []   # what metal-tt could not compile for some architecture (compile_isolating): those pairs go to the device with rest
-    lib_tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [c[0] for c in computes]) if archs else {}
+    lib_tags = {name: d[:16].hex() for name, d in lib_digests.items()} if archs else {}
     declared_cache = {}
     published = {}   # each architecture's archive files
+    trim, groups = trim_state(a.platform), groups_of(bases, computes, a.batch_size) if a.batch_size else []
     for arch, key in keys.items():
         dst, kf = out / part_name(arch, 1), work / f'key.{arch}'
-        files = published_parts(out, work, arch, a.part_pipelines, legacy_pipelines=len(bases) + len(computes))
-        if files and kf.is_file() and kf.read_text().strip() == key and not failed_needs_sparse_retry(work, arch):
+        files = published_parts(out, work, arch, a.part_pipelines, legacy_pipelines=len(bases) + len(computes), trim=trim)
+        current = kf.is_file() and kf.read_text().strip() == key and not failed_needs_sparse_retry(work, arch)
+        if files and current:
             fb, fc = read_failed(work, arch)
             sparse_fb = read_sparse_fallback(work, arch)
             if len(files) == 1 and not files[0].with_suffix('.keys').is_file():
@@ -1994,10 +2025,16 @@ def build(a, lib_dir, out, work, scratch):
                 write_keys3(files[0].with_suffix('.keys'), bundle_keys3(lib_dir, [b for b in bases if b not in fb_set], [c for c in computes if c not in fc_set], cmap, lib_tags, declared_cache, sparse_off_false=sparse_fb or None))
             if all(f.with_suffix('.keys').is_file() for f in files):
                 if not parts_record(work, arch).is_file():
-                    parts_record(work, arch).write_text(parts_text(len(files), a.part_pipelines))
+                    parts_record(work, arch).write_text(parts_text(len(files), a.part_pipelines, trim))
                 published[arch] = files
                 print(f'pso_offline: {arch}: reused ({files_note(files)})')
                 failed_bases += fb; failed_computes += fc; continue
+        if trim and current and len(groups) == 1 and published_parts(out, work, arch, a.part_pipelines):   # a whole archive of one group, from before that group was cached: it is its piece
+            piece = work / f'batches.{arch}' / groups[0][0] / f'{arch}.mtl4a'
+            publish(dst, piece); (piece.parent / kf.name).write_text(key + '\n')
+            for f in (failed_file(work, arch), sparse_fallback_file(work, arch)):
+                if f.is_file(): shutil.copyfile(f, piece.parent / f.name)
+                else: (piece.parent / f.name).unlink(missing_ok=True)
         kf.unlink(missing_ok=True); parts_record(work, arch).unlink(missing_ok=True)
         for f in [dst, *out.glob(f'{arch}-part-*.mtl4a')]:
             f.unlink(missing_ok=True); f.with_suffix('.keys').unlink(missing_ok=True)
@@ -2007,14 +2044,19 @@ def build(a, lib_dir, out, work, scratch):
         run_work = None
         sparse_fb = set()
         try:
-            if a.batch_size and len(groups_of(bases, computes, a.batch_size)) > 1:
-                fb, fc, partials, chunk_items = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch, sparse_fallbacks=sparse_fb, base_jobs=a.base_jobs)
+            if len(groups) > 1:
+                fb, fc, partials, chunk_items = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch, sparse_fallbacks=sparse_fb, base_jobs=a.base_jobs, digests=lib_digests)
             else:
-                run_work = scratch.sub(f'single-{arch}', space_needed(len(bases) + len(computes)))
-                cdir = run_work or work
-                cjs = cdir / 'bases.mtl4-json' if run_work else js
-                cpart = cdir / f'{arch}.mtl4a.partial'
-                fb, fc = compile_isolating(lib_dir, bases, computes, cjs, cpart, cdir, arch, a.platform, osmin, sparse_fallbacks=sparse_fb)
+                if groups and a.platform == 'macos':   # cached as a group of several is, whole, so a change of the trim runs no metal-tt
+                    piece, _ = compile_batch(lib_dir, bases, work / f'batches.{arch}' / groups[0][0], arch, a.platform, osmin, tv, computes, scratch=scratch, digests=lib_digests)
+                    (fb, fc), sparse_fb = read_failed(piece.parent, arch), read_sparse_fallback(piece.parent, arch)
+                    cpart = part; shutil.copyfile(piece, cpart)
+                else:
+                    run_work = scratch.sub(f'single-{arch}', space_needed(len(bases) + len(computes)))
+                    cdir = run_work or work
+                    cjs = cdir / 'bases.mtl4-json' if run_work else js
+                    cpart = cdir / f'{arch}.mtl4a.partial'
+                    fb, fc = compile_isolating(lib_dir, bases, computes, cjs, cpart, cdir, arch, a.platform, osmin, sparse_fallbacks=sparse_fb)
                 partials = [cpart]
                 fb_set, fc_set = set(fb), set(fc)
                 chunk_items = [([b for b in bases if b not in fb_set], [c for c in computes if c not in fc_set])]
@@ -2022,9 +2064,10 @@ def build(a, lib_dir, out, work, scratch):
             total = len(partials)
             published[arch] = [out / part_name(arch, n, total) for n in range(1, total + 1)]
             for src, target, (cb, cc) in zip(partials, published[arch], chunk_items):
+                trim_archive(src, src, a.platform)
                 publish(src, target)
                 write_keys3(target.with_suffix('.keys'), bundle_keys3(lib_dir, cb, cc, cmap, lib_tags, declared_cache, sparse_off_false=sparse_fb or None))
-            parts_record(work, arch).write_text(parts_text(total, a.part_pipelines)); kf.write_text(key + '\n')
+            parts_record(work, arch).write_text(parts_text(total, a.part_pipelines, trim)); kf.write_text(key + '\n')
         finally:
             if run_work is not None: shutil.rmtree(run_work, ignore_errors=True)
         print(f'pso_offline: {arch}: {files_note(published[arch])} in {time.time() - t1:.0f} s')

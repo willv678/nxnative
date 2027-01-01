@@ -68,7 +68,7 @@ static id<MTLRenderPipelineState> tf_pso(NvShader *vs) {
     pso_key k; static const uint32_t cf[8]; pso_key_fill(&k, vs, nil, cf, 0, 0, 1, 0); k.fsfn = TF_MARK;
     id<MTLRenderPipelineState> cached = hm_get_id(&g_pso, &k);
     if (cached || hm_get_id(&g_pso_fail, &k)) return cached;
-    NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(pso_desc(&k, vs, nil, nil, 0), !k.border, &e);
+    NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build_ex_sb(pso_desc(&k, vs, nil, nil, 0), pso_off(&k, nil, 0), sb_pair_of(&k, vs, nil), &e, 1, NULL);
     if (!ps) { MLOG("[RED] transform feedback pipeline %s: %s", vs->key, e.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null); }
     else hm_put_id(&g_pso, &k, ps);
     return ps;
@@ -124,7 +124,7 @@ static int tf_job_cpu(NvShader *vs, uint32_t count, uint32_t primitive, const p_
 // storage buffer, a uniform binding the shadows cannot give) or writes over one does not join: the pass ends and the updates land before it, as before every tf_prepare
 static int tf_update_waits(NvProg *pr, const p_draw *dw, const nvn_tf_job *j) {
     if (!g_nubd) return 0;
-    for (int b = 0; b < 4; b++) if (j->stride[b] && j->args[0]) { uint64_t lo = S.tf[b].addr + j->offset[b]; if (ubd_hits(lo, lo + (uint64_t)j->args[0] * j->stride[b])) return 1; }
+    for (int b = 0; b < 4; b++) if (j->stride[b] && j->args[0]) { uint64_t lo = S.tf[b].addr + j->offset[b], len = (uint64_t)j->args[0] * j->stride[b]; if (len > UINT64_MAX - lo || ubd_overlaps_phys(lo, lo + len)) return 1; }
     return ubd_conflict(pr, dw, NULL);
 }
 // Whether a capture's vertex stage writes memory, or reads it through a binding whose range tf_order does not take from the state (a texture, an image, a buffer texture,
@@ -189,15 +189,24 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
     }
     if(!g_tf_enc){rp_end();ubd_land();}
     vbuf_prepare(vs?&vs->rf:NULL,dw,NULL);   // a copy or a conversion it makes ends the open capture pass (tf_pass_end where the encoders begin)
-    if(!g_tf_enc) {
-        enc_close_blit();
-        MTL4RenderPassDescriptor *rd=[MTL4RenderPassDescriptor new];rd.renderTargetWidth=rd.renderTargetHeight=rd.defaultRasterSampleCount=1;
-        g_tf_enc=enc_r_begin(rd);g_tf_npass++;
+    ub_padded_prepare_sh(vs, 0, 1);
+    id<MTL4RenderCommandEncoder> en = nil;
+    g_sb_flip=0;
+    for(int tries=0;;tries++) {
+        if(!g_tf_enc) {
+            enc_close_blit();
+            MTL4RenderPassDescriptor *rd=[MTL4RenderPassDescriptor new];rd.renderTargetWidth=rd.renderTargetHeight=rd.defaultRasterSampleCount=1;
+            g_tf_enc=enc_r_begin(rd);g_tf_npass++;
+        }
+        en=g_tf_enc;enc_r_pso(en,ps);
+        {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){RED_ONCE(158,"vertex stream %d's buffer %#llx is in no memory pool; draw skipped",bad,(unsigned long long)S.vbuf[bad].address);tf_pass_end();return;}}
+        vconv_bind(en,vs,1,dw,NULL);
+        args_dirty_all();encode_args(en,vs,0,1);
+        if(!capture_enc_lost(g_tf_enc,tries))break;
     }
-    id<MTL4RenderCommandEncoder> en=g_tf_enc;enc_r_pso(en,ps);
-    {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){RED_ONCE(158,"vertex stream %d's buffer %#llx is in no memory pool; draw skipped",bad,(unsigned long long)S.vbuf[bad].address);tf_pass_end();return;}}
-    vconv_bind(en,vs,1,dw,NULL);
-    args_dirty_all();encode_args(en,vs,0,1);enc_r_vbuf(en,14,job);
+    if(!g_tf_enc)return;
+    if(__builtin_expect(g_sb_flip,0)){g_sb_flip=0;id<MTLRenderPipelineState> rps=tf_pso(vs);if(rps)enc_r_pso(en,rps);}
+    enc_r_vbuf(en,14,job);
     for(int b=0;b<4;b++)if(vs->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
     enc_r_draw_instanced(en,MTLPrimitiveTypePoint,dw->first,dw->count,instances,dw->base_instance);
     if(cpu){for(int k=0;k<nw;k++){g_tf_w[g_tf_nw].lo=wl[k];g_tf_w[g_tf_nw].hi=wh[k];g_tf_nw++;}   // what later captures of this pass must wait for (tf_order)
@@ -211,8 +220,16 @@ static void tf_geometry(NvShader *reader,uint64_t indices,uint64_t args,uint32_t
     id<MTLRenderPipelineState> ps=tf_pso(reader);if(!ps)return;
     uint64_t dst[4]={0};uint64_t job=tf_prepare(reader,args,indices,0,primitive,0,0,base_instance,dst);if(!job)return;
     tf_pass_end();
-    MTL4RenderPassDescriptor *rd=[MTL4RenderPassDescriptor new];rd.renderTargetWidth=rd.renderTargetHeight=rd.defaultRasterSampleCount=1;
-    id<MTL4RenderCommandEncoder> en=enc_r_begin(rd);enc_r_pso(en,ps);args_dirty_all();encode_args(en,reader,0,1);enc_r_vbuf(en,14,job);
+    ub_padded_prepare_sh(reader, 0, 1);
+    id<MTL4RenderCommandEncoder> en;
+    g_sb_flip=0;
+    for(int tries=0;;tries++){
+        en=side_render();enc_r_pso(en,ps);args_dirty_all();encode_args(en,reader,0,1);
+        if(!side_lost(tries))break;
+    }
+    if(!g_side_enc)return;
+    if(__builtin_expect(g_sb_flip,0)){g_sb_flip=0;id<MTLRenderPipelineState> rps=tf_pso(reader);if(rps)enc_r_pso(en,rps);}
+    enc_r_vbuf(en,14,job);
     for(int b=0;b<4;b++)if(reader->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
-    enc_r_draw_indirect(en,MTLPrimitiveTypePoint,job+16);enc_r_end(en);tf_note(reader);
+    enc_r_draw_indirect(en,MTLPrimitiveTypePoint,job+16);side_end();tf_note(reader);
 }

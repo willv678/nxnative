@@ -24,12 +24,31 @@ static int memory_getpagesize(void) {
     return getpagesize();
 #endif
 }
+// The guest-file watcher against a scripted disk (watcher_disk): what it asks the system once a second. Every other thread gets the real calls
+#include <sys/param.h>
+#include <sys/mount.h>
+static unsigned memory_sleep(unsigned seconds);
+static int memory_fstatfs(int fd, struct statfs *fs);
+static int memory_mincore(const void *addr, size_t len, char *vec);
+static _Noreturn void memory_exit(int code);
+#include <CoreFoundation/CoreFoundation.h>
+static Boolean memory_url_property(CFURLRef url, CFStringRef key, void *value, CFErrorRef *error);
 #define getpagesize memory_getpagesize
 #define mprotect memory_mprotect
 #define mmap memory_mmap
 #define pthread_create memory_pthread_create
 #define abort memory_abort
+#define sleep memory_sleep
+#define fstatfs memory_fstatfs
+#define mincore memory_mincore
+#define _exit memory_exit
+#define CFURLCopyResourcePropertyForKey memory_url_property
 #include "../hle_svc.c"
+#undef CFURLCopyResourcePropertyForKey
+#undef _exit
+#undef mincore
+#undef fstatfs
+#undef sleep
 #undef abort
 #undef pthread_create
 #undef mprotect
@@ -46,6 +65,39 @@ static int memory_pthread_create(pthread_t *thread, const pthread_attr_t *attr, 
         ++file_worker_starts;
     }
     return pthread_create(thread, attr, entry, arg);
+}
+
+// The disk of watcher_disk, in bytes, second by second (index 0 is the first second): free space, dirty bytes of the guest files still in memory, and what the system could purge
+typedef struct { const char *name; int seconds; double avail[12], dirty[12], purgeable[12]; } disk_script;
+static _Thread_local const disk_script *t_disk; static _Thread_local int t_disk_sec; static _Thread_local size_t t_disk_seen; static _Thread_local unsigned *t_disk_imp_calls;
+static unsigned memory_sleep(unsigned seconds) {
+    if (!t_disk) return sleep(seconds);
+    if (++t_disk_sec >= t_disk->seconds) pthread_exit((void *)(intptr_t)0);   // the script is over and the game still runs
+    return 0;
+}
+static int memory_fstatfs(int fd, struct statfs *fs) {
+    if (!t_disk) return fstatfs(fd, fs);
+    memset(fs, 0, sizeof *fs); fs->f_bsize = 4096; fs->f_bavail = (uint64_t)(t_disk->avail[t_disk_sec] / 4096);
+    return 0;
+}
+static int memory_mincore(const void *addr, size_t len, char *vec) {   // the first pages of the guest's memory are the dirty ones
+    if (!t_disk) return mincore(addr, len, vec);
+    if (addr == (const void *)g_as) t_disk_seen = 0;
+    size_t pg = (size_t)memory_getpagesize(), pages = (len + pg - 1) / pg;
+    memset(vec, 0, pages);   // one answer for every page, a last part of one too, as mincore gives
+    for (size_t i = 0; i < pages; i++, t_disk_seen += pg) if (t_disk_seen < (size_t)t_disk->dirty[t_disk_sec]) vec[i] = MINCORE_INCORE | MINCORE_MODIFIED;
+    return 0;
+}
+static Boolean memory_url_property(CFURLRef url, CFStringRef key, void *value, CFErrorRef *error) {
+    if (!t_disk) return CFURLCopyResourcePropertyForKey(url, key, value, error);
+    if (t_disk_imp_calls) (*t_disk_imp_calls)++;
+    int64_t v = (int64_t)(t_disk->avail[t_disk_sec] + t_disk->purgeable[t_disk_sec]);
+    *(CFNumberRef *)value = CFNumberCreate(NULL, kCFNumberSInt64Type, &v);
+    return true;
+}
+static _Noreturn void memory_exit(int code) {
+    if (t_disk) pthread_exit((void *)(intptr_t)((t_disk_sec + 1) * 1000 + code));   // the watcher stopped the game
+    _exit(code);
 }
 
 static module_t test_modules[2];
@@ -74,6 +126,8 @@ int dm_exl_view_source_ok(uint64_t src, uint64_t size) { (void)src; (void)size; 
 void dm_exl_code_prepare(uint64_t src) { (void)src; }
 int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
 int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
+static int test_sdk_major = 16;
+int dm_sdk_major(void) { return test_sdk_major; }
 int dm_sdk_ounce(void) {
 #ifdef TEST_SDK_OUNCE
     return TEST_SDK_OUNCE;
@@ -867,6 +921,63 @@ static void file_bss(void) {
     assert(atomic_load(&g_gf_nbss) == 0);
     assert(!munmap(img, total));
 }
+// The watcher itself (guest_file_thread), a second at a time: the second it stops the game in (exit code 87), 0 when the game still runs at the script's end
+typedef struct { const disk_script *disk; unsigned imp_calls; } watcher_disk_ctx;
+static void *watcher_disk_thread(void *arg) {
+    watcher_disk_ctx *ctx = arg;
+    t_disk = ctx->disk; t_disk_sec = -1; t_disk_imp_calls = &ctx->imp_calls;
+    return guest_file_thread(NULL);   // leaves through memory_sleep or memory_exit (pthread_exit)
+}
+static int watcher_disk_run(const disk_script *d, unsigned *imp_calls_out) {
+    watcher_disk_ctx ctx = {d, 0};
+    pthread_t th; void *code = NULL;
+    assert(!(pthread_create)(&th, NULL, watcher_disk_thread, &ctx) && !pthread_join(th, &code));
+    int second = (int)(intptr_t)code / 1000, exit_code = (int)(intptr_t)code % 1000;
+    assert(exit_code == (second ? 87 : 0));
+    if (imp_calls_out) *imp_calls_out = ctx.imp_calls;
+    if (second) printf("watcher: %s: stopped in second %d\n", d->name, second); else printf("watcher: %s: went on\n", d->name);
+    return second;
+}
+static void watcher_disk(void) {
+    if (g_gf_n) return;   // the guest-file runs have the real watcher at work on the same state
+    const double M = 1 << 20;
+    char tmpl[] = "/tmp/t_svc_watcher.XXXXXX"; int fd = mkstemp(tmpl);
+    assert(fd >= 0 && !unlink(tmpl));
+    uint64_t min0 = g_gf_min_free; int tab0 = g_gf_tab[0];
+    char dir0[sizeof g_gf_dir]; memcpy(dir0, g_gf_dir, sizeof dir0); snprintf(g_gf_dir, sizeof g_gf_dir, "/tmp");   // where the purgeable space is asked for
+    g_gf_tab[0] = fd; g_gf_n = 1; g_gf_min_free = (uint64_t)(100 * M);
+    assert(guest_file_opened_bytes((size_t)memory_getpagesize()) >= (uint64_t)(12 * M));   // room for the script's dirty pages
+    // 12 MB dirty, and the kernel writes them out from the third second on: the free space falls by what the dirty pages no longer need. The room left is 105 MB throughout, over the 100
+    unsigned imp_calls = 0;
+    disk_script flushed = {"dirty pages written out", 9, {117*M, 117*M, 109*M, 105*M, 105*M, 105*M, 105*M, 105*M, 105*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {0}};
+    assert(watcher_disk_run(&flushed, &imp_calls) == 0 && imp_calls == 1);
+    // The same with something else filling the disk: the room falls under the minimum in the fifth second, and the game is stopped then
+    disk_script full = {"the disk fills up", 9, {117*M, 117*M, 109*M, 101*M, 95*M, 90*M, 85*M, 80*M, 75*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {0}};
+    assert(watcher_disk_run(&full, NULL) == 5);
+    // Short of f_bavail, with enough the system can purge: the game goes on, and stops once f_bavail's own room is under half the minimum
+    disk_script purge = {"the system can purge", 9, {117*M, 117*M, 90*M, 80*M, 80*M, 80*M, 80*M, 80*M, 80*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M}};
+    assert(watcher_disk_run(&purge, NULL) == 0);
+    disk_script half = {"under half the minimum", 9, {117*M, 117*M, 90*M, 49*M, 49*M, 49*M, 49*M, 49*M, 49*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M}};
+    assert(watcher_disk_run(&half, NULL) == 4);
+    // The purgeable space, 40 MB, is asked for in the third second; the free space goes on falling. In the sixth the two together are 95 MB, under the minimum: the figure of the
+    // third second (130 MB) must not carry the game on to the next time it is asked for
+    disk_script spent = {"the purgeable space is not enough", 9, {117*M, 117*M, 90*M, 70*M, 62*M, 55*M, 54*M, 53*M, 52*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M}};
+    assert(watcher_disk_run(&spent, NULL) == 6);
+    // In second 11 dirty pages are freshly counted (sec % 10 == 1) while purgeable space is still from second 3 (imp_at != sec): when f_bavail falls because purgeable caches grew
+    // (real important capacity 55 + 60 = 115 MB >= 100 MB), the watcher must re-read purgeable space before stopping rather than exiting on the lowered second-3 figure (95 MB)
+    disk_script purge_grew = {"purgeable space grew by second 11", 12,
+        {117*M, 117*M, 90*M, 85*M, 85*M, 85*M, 85*M, 85*M, 85*M, 85*M, 55*M, 55*M},
+        {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 60*M, 60*M}};
+    assert(watcher_disk_run(&purge_grew, &imp_calls) == 0 && imp_calls == 2);
+    // Same second-11 drop with purgeable space still 40 MB (real important capacity 55 + 40 = 95 MB < 100 MB): re-reads and stops in second 11
+    disk_script purge_short11 = {"purgeable space short in second 11", 12,
+        {117*M, 117*M, 90*M, 85*M, 85*M, 85*M, 85*M, 85*M, 85*M, 85*M, 55*M, 55*M},
+        {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M}};
+    assert(watcher_disk_run(&purge_short11, NULL) == 11);
+    g_gf_n = 0; g_gf_tab[0] = tab0; g_gf_min_free = min0; memcpy(g_gf_dir, dir0, sizeof dir0); close(fd);
+}
 static void heap_regrow(void) {
     assert(!resize(4 * 1024 * 1024));
     memset((void *)(heap + 3 * 1024 * 1024), 0x5a, P);
@@ -986,6 +1097,7 @@ static size_t helper_size;
 static int helper_started, helper_destroyed, helper_freed;
 void dm_thread_mark_host(void) {}
 void dm_thread_register_host(int prio) { (void)prio; }
+void dm_thread_exit_host(void) {}
 uint32_t thr_cur_handle(void) { return 0x1001; }
 static void *helper_malloc(size_t n) {
     assert(n < 0x200000); assert(!resize(0x200000));
@@ -1416,6 +1528,30 @@ int main(int argc, char **argv) {
       if (!p) { uint64_t regs[31] = {0}; svc_dispatch(0x07, regs, 0); _exit(99); }
       int st = 0; assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
+#if !TARGET_OS_IPHONE
+    if (!getenv("DM_ALIAS_SIZE")) {
+        // SDK 0 (36-bit process layout): Mac reservation uses the 4 GB 36-bit alias floor, stays within 2^36,
+        // and (outside ASan) stays in one 64 GB window with low 36 bits >= 8 GB so modules/host stacks cannot collide.
+        pid_t p = fork(); assert(p >= 0);
+        if (!p) {
+            test_sdk_major = 0;
+            mem_init();
+            size_t want_alias = DM_GAME_MEM_ALIAS > DM_SWITCH_ALIAS_36 ? DM_GAME_MEM_ALIAS : DM_SWITCH_ALIAS_36;
+            size_t cap_alias = ((UINT64_C(1) << 36) - ((uintptr_t)g_alias - (uintptr_t)g_as)) & ~((size_t)getpagesize() - 1);
+            if (want_alias > cap_alias) want_alias = cap_alias;
+            assert(info(I_AliasSize) == want_alias);
+            assert(g_reserve <= (UINT64_C(1) << 36));
+#if !__has_feature(address_sanitizer)
+            uint64_t lo = (uint64_t)(uintptr_t)g_as, hi = lo + (uint64_t)g_reserve;
+            assert(hi <= (UINT64_C(1) << 40));
+            assert((lo >> 36) == ((hi - 1) >> 36));
+            assert((lo & ((UINT64_C(1) << 36) - 1)) >= (UINT64_C(8) << 30));
+#endif
+            _exit(0);
+        }
+        int st = 0; assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+#endif
     pthread_t threads[8]; uint64_t addresses[8];
     for (unsigned i = 0; i < 8; ++i) assert(!pthread_create(&threads[i], NULL, init_worker, &addresses[i]));
     for (unsigned i = 0; i < 8; ++i) { assert(!pthread_join(threads[i], NULL)); assert(addresses[i] == addresses[0]); }
@@ -1433,6 +1569,7 @@ int main(int argc, char **argv) {
 #endif
     }
 #endif
+    watcher_disk();
     layout_order(); readonly_shared_memory(); transfer_memory_setup();
     lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); stack_pages_released(); module_sources(); module_back_patch(); process_memory_walk(); failures(); release_fallback(); file_rule(); file_sweep(); file_bss(); heap_regrow(); stack_placement(); concurrency(); fragmented_queries();
     guest_helper();
@@ -1482,6 +1619,65 @@ int main(int argc, char **argv) {
     assert(room <= g_heap_cap && !resize(room) && info(I_UsedMem) == DM_GAME_MEM_USED + room && !resize(0));
     assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + P) == 0x10801 && !g_heap_cur);
     g_nmod = 0;
+    // dm_guest_regions and SDK 0 36-bit HIPC address resolution: resolves backed heap, mapped stack, and mapped alias
+    // addresses when unique, leaves unbacked pointers unchanged, and rejects ambiguous 64 GB collisions.
+    {
+        uint64_t reg_as = 0, reg_as_n = 0, reg_stack = 0, reg_stack_n = 0;
+        dm_guest_regions(&reg_as, &reg_as_n, &reg_stack, &reg_stack_n);
+        assert(reg_as == (uintptr_t)g_as && reg_as_n == g_reserve && reg_stack == stack && reg_stack_n == info(I_StackSize));
+
+        uint64_t low_mask = (UINT64_C(1) << 36) - 1, out = 0;
+        assert(!resize(0x200000));
+        uint64_t h_ptr = heap + 0x1234;
+        assert(dm_guest_as_resolve_36(h_ptr & low_mask, 0x100, &out) == 1 && out == h_ptr);
+        uint64_t h_unbacked = (heap + g_heap_cur + 0x1000) & low_mask;
+        assert(dm_guest_as_resolve_36(h_unbacked, 0x100, &out) == 0 && out == h_unbacked);
+
+        assert(!pages(1, alias, 0x20000));
+        uint64_t a_ptr = alias + 0x4560;
+        assert(dm_guest_as_resolve_36(a_ptr & low_mask, 0x100, &out) == 1 && out == a_ptr);
+        uint64_t a_unbacked = (alias + 0x30000) & low_mask;
+        assert(dm_guest_as_resolve_36(a_unbacked, 0x100, &out) == 0 && out == a_unbacked);
+
+        uint64_t s_dst = dm_stack_alloc(0x10000, P, 0, 0x4000);
+        assert(s_dst && !map(s_dst, alias, 0x10000));
+        assert(dm_guest_as_resolve_36((s_dst + 0x800) & low_mask, 0x80, &out) == 1 && out == s_dst + 0x800);
+        assert(!unmap(s_dst, alias, 0x10000));
+        assert(!pages(0, alias, 0x20000));
+        assert(!resize(0));
+
+        // Synthetic >64 GB block check: unique backed candidates resolve, unbacked stay unchanged,
+        // and two backed candidates separated by 64 GB (e.g. live heap at h=7 and mapped alias at h=8,
+        // or mapped stack at h=7 and mapped alias at h=8) are rejected as ambiguous (-1, out=0).
+        uint8_t *orig_as = g_as, *orig_heap = g_heap, *orig_alias = g_alias;
+        size_t orig_res = g_reserve, orig_hcur = g_heap_cur, orig_acap = g_alias_cap;
+        g_as = (uint8_t *)(uintptr_t)0x7000000000ull;
+        g_reserve = 0x1160000000ull;
+        g_heap = (uint8_t *)(uintptr_t)0x7010000000ull;
+        g_heap_cur = 0x1000000ull;
+        g_alias = (uint8_t *)(uintptr_t)0x8010000000ull;
+        g_alias_cap = orig_acap;
+        uint64_t alias_pg_12 = 0x02000000ull >> 12;   // 0x8012000000 (within 256 MB minimum alias cap)
+        atomic_store(&g_alias_bits[alias_pg_12 >> 6], UINT64_C(1) << (alias_pg_12 & 63));
+        assert(dm_guest_as_resolve_36(0x010000100ull, 0x40, &out) == 1 && out == 0x7010000100ull);   // unique backed heap at h=7
+        assert(dm_guest_as_resolve_36(0x012000100ull, 0x40, &out) == 1 && out == 0x8012000100ull);   // unallocated at h=7, unique backed alias at h=8
+        assert(dm_guest_as_resolve_36(0x012004100ull, 0x40, &out) == 0 && out == 0x012004100ull);    // unbacked at both h=7 and h=8 -> unchanged
+        assert(dm_guest_as_resolve_36(0x0f0000100ull, 0x40, &out) == 0 && out == 0x0f0000100ull);    // outside g_as at every h -> unchanged
+        // Exact collision repro: live heap at 0x7010000100 and mapped alias at 0x8010000100 both serialize to 0x10000100.
+        atomic_store(&g_alias_bits[0], 1ull);
+        assert(dm_guest_as_resolve_36(0x010000100ull, 0x40, &out) == -1 && out == 0);                // ambiguous: heap at h=7 vs alias at h=8
+        g_heap_cur = 0;
+        assert(dm_guest_as_resolve_36(0x010000100ull, 0x40, &out) == 1 && out == 0x8010000100ull);   // unambiguous once heap is unbacked
+        // Stack/shared mapping at h=7 colliding with mapped alias at h=8 is also rejected.
+        int orig_nmap = g_nmap;
+        g_map[0] = (typeof(g_map[0])){.base = 0x7012000000ull, .size = 0x10000ull, .src = 0x7010000000ull, .state = 0x0B};
+        g_nmap = 1;
+        assert(dm_guest_as_resolve_36(0x012000100ull, 0x40, &out) == -1 && out == 0);
+        g_nmap = orig_nmap;
+        atomic_store(&g_alias_bits[0], 0ull);
+        atomic_store(&g_alias_bits[alias_pg_12 >> 6], 0ull);
+        g_as = orig_as; g_reserve = orig_res; g_heap = orig_heap; g_heap_cur = orig_hcur; g_alias = orig_alias; g_alias_cap = orig_acap;
+    }
     snowdrop_pools_gate();
     monolith_region_gate();
     re_engine_region_gate();

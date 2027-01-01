@@ -288,11 +288,15 @@ class GlslSources(unittest.TestCase):
             (root / 'shaders/sprite.FRAG').write_bytes('// café\nvoid main() {}\n'.encode())
             (root / 'shaders/basic.vs').write_bytes(b'#version 430\nin vec3 Position;\nvoid main() {}\n')
             (root / 'shaders/bloom.FS').write_bytes(b'#version 430\nout vec4 OutColor;\n')
+            (root / 'shaders/fs_court.glsl').write_bytes(b'#version 450\r\nout vec4 color;\r\nvoid main() {}\r\n')
+            (root / 'shaders/vs_sprite.GLSL').write_bytes(b'in vec2 pos;\nvoid main() {}\n')
             (root / 'shaders/notes.vs').write_bytes(b'not a shader file\n')
+            (root / 'shaders/helper.glsl').write_bytes(b'float helper(float x) { return x; }\n')
+            (root / 'shaders/binary.glsl').write_bytes(b'\x00#version 450\nvoid main() {}\n')
             (root / 'shaders/sprite.txt').write_bytes(b'void main() {}\n')   # not a shader file by its name
             (root / 'shaders/cipher.vert').write_bytes(hashlib.sha256(b'ciphertext').digest() * 128)   # Skyward Sword HD's Dummy.vert: encrypted, read only on a cache miss
             (root / 'shaders/empty.frag').write_bytes(b'')
-            self.assertEqual(pg.romfs_glsl_files(root), 4)
+            self.assertEqual(pg.romfs_glsl_files(root), 6)
 
     def test_glsl_in_lua_without_version_header(self):
         with tempfile.TemporaryDirectory() as d:
@@ -456,6 +460,20 @@ class Switch2(unittest.TestCase):
                 facts = pg.facts_of(root, manifest)
             self.assertTrue(facts['ounce'])
             self.assertEqual(pg.guess(facts, hooks=set())['app_pool'][0], '0x240000000')
+
+    def test_sdk_major_zero_and_unknown(self):   # ARMS 1.0.0 ships nnSdk-0_12_17; 0 must not collide with unknown (None)
+        for sdk_img, want in ((b'NintendoSDK_nnSdk-0_12_17-Release\0', 0), (b'', None)):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / 'main').write_bytes(b'NSO0')
+                (root / 'sdk').write_bytes(b'NSO0')
+                manifest = root / 'romfs_manifest.tsv'
+                manifest.write_text('# Empty RomFS\n')
+                imgs = {'main': b'', 'sdk': sdk_img}
+                with (mock.patch.object(pg, 'nso', side_effect=lambda p, imgs=imgs: (imgs[Path(p).name], '', [0, 0, 0], 0)),
+                      mock.patch.object(pg.nso_syms, 'dynsyms', return_value=[])):
+                    facts = pg.facts_of(root, manifest)
+                self.assertEqual(facts['sdk'], want)
 
 
 

@@ -9,7 +9,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 {
     static class Optimizer
     {
-        public static void RunPass(ref TransformContext context, bool hasGlobalWrite)
+        public static void RunPass(ref TransformContext context, bool hasGlobalWrite, bool isMain = false)
         {
             NarrowDirectedFmulRz(context.Blocks, context.Stage);
 
@@ -36,6 +36,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 DirectCbeWrites.RunPass(context.Blocks, context.Definitions, context.GpuAccessor);
                 RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
+            }
+
+            // nxnative: NVN2 inline Ampere fragment shader interlock (SR_ORDERING_TICKET + c[0][0x650] counter buffer -> FSIBegin / raster_order_group)
+            if (context.Ampere && context.Stage == ShaderStage.Fragment && context.UsedFeatures.HasFlag(FeatureFlags.OrderingTicket))
+            {
+                if (AmpereInterlock.RunPass(context.Blocks, isMain))
+                {
+                    RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
+                }
             }
 
             // TODO: Some of those are not optimizations and shouldn't be here.
@@ -430,7 +439,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             Dictionary<FlushKey, Operand> activeFlushes = new();
 
-            void VisitBlock(BasicBlock block)
+            List<FlushKey> ProcessBlock(BasicBlock block)
             {
                 List<FlushKey> added = null;
 
@@ -456,38 +465,68 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     }
                 }
 
-                if (domChildren != null && domChildren.TryGetValue(block, out List<BasicBlock> children))
-                {
-                    for (int i = 0; i < children.Count; i++)
-                    {
-                        BasicBlock child = children[i];
-                        if (visited.Add(child))
-                        {
-                            VisitBlock(child);
-                        }
-                    }
-                }
-
-                if (added != null)
-                {
-                    for (int i = 0; i < added.Count; i++)
-                    {
-                        activeFlushes.Remove(added[i]);
-                    }
-                }
+                return added;
             }
 
             if (hasDom)
             {
-                visited.Add(blocks[0]);
-                VisitBlock(blocks[0]);
+                // Iterative dominator-tree DFS avoids call-stack overflow on deep shader CFGs.
+                Stack<(BasicBlock Block, List<FlushKey> ExitAdded)> stack = new();
+
+                void VisitSubtree(BasicBlock root)
+                {
+                    stack.Push((root, null));
+
+                    while (stack.Count > 0)
+                    {
+                        var (block, exitAdded) = stack.Pop();
+
+                        if (block == null)
+                        {
+                            for (int i = 0; i < exitAdded.Count; i++)
+                            {
+                                activeFlushes.Remove(exitAdded[i]);
+                            }
+                            continue;
+                        }
+
+                        if (!visited.Add(block))
+                        {
+                            continue;
+                        }
+
+                        List<FlushKey> added = ProcessBlock(block);
+
+                        if (domChildren.TryGetValue(block, out List<BasicBlock> children) && children.Count > 0)
+                        {
+                            if (added != null)
+                            {
+                                stack.Push((null, added));
+                            }
+
+                            for (int i = children.Count - 1; i >= 0; i--)
+                            {
+                                stack.Push((children[i], null));
+                            }
+                        }
+                        else if (added != null)
+                        {
+                            for (int i = 0; i < added.Count; i++)
+                            {
+                                activeFlushes.Remove(added[i]);
+                            }
+                        }
+                    }
+                }
+
+                VisitSubtree(blocks[0]);
                 // Any block not reached from entry via ImmediateDominator still gets local per-block CSE.
                 for (int i = 1; i < blocks.Length; i++)
                 {
                     if (!visited.Contains(blocks[i]))
                     {
                         activeFlushes.Clear();
-                        VisitBlock(blocks[i]);
+                        VisitSubtree(blocks[i]);
                     }
                 }
             }
@@ -496,7 +535,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 for (int i = 0; i < blocks.Length; i++)
                 {
                     activeFlushes.Clear();
-                    VisitBlock(blocks[i]);
+                    ProcessBlock(blocks[i]);
                 }
             }
 

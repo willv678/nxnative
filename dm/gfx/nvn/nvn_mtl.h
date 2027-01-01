@@ -18,6 +18,7 @@ void mtl_pool_add(const void *mem, uint64_t size);
 void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags);
 void mtl_pool_addressed(const void *mem, uint64_t size);   // the game holds a GPU address in this range, so raw global memory may reach it
 void mtl_pool_unaddress(const void *mem, uint64_t size);   // a virtual reservation is munmapped: drop stale addressed ranges before the OS reuses the VA
+void mtl_pool_shcode(uint64_t addr);                       // nvnProgramSetShaders placed shader code in this pool: skip it in gmem_map while it holds no GPU data
 void mtl_pool_del(const void *mem);
 void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, const uint64_t *size, int nadd);   // in one step for every lookup (a sparse pool's runs, hle_nvn.c vrun_set)
 void mtl_vbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size);   // live NVNbuffer in a virtual pool (bounds MTL_LEN_UNKNOWN and admits its segments to gmem_map)
@@ -96,7 +97,8 @@ void mtl_sub_counter(uint64_t addr, uint32_t type);                       // Wri
 void mtl_sub_report_value(uint64_t addr, uint32_t v);                     // Write a 16-byte NVNcounterData { (uint64_t)v, timestamp } after completion
 uint64_t mtl_sub_commit(void);
 int mtl_sub_can_coalesce(int has_write);               // whether another queued NQ_COMMANDS node can continue the open Metal submission without breaking ordering or submission-start syncs
-void mtl_sub_coalesce_step(void);                      // advance per-submit encode caches before executing a coalesced NQ_COMMANDS node
+void mtl_exec_keep_lc(int on);                         // keep lazy clears queued across OP_END while nq_worker may coalesce another command buffer into this submission
+void mtl_sub_coalesce_step(int sync_barrier, int ub_changed, int queue_switch); // advance per-submit encode caches and intra-submission barriers before executing a coalesced NQ_COMMANDS node
 uint64_t mtl_reg_gen_now(void);                        // current descriptor/pool registration generation (g_reg_gen)
 void mtl_sub_set_reg_gen(uint64_t rg);                 // freeze submission registration floor during nq_worker replay (0 = live)
 

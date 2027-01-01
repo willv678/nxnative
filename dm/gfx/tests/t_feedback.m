@@ -434,10 +434,10 @@ static void tile_case(const char *dir) {
     for (NSNumber *k in facts[@"screen"]) vs->rf.scr_locn |= 1u << k.intValue;
     fs->stage = 1; strcpy(fs->key, "fedcba9876543210_b"); fs->fn = [fl newFunctionWithName:@"main0"];
     fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
-    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; fs->rf.fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fs->rf.fc_locn[i] = (uint8_t)[c[@"varying_locn"] intValue]; if ([c[@"proj"] intValue]) fs->rf.fc_proj |= 1u << i; }
-    for (NSDictionary *o in facts[@"outputs"]) fs->rf.fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
+    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; fs->rf.bf->fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fs->rf.bf->fc_locn[i] = (uint8_t)[c[@"varying_locn"] intValue]; if ([c[@"proj"] intValue]) fs->rf.fc_proj |= 1u << i; }
+    for (NSDictionary *o in facts[@"outputs"]) fs->rf.bf->fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
     fs->rf.color_known = 1; fs->rf.color_mask = 1;
-    CHECK((vs->rf.scr_locn >> 4 & 1) && fs->rf.nfc == 1 && fs->rf.fc_proj == 1 && fs->rf.fc_locn[0] == 4, "the fixture's facts: screen varying 4 (and 5), one projective sample of 4");
+    CHECK((vs->rf.scr_locn >> 4 & 1) && fs->rf.nfc == 1 && fs->rf.fc_proj == 1 && fs->rf.bf->fc_locn[0] == 4, "the fixture's facts: screen varying 4 (and 5), one projective sample of 4");
     NSError *e = nil;
     id<MTLLibrary> gl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "vertex float4 v(uint i[[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
@@ -569,8 +569,8 @@ static void int_tile_case(void) {
     fs->stage = 1; strcpy(fs->key, "fedcba9876543219_b"); fs->fn = [lib newFunctionWithName:@"fs"];
     fs->bflib = lib; fs->bflib_state = 1;
     fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
-    fs->rf.nfc = 1; fs->rf.fc_reg[0] = 0; fs->rf.fc_locn[0] = 4; fs->rf.fc_proj = 1;
-    fs->rf.nfo = 2; fs->rf.fo_color[0] = 0; fs->rf.fo_color[1] = 1;
+    fs->rf.nfc = 1; fs->rf.bf->fc_reg[0] = 0; fs->rf.bf->fc_locn[0] = 4; fs->rf.fc_proj = 1;
+    fs->rf.nfo = 2; fs->rf.bf->fo_color[0] = 0; fs->rf.bf->fo_color[1] = 1;
     fs->rf.color_known = 1; fs->rf.color_mask = 0x3;
     tex_t flt, u32;
     target(&flt, 99796);
@@ -634,11 +634,11 @@ static void fpos_case(const char *dir) {
     vs->stage = 0; strcpy(vs->key, "0123456789abcdee_b"); vs->fn = [vl newFunctionWithName:@"main0"]; vs->rf.pos_attr = -1;
     fs->stage = 1; strcpy(fs->key, "fedcba9876543211_b"); fs->fn = [fl newFunctionWithName:@"main0"];
     fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
-    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; NSArray *f = c[@"frag_pos"]; fs->rf.fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fs->rf.fc_locn[i] = 0xff;
-        if (f.count == 2) { fs->rf.fc_fpos |= 1u << i; for (int q = 0; q < 2; q++) fs->rf.fc_scale[i][q] = (uint32_t)([f[q][0] intValue] << 16 | [f[q][1] intValue] << 2 | [f[q][2] intValue]); } }
-    for (NSDictionary *o in facts[@"outputs"]) fs->rf.fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
+    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; NSArray *f = c[@"frag_pos"]; fs->rf.bf->fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fs->rf.bf->fc_locn[i] = 0xff;
+        if (f.count == 2) { fs->rf.fc_fpos |= 1u << i; for (int q = 0; q < 2; q++) fs->rf.bf->fc_scale[i][q] = (uint32_t)([f[q][0] intValue] << 16 | [f[q][1] intValue] << 2 | [f[q][2] intValue]); } }
+    for (NSDictionary *o in facts[@"outputs"]) fs->rf.bf->fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
     fs->rf.color_known = 1; fs->rf.color_mask = 1;
-    CHECK(fs->rf.nfc == 1 && fs->rf.fc_fpos == 1 && fs->rf.fc_scale[0][0] == (6 << 2) && fs->rf.fc_scale[0][1] == (6 << 2 | 1), "the fixture's facts: one sample at the pixel position times c[6].xy");
+    CHECK(fs->rf.nfc == 1 && fs->rf.fc_fpos == 1 && fs->rf.bf->fc_scale[0][0] == (6 << 2) && fs->rf.bf->fc_scale[0][1] == (6 << 2 | 1), "the fixture's facts: one sample at the pixel position times c[6].xy");
     NSError *e = nil;
     id<MTLLibrary> gl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "vertex float4 v(uint i[[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
@@ -717,9 +717,9 @@ static void tiled_case(const char *dir) {
     vs->stage = 0; strcpy(vs->key, "0123456789abcde0_b"); vs->fn = [vl newFunctionWithName:@"main0"]; vs->rf.pos_attr = -1;
     fs->stage = 1; strcpy(fs->key, "fedcba9876543213_b"); fs->fn = [fl newFunctionWithName:@"main0"];
     fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
-    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; fs->rf.fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue];
-        if ([c[@"tiled"] intValue]) { fs->rf.fc_tiled |= 1u << i; fs->rf.fc_locn[i] = 0xfe; } }
-    for (NSDictionary *o in facts[@"outputs"]) fs->rf.fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
+    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; fs->rf.bf->fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue];
+        if ([c[@"tiled"] intValue]) { fs->rf.fc_tiled |= 1u << i; fs->rf.bf->fc_locn[i] = 0xfe; } }
+    for (NSDictionary *o in facts[@"outputs"]) fs->rf.bf->fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
     fs->rf.color_known = 1; fs->rf.color_mask = 1;
     CHECK(fs->rf.nfc == 1 && fs->rf.fc_tiled == 1 && !fs->rf.fc_proj && !fs->rf.fc_fpos, "the tiled fixture's facts: one tiled sample on slot 0");
     NSError *e = nil;
@@ -798,7 +798,7 @@ static void tiled_case(const char *dir) {
     CHECK(g_fb_n == 1 && g_fb_tseq != g_draw_seq, "DM_NVN_FB_TILED=0 disables tiled reads");
     g_fb_tiled_mode = saved_mode;
     // Plain varying_locn and unproven proj calls also read from the tile only under ORDER_FRAGMENTS_TILED
-    fs->rf.fc_tiled = 0; fs->rf.fc_proj = 0; fs->rf.fc_locn[0] = 4;
+    fs->rf.fc_tiled = 0; fs->rf.fc_proj = 0; fs->rf.bf->fc_locn[0] = 4;
     clear(MTLClearColorMake(1, 0, 0, 1));
     exec_barrier(NVN_BARRIER_ORDER_FRAGMENTS_BIT);
     fb_prepare(pr);
@@ -821,7 +821,7 @@ static void tiled_case(const char *dir) {
       op_hdr ch = {OP_CLEAR_COLOR, 8 + sizeof(p_clear_color)}, eh = {OP_END, 8};
       memcpy(ops, &ch, 8); memcpy(ops + 8, &cc, sizeof(p_clear_color)); memcpy(ops + ch.size, &eh, 8); mtl_exec(ops); }
     CHECK(g_fb_tiled_bar == 0, "OP_CLEAR_COLOR clears g_fb_tiled_bar");
-    fs->rf.fc_proj = 0; fs->rf.fc_tiled = 1; fs->rf.fc_locn[0] = 0xfe;
+    fs->rf.fc_proj = 0; fs->rf.fc_tiled = 1; fs->rf.bf->fc_locn[0] = 0xfe;
     // Geometry stage refuses tiled reads
     clear(MTLClearColorMake(1, 0, 0, 1));
     exec_barrier(NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
@@ -1063,11 +1063,9 @@ static void cut_boundary_case(void) {
             clear(MTLClearColorMake(0, 1, 0, 1)); rp_end();
             mtl_sub_counter((uint64_t)rep.contents + 16, 0x10);
             atomic_fetch_sub(&g_rx_busy_hold, 1);   // now lim - 1 in flight: room for a commit
-            const char *fbm = getenv("DM_NVN_SUB_IDLE_FB");
-            int fb_only = fbm && !strcmp(fbm, "1");
-            if (!fb_only) atomic_fetch_add(&g_seg_inflight, 1);   // stale feedback must not block the shared-event check
+            atomic_fetch_add(&g_seg_inflight, 1);   // stale feedback must not block the shared-event check
             g_stat_draw += (uint64_t)cut_draws(); sub_cut();
-            if (!fb_only) atomic_fetch_sub(&g_seg_inflight, 1);
+            atomic_fetch_sub(&g_seg_inflight, 1);
             CHECK(g_cb != cb0 && g_seg == 2, "below the busy limit: a commit (shared event, not stale feedback)");
             if (lim > 1) atomic_fetch_sub(&g_rx_busy_hold, lim - 1);
         } else {
@@ -1204,7 +1202,7 @@ static void merge_case(void) {
     CHECK(pend_at_block == 0 && held_at_block == cbs0 + 1 && g_rx_merged - merged0 >= 1 && fa < fb2, "the held submission was committed before the queue operation ran");
     CHECK(nb_at_block == 1, "and alone: the next submission's pass recorded before the queue operation was not in that commit");
     // the GPU has run out of work but the commit feedback has not reported it yet (its count held up here): the next submission is not held, as the GPU is read through the
-    // encode thread's event (DM_NVN_SUB_IDLE_FB=1 reads that count and holds it)
+    // encode thread's event
     rec_drain(); for (int i = 0; i < 20000 && (atomic_load(&g_rx_fly) || atomic_load(&g_seg_inflight)); i++) usleep(100);
     for (int i = 0; i < 20000 && rx_inflight(); i++) usleep(100);
     cbs0 = g_rx_cbs; merged0 = g_rx_merged;
@@ -1213,8 +1211,7 @@ static void merge_case(void) {
     for (int i = 0; i < 50000 && g_done < fi; i++) usleep(100);   // (polled: a drain would send it at once either way)
     CHECK(g_done >= fi, "a submission after the GPU's work ended completes");
     atomic_fetch_sub(&g_rx_fly, hold_lim);
-    const char *fbm = getenv("DM_NVN_SUB_IDLE_FB");
-    if (!(fbm && !strcmp(fbm, "1"))) CHECK(g_rx_merged == merged0 && g_rx_cbs == cbs0 + 1, "the GPU is idle before its feedback reports it: the submission went at once, not held");
+    CHECK(g_rx_merged == merged0 && g_rx_cbs == cbs0 + 1, "the GPU is idle before its feedback reports it: the submission went at once, not held");
     // A blocking mtl_wait on a held final submission wakes the encode thread's idle wait (rec_wake_for_fence) instead of sitting 450 us while the waiter blocks,
     // while still letting queued submissions before it merge into one commit
     rec_drain(); for (int i = 0; i < 20000 && (atomic_load(&g_rx_fly) || atomic_load(&g_seg_inflight)); i++) usleep(100);
@@ -1978,6 +1975,401 @@ static void probe_split_depth_case(id<MTLLibrary> lib) {
     R.rt.depth = saved_attachment;
     S.ds = saved_ds; S.ms = saved_ms; S.color = saved_color; g_pass = saved_pass;
 }
+// A vertex stage that samples an attachment of its open pass (Tears of the Kingdom's Ultrahand pick: a point draw copies one texel of the target the pass has just drawn into a buffer) reads
+// the texture, which gets the pass's results only when the pass ends: the pass ends first once it cleared or drew into the attachment, and stays open otherwise.
+static void vertex_read_case(void) {
+    const int tid = 663, tid_other = 664, tid_depth = 665;
+    tex_t source, other, depth = {.magic=MAGIC('T','E','X',0), .serial=99953};
+    target(&source, 99951); target(&other, 99952);
+    depth.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_DEPTH32F, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:tex_desc(&depth, 0)]; CHECK(dt != nil, "vertex read depth target allocates"); if (!dt) return;
+    res_add(dt); mtl_tex_init(&depth); serial_put(depth.serial, dt);
+    mtl_reg_tex(tid, &source, NULL); mtl_reg_tex(tid_other, &other, NULL); mtl_reg_tex(tid_depth, &depth, NULL);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &source;
+    NvProg *vp = [NvProg new], *fp = [NvProg new], *plain = [NvProg new];
+    NvShader *v = [NvShader new]; v->stage = 0; v->rf.nb = 1; v->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .dtt=MTLTextureType2D}; vp->sh[0] = v;
+    NvShader *f = [NvShader new]; f->stage = 1; f->rf.nb = 1; f->rf.b[0] = v->rf.b[0]; fp->sh[1] = f;
+    plain->sh[0] = [NvShader new];
+    ad_prog_build(vp); ad_prog_build(fp); ad_prog_build(plain);
+    CHECK((vp->ad_ltex & 0x1du) != 0 && (fp->ad_ltex & 0x1du) == 0 && (plain->ad_ltex & 0x1du) == 0, "only a pre-fragment texture slot is looked at");
+    uint64_t n = g_vtx_split;
+    S.tex[0][0] = tid;
+    clear(MTLClearColorMake(1, 0, 0, 1)); vtx_feedback_split(vp);
+    CHECK(!g_enc && g_vtx_split == n + 1, "a vertex read of an attachment the pass cleared ends the pass");
+    CHECK(rp_begin() != nil, "the pass reopens"); vtx_feedback_split(vp);
+    CHECK(g_enc && g_vtx_split == n + 1, "a read of an attachment the pass only loaded keeps it open");
+    clr_note(0, 0, 0); vtx_feedback_split(vp);
+    CHECK(!g_enc && g_vtx_split == n + 2, "a vertex read of an attachment an earlier draw wrote ends the pass");
+    // The read is the pass's first draw: the clear waits for the pass it would open. A new texture under the target read (1, 1, 0, 1) here, an invalid object pointer to the game.
+    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 0); vtx_feedback_split(vp);
+    CHECK(!g_enc && !R.clear_c[0] && g_vtx_split == n + 3, "a clear waiting for the reading draw's pass gets its own pass first");
+    vtx_feedback_split(vp); CHECK(!g_enc && g_vtx_split == n + 3, "and only one");
+    S.tex[0][0] = tid_other; clear(MTLClearColorMake(1, 0, 0, 1)); vtx_feedback_split(vp);
+    CHECK(g_enc && g_vtx_split == n + 3, "a vertex read of another texture keeps the pass open");
+    rp_end();
+    R.rt.depth = &depth; S.tex[0][0] = tid_depth;
+    CHECK(rp_begin() != nil, "a pass with a loaded depth target opens"); vtx_feedback_split(vp);
+    CHECK(g_enc && g_vtx_split == n + 3, "a vertex read of a loaded depth attachment keeps the pass open");
+    clr_note(-1, 1, 0); vtx_feedback_split(vp);
+    CHECK(!g_enc && g_vtx_split == n + 4, "a vertex read of a depth attachment the pass wrote ends the pass");
+    R.clear_d = 1; R.cd = 0.5; CHECK(rp_begin() != nil, "a depth clearing pass opens"); vtx_feedback_split(vp);
+    CHECK(!g_enc && g_vtx_split == n + 5, "and one it cleared");
+    R.rt.depth = NULL; S.tex[0][0] = tid;
+    // Native task / mesh and lean geometry draws come with a stand-in raster program that names none of their own stages.
+    const struct { int stage; const char *what; } own[] = {{3, "a task stage"}, {4, "a mesh stage"}, {2, "a lean geometry stage"}};
+    for (int i = 0; i < 3; i++) {
+        S.tex[0][0] = tid_other; S.tex[own[i].stage][0] = tid;
+        g_mtk.on = i < 2; g_mtk.ts = i == 0 ? v : nil; g_mtk.ms = i == 1 ? v : nil; g_geo_mesh.on = i == 2; g_geo_mesh.lean = i == 2 ? v : nil;
+        clear(MTLClearColorMake(1, 0, 0, 1)); vtx_feedback_split(plain);
+        CHECK(!g_enc && g_vtx_split == n + 6 + (uint64_t)i, own[i].what);
+        g_mtk.on = 0; g_mtk.ts = g_mtk.ms = nil; g_geo_mesh.on = 0; g_geo_mesh.lean = nil; S.tex[own[i].stage][0] = 0;
+    }
+    // A draw under rasterizer discard writes no attachment: neither path of fb_prepare records one.
+    fp->sh[1]->rf.nb = 0; CHECK(rp_begin() != nil, "a loading pass opens"); S.rast_discard = 1;
+    fb_prepare(fp); fb_prepare(fp); CHECK(g_enc && !(g_fb_wmask & 1), "a discarding draw records no colour write");
+    S.rast_discard = 0; fb_prepare(fp); CHECK(g_fb_wmask & 1, "and the next rasterized one does");
+    rp_end();
+    // Pre-fragment depth self-feedback while writing depth (e.g. Pre-Z geometry culling):
+    // fb_prepare snapshots the depth attachment once and reuses it across draws until a texture-cache barrier,
+    // so vtx_feedback_split keeps the pass open while read-only pre-fragment reads still split.
+    R.rt.n = 0; R.rt.depth = &depth; g_setrt_n++;
+    S.tex[0][0] = tid_other; S.tex[2][0] = tid_depth;
+    S.ds.dt = 1; S.ds.dw = 1;
+    g_geo_mesh.on = 1; g_geo_mesh.lean = v;
+    uint64_t ds0 = g_fb_dsnaps, vs0 = g_vtx_split, vgen0 = g_args_gen[0];
+    fb_prepare(plain);
+    CHECK(!g_enc && g_fb_n == 1 && (g_fb_stages & (1u << 2)) != 0 && g_fb_dsnaps == ds0 + 1, "pre-fragment depth writer takes one depth snapshot");
+    CHECK(fb_snapshot_slot(2, dt, MTLTextureType2D) == 0 && fb_snapshot_slot(0, dt, MTLTextureType2D) < 0, "snapshot substitution is scoped to the sampling stage");
+    CHECK(g_args_gen[0] == vgen0, "per-stage feedback rebind does not dirty unrelated stages");
+    vtx_feedback_split(plain);
+    CHECK(g_vtx_split == vs0, "substituted pre-fragment depth snapshot prevents vtx_feedback_split");
+    CHECK(rp_begin() != nil, "depth-only pass opens after pre-fragment snapshot");
+    id<MTLTexture> first_snap = g_fb_use[0];
+    clr_note(-1, 1, 0);
+    fb_prepare(plain);
+    CHECK(g_enc != nil && g_fb_n == 1 && g_fb_use[0] == first_snap && g_fb_dsnaps == ds0 + 1, "next pre-fragment depth writer reuses live snapshot without ending the pass");
+    vtx_feedback_split(plain);
+    CHECK(g_enc != nil && g_vtx_split == vs0, "reused pre-fragment depth snapshot keeps pass open across vtx_feedback_split");
+    fbd_written(dt);   // simulate depth write before barrier (real draws call fbd_draw_note)
+    g_fb_tex_bar++;
+    fb_prepare(plain);
+    CHECK(!g_enc && g_fb_n == 1 && g_fb_dsnaps == ds0 + 2, "texture-cache barrier refreshes pre-fragment depth snapshot");
+    CHECK(rp_begin() != nil, "pass reopens after barriered pre-fragment depth snapshot");
+    clr_note(-1, 1, 0);
+    S.ds.dw = 0;
+    fb_prepare(plain);
+    CHECK(g_enc != nil && g_fb_n == 0 && g_fb_dsnaps == ds0 + 2, "read-only pre-fragment depth draw takes no writer snapshot");
+    vtx_feedback_split(plain);
+    CHECK(!g_enc && g_vtx_split == vs0 + 1, "read-only pre-fragment depth draw still splits after a pass write");
+    g_geo_mesh.on = 0; g_geo_mesh.lean = nil; S.tex[2][0] = 0; S.ds.dt = 0;
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "vertex read submission completed");
+    mtl_tex_release(&source); mtl_tex_release(&other); mtl_tex_release(&depth);
+}
+// Only a view that includes the level and layer being drawn is feedback: a mip chain built by a vertex stage from the level above keeps its pass.
+static void vertex_read_view_case(void) {
+    tex_t t = {.magic=MAGIC('T','E','X',0), .serial=99954};
+    t.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D_ARRAY, .format=NVN_FORMAT_RGBA8, .width=8, .height=8, .depth=4, .levels=2, .samples=1};
+    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:tex_desc(&t, 0)]; CHECK(mt != nil, "vertex read array target allocates"); if (!mt) return;
+    res_add(mt); mtl_tex_init(&t); serial_put(t.serial, mt);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    NvProg *vp = [NvProg new]; vp->sh[0] = [NvShader new]; vp->sh[0]->rf.nb = 1; vp->sh[0]->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .dtt=MTLTextureType2DArray};
+    const struct { int ala, ana, lv, nl, la, na, split; const char *what; } c[] = {
+        {1, 1, 0, 1, 1, 1, 0, "the level above the attached one keeps the pass"}, {1, 1, 1, 1, 0, 1, 0, "another layer keeps the pass"},
+        {0, 2, 1, 1, 2, 1, 0, "a layer past a multi-layer attachment view keeps the pass"},
+        {1, 1, 1, 1, 1, 1, 1, "the attached level and layer end it"}, {1, 1, 0, 2, 0, 2, 1, "a view of everything ends it"}};
+    for (int i = 0; i < 5; i++) {
+        view_t v = {.set_levels=1, .set_layers=1, .base_level=(uint8_t)c[i].lv, .nlevels=(uint8_t)c[i].nl, .min_layer=(uint16_t)c[i].la, .nlayers=(uint16_t)c[i].na};
+        mtl_reg_tex(670 + i, &t, &v); S.tex[0][0] = 670 + i;
+        memset(&R, 0, sizeof R); g_setrt_n++; R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &t; R.rt.has_cview[0] = 1;
+        R.rt.cview[0] = (view_t){.set_levels=1, .set_layers=1, .base_level=1, .nlevels=1, .min_layer=(uint16_t)c[i].ala, .nlayers=(uint16_t)c[i].ana};
+        uint64_t n = g_vtx_split; clear(MTLClearColorMake(1, 0, 0, 1)); vtx_feedback_split(vp);
+        CHECK(g_vtx_split - n == (uint64_t)c[i].split && (g_enc == nil) == c[i].split, c[i].what);
+        if (g_enc) rp_end();
+    }
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "vertex read view submission completed");
+    mtl_tex_release(&t);
+}
+// The whole path, through the commands a game records: a point draw's vertex shader copies a texel of its pass's target to a buffer the CPU reads.
+static uint8_t *g_vr_cmd; static size_t g_vr_used;
+static void vr_op(unsigned op, const void *p, size_t n) {
+    op_hdr h = {op, (uint32_t)((8 + n + 7) & ~7ull)}; memcpy(g_vr_cmd + g_vr_used, &h, 8); if (n) memcpy(g_vr_cmd + g_vr_used + 8, p, n); g_vr_used += h.size;
+}
+static void vr_clear(float r, float g, float b, int mask) { p_clear_color c = {.rgba={r, g, b, 1}, .mask=mask}; vr_op(OP_CLEAR_COLOR, &c, sizeof c); }
+static void vr_draw(prog_t *p, int prim, int count) {
+    p_bind_program bp = {.prog=p, .stages=3}; vr_op(OP_BIND_PROGRAM, &bp, sizeof bp);
+    p_draw d = {.prim=prim, .count=count, .instances=1}; vr_op(OP_DRAW, &d, sizeof d);
+}
+static void vertex_read_draw_case(void) {
+    void *memory = NULL; if (posix_memalign(&memory, getpagesize(), 65536)) abort(); memset(memory, 0, 65536); mtl_pool_add(memory, 65536);
+    g_vr_cmd = memory; g_vr_used = 0; float *out = (float *)((uint8_t *)memory + 32768);
+    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct A { texture2d<float> t [[id(0)]]; device float4 *o [[id(1)]]; };\n"
+        "vertex float4 tri(uint i[[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
+        "fragment float4 red() { return float4(1, 0, 0, 1); }\n"
+        "struct V { float4 p [[position]]; float s [[point_size]]; };\n"
+        "vertex V rd(constant A &a [[buffer(0)]]) { a.o[0] = a.t.read(uint2(1, 1)); return {float4(0, 0, 0, 1), 1.0}; }\n"
+        "fragment void none() {}\n" options:nil error:&e];
+    CHECK(lib != nil, "vertex read shaders compile"); if (!lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return; }
+    static prog_t wp = {.serial=99956}, rp = {.serial=99957}; NvProg *w = [NvProg new], *r = [NvProg new];
+    w->sh[0] = [NvShader new]; w->sh[0]->fn = [lib newFunctionWithName:@"tri"];
+    w->sh[1] = [NvShader new]; w->sh[1]->fn = [lib newFunctionWithName:@"red"]; w->sh[1]->stage = 1;
+    r->sh[0] = [NvShader new]; r->sh[0]->fn = [lib newFunctionWithName:@"rd"]; r->sh[0]->ae = [r->sh[0]->fn newArgumentEncoderWithBufferIndex:0]; r->sh[0]->arg_len = r->sh[0]->ae.encodedLength;
+    r->sh[0]->rf.nb = 2; r->sh[0]->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .dtt=MTLTextureType2D}; r->sh[0]->rf.b[1] = (nvn_rbind){.kind=NVN_RB_SBUFP, .rw=1, .aid=1};
+    r->sh[1] = [NvShader new]; r->sh[1]->fn = [lib newFunctionWithName:@"none"]; r->sh[1]->stage = 1; r->sh[1]->rf.color_known = 1;
+    serial_put(wp.serial, w); serial_put(rp.serial, r);
+    tex_t t; target(&t, 99955); mtl_reg_tex(680, &t, NULL); state_reset(); memset(&R, 0, sizeof R);
+    const struct { int first, then_red, mask, no_fb; float want[3]; const char *what; } c[] = {   // first: a full clear (blue); mask: then a partial green clear
+        {1, 0, 0, 0, {0, 0, 1}, "a vertex shader reads the clear its own draw would have opened the pass with"},
+        {1, 1, 0, 0, {1, 0, 0}, "a vertex shader reads what an earlier draw of the pass wrote"},
+        {0, 0, 2, 0, {1, 1, 0}, "a vertex shader reads a partial clear drawn into a loaded pass"},
+        {0, 1, 0, 1, {1, 0, 0}, "a vertex shader reads a draw write even with DM_NVN_FB_SNAP=0"}};
+    for (int i = 0; i < 4; i++) {
+        int saved_fb = g_fb_mode; if (c[i].no_fb) g_fb_mode = 0;
+        p_set_rt rt = {.n=1}; rt.color[0] = &t; vr_op(OP_SET_RT, &rt, sizeof rt);
+        p_bind_buf buf = {.stage=0, .index=0, .addr=(uint64_t)out, .size=256}; vr_op(OP_BIND_SSBO, &buf, sizeof buf);
+        if (c[i].first) vr_clear(0, 0, 1, 15);
+        if (c[i].then_red) vr_draw(&wp, NVN_DRAW_PRIMITIVE_TRIANGLES, 3);
+        if (c[i].mask) vr_clear(0, 1, 0, c[i].mask);
+        vr_draw(&rp, 0, 1); vr_draw(&rp, 0, 1); vr_op(OP_END, NULL, 0);
+        out[0] = out[1] = out[2] = -1; uint64_t n = g_vtx_split;
+        mtl_sub_begin(); S.tex[0][0] = 680; mtl_exec(g_vr_cmd); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "vertex read draw submission completed"); g_vr_used = 0;
+        g_fb_mode = saved_fb;
+        CHECK(out[0] == c[i].want[0] && out[1] == c[i].want[1] && out[2] == c[i].want[2], c[i].what);
+        CHECK(g_vtx_split == n + 1, "one split serves both reads");
+        if (out[0] != c[i].want[0] || out[1] != c[i].want[1] || g_vtx_split != n + 1) fprintf(stderr, "  case %d read %g,%g,%g splits %llu\n", i, out[0], out[1], out[2], (unsigned long long)(g_vtx_split - n));
+    }
+    mtl_tex_release(&t);
+}
+// Aliased NVNtexture serials over the same {pool, off} and root MTLTexture (own_alias, sRGB/linear twins, mip-prefix views):
+// depth/stencil slot and TEXU feedback, color snapshot + cross-alias invalidation, pre-fragment vertex split, and non-matching separate backing at the same {pool, off}.
+static void aliased_feedback_case(id<MTLLibrary> lib) {
+    int before = failed;
+    static pool_t pool;
+    tex_t colour; target(&colour, 99820);
+    tex_t depth_att = {.magic=MAGIC('T','E','X',0), .serial=99821, .pool=&pool, .off=0x1000};
+    depth_att.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_DEPTH32F_STENCIL8, .width=16, .height=16, .depth=1, .levels=1, .samples=1};
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:tex_desc(&depth_att, 0)];
+    CHECK(dt != nil, "aliased depth/stencil attachment allocates"); if (!dt) return;
+    res_add(dt); mtl_tex_init(&depth_att); serial_put(depth_att.serial, dt);
+    tex_t depth_alias = depth_att; depth_alias.serial = 99822;
+    mtl_tex_init(&depth_alias); serial_put(depth_alias.serial, dt);
+    tex_t depth_other = depth_att; depth_other.serial = 99823;
+    id<MTLTexture> dt_other = [g_dev newTextureWithDescriptor:tex_desc(&depth_other, 0)];
+    CHECK(dt_other != nil, "separate depth allocation at same pool+off allocates"); if (!dt_other) return;
+    res_add(dt_other); mtl_tex_init(&depth_other); serial_put(depth_other.serial, dt_other);
+
+    const view_t stencil_v = {.set_dsmode=1, .dsmode=NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL};
+    mtl_reg_tex(720, &depth_alias, NULL);
+    mtl_reg_tex(721, &depth_alias, &stencil_v);
+    mtl_reg_tex(722, &depth_other, NULL);
+
+    NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
+    fs->stage = 1; strcpy(fs->key, "a11a5ed000000001");
+    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
+
+    id<MTLBuffer> readback = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    CHECK(readback != nil, "aliased feedback readback buffer allocates"); if (!readback) return;
+    res_add(readback);
+
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    for (int i = 0; i < 8; i++) g_fbc[i] = (fb_cache_t){0}; g_fbc_use = 0;
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &colour; R.rt.depth = &depth_att;
+    S.ds.dt = 1; S.ds.dw = 1;
+
+    // 1. Same {pool, off} but separate Metal allocation: must NOT trigger a depth snapshot.
+    S.tex[1][0] = 722; args_dirty(1);
+    clear(MTLClearColorMake(0, 0, 0, 1));
+    fb_prepare(pr);
+    CHECK(g_fb_n == 0 && g_enc != nil, "separate allocation at same pool+off takes no depth snapshot");
+    rp_end();
+
+    // 2. Dual-serial depth attachment (ser=99821) + depth view alias (ser=99822) with dw=1: must land clear and snapshot.
+    R.clear_d = 1; R.cd = 0.25;
+    S.tex[1][0] = 720; args_dirty(1);
+    uint64_t dsnaps0 = g_fb_dsnaps;
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_use[0] && g_fb_use[0] != dt && g_fb_dsnaps == dsnaps0 + 1,
+          "aliased depth view snapshots attachment when writing depth");
+    if (g_fb_n == 1 && g_fb_use[0]) {
+        blit_barrier();
+        enc_b_copy_texture_buffer_opt(blit(), g_fb_use[0], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(16, 16, 1),
+            readback, 0, 256, 4096, MTLBlitOptionDepthFromDepthStencil);
+    }
+
+    // 3. Stencil-only view on aliased serial (tid=721): depth-only write must not snapshot stencil, stencil write must.
+    S.tex[1][0] = 721; args_dirty(1);
+    S.ds.dt = 1; S.ds.dw = 1; S.ds.st = 0;
+    clear(MTLClearColorMake(0, 0, 0, 1));
+    fb_prepare(pr);
+    CHECK(g_fb_n == 0 && g_enc != nil, "aliased stencil-only view ignores depth-only write");
+    S.ds.dw = 0; S.ds.st = 1; S.st_wmask[0] = 0xff; S.ds.zpass_f = NVN_STENCIL_OP_REPLACE;
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_use[0] && g_fb_use[0].pixelFormat == MTLPixelFormatX32_Stencil8,
+          "aliased stencil-only view snapshots as X32_Stencil8 when writing stencil");
+    S.ds.st = 0; S.st_wmask[0] = 0; S.ds.zpass_f = NVN_STENCIL_OP_KEEP;
+
+    // 4. Cross-alias invalidation: invalidating via alias serial (99822) forces a fresh copy for attachment (99821).
+    S.tex[1][0] = 720; args_dirty(1); S.ds.dt = 1; S.ds.dw = 1;
+    uint64_t dsnaps1 = g_fb_dsnaps;
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_dsnaps == dsnaps1, "subsequent aliased depth draw reuses live snapshot");
+    fbd_written(dt);   // simulate depth write before invalidation (real draws call fbd_draw_note)
+    fb_snap_invalidate(depth_alias.serial);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_dsnaps == dsnaps1 + 1, "invalidating by alias serial invalidates live depth snapshot");
+
+    // 5. Uniform-buffer handle (TEXU) pointing to aliased depth serial marks direct depth read and splits on write.
+    NvProg *upr = [NvProg new]; NvShader *ufs = [NvShader new]; upr->sh[1] = ufs;
+    ufs->stage = 1; strcpy(ufs->key, "a11a5ed000000002");
+    ufs->rf.bindless = 1; ufs->rf.nb = 1;
+    ufs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEXU, .reg=0, .off=0, .dtt=MTLTextureType2D};
+    g_ubo_words[0] = 720; g_ubo_words[1] = 0;
+    S.ubo[1][0] = (p_bind_buf){.addr=(uint64_t)g_ubo_words, .size=64};
+    args_dirty(1); S.ds.dt = 1; S.ds.dw = 0;
+    clear(MTLClearColorMake(0, 0, 0, 1));
+    fb_prepare(upr);
+    CHECK((g_fb_dread & FB_DS_DEPTH) != 0 && !(g_fb_dread & FB_DS_STENCIL), "aliased TEXU depth handle marks depth read only");
+    S.ds.dw = 1;
+    fb_prepare(upr);
+    CHECK(g_enc == nil, "later depth write splits pass after aliased TEXU depth read");
+
+    // 6. Dual-serial color feedback with sRGB twin view + cross-alias invalidation.
+    tex_t col_att = {.magic=MAGIC('T','E','X',0), .serial=99824, .pool=&pool, .off=0x4000};
+    col_att.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    id<MTLTexture> ct = [g_dev newTextureWithDescriptor:tex_desc(&col_att, 0)];
+    CHECK(ct != nil, "aliased color attachment allocates"); if (!ct) return;
+    res_add(ct); mtl_tex_init(&col_att); serial_put(col_att.serial, ct);
+    id<MTLTexture> ct_srgb = [ct newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+    CHECK(ct_srgb != nil, "sRGB twin view allocates"); if (!ct_srgb) return;
+    res_add(ct_srgb);
+    tex_t col_alias = col_att; col_alias.serial = 99825; col_alias.d.format = NVN_FORMAT_RGBA8_SRGB;
+    mtl_tex_init(&col_alias); serial_put(col_alias.serial, ct_srgb);
+    mtl_reg_tex(723, &col_alias, NULL);
+
+    R.rt.color[0] = &col_att; R.rt.depth = NULL; g_setrt_n++;
+    S.tex[1][0] = 723; args_dirty(1); S.chmask.mask = 0xf;
+    uint64_t csnaps0 = g_fb_count;
+    clear(MTLClearColorMake(1, 0, 0, 1));
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_use[0] && g_fb_use[0].pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB && g_fb_count == csnaps0 + 1,
+          "sRGB twin alias snapshots color attachment with sRGB view");
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_count == csnaps0 + 1, "subsequent draw reuses sRGB twin snapshot");
+    fb_snap_invalidate(col_alias.serial);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_count == csnaps0 + 2, "invalidating by sRGB twin alias serial forces fresh color snapshot");
+
+    // 7. Dual-serial pre-fragment (vertex) feedback split.
+    NvProg *vp = [NvProg new]; vp->sh[0] = [NvShader new];
+    vp->sh[0]->rf.nb = 1; vp->sh[0]->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .dtt=MTLTextureType2D};
+    R.rt.color[0] = &colour; R.rt.depth = &depth_att; g_setrt_n++;
+    S.tex[0][0] = 722; args_dirty(0);
+    clear(MTLClearColorMake(0, 0, 0, 1)); g_rp.att_wrote |= FB_DS_DEPTH;
+    uint64_t vs0 = g_vtx_split;
+    vtx_feedback_split(vp);
+    CHECK(g_enc != nil && g_vtx_split == vs0, "vertex read of separate allocation at same pool+off keeps pass open");
+    S.tex[0][0] = 720; args_dirty(0);
+    vtx_feedback_split(vp);
+    CHECK(g_enc == nil && g_vtx_split == vs0 + 1, "vertex read of aliased depth serial ends open pass");
+
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "aliased feedback submission completed");
+    CHECK(!mtl_last_commit_error(), "aliased feedback submission has no error");
+    float d0 = *(const float *)readback.contents;
+    CHECK(fabsf(d0 - 0.25f) < 1e-4f, "aliased depth snapshot holds cleared depth 0.25");
+    printf("aliased-backing feedback: %s\n", before == failed ? "PASS" : "FAIL");
+    mtl_tex_release(&colour); mtl_tex_release(&depth_att); mtl_tex_release(&depth_alias);
+    mtl_tex_release(&depth_other); mtl_tex_release(&col_att); mtl_tex_release(&col_alias);
+    (void)lib;
+}
+// Layered render target feedback: a fragment read of layer 1 while layers 0..1 are attached must be detected as feedback
+// (flushing a pending direct clear and snapshotting layer 1), including for a 1-slice 2D-array view, and an unlanded
+// pending depth clear must flush on a direct TEXU depth read even when the draw also writes depth.
+static void layered_attachment_feedback_case(id<MTLLibrary> lib) {
+    int before = failed;
+    tex_t arr = {.magic=MAGIC('T','E','X',0), .serial=99835};
+    arr.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D_ARRAY, .format=NVN_FORMAT_RGBA8, .width=4, .height=4, .depth=2, .levels=1, .samples=1};
+    MTLTextureDescriptor *ad = tex_desc(&arr, 0); ad.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:ad];
+    CHECK(mt != nil && mt.arrayLength == 2, "layered feedback 2-layer target allocates");
+    if (!mt) return;
+    res_add(mt); mtl_tex_init(&arr); serial_put(arr.serial, mt);
+
+    const int tid_2d_l1 = 730, tid_arr1_l1 = 731;
+    view_t v2d_l1 = {.set_target=1, .target=NVN_TEXTURE_TARGET_2D, .set_layers=1, .min_layer=1, .nlayers=1};
+    view_t varr1_l1 = {.set_target=1, .target=NVN_TEXTURE_TARGET_2D_ARRAY, .set_layers=1, .min_layer=1, .nlayers=1};
+    mtl_reg_tex(tid_2d_l1, &arr, &v2d_l1);
+    mtl_reg_tex(tid_arr1_l1, &arr, &varr1_l1);
+
+    NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
+    fs->stage = 1; strcpy(fs->key, "1a7e2fb000000001");
+    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
+    fs->rf.color_known = 1; fs->rf.color_mask = 1;
+
+    id<MTLBuffer> out = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared]; res_add(out);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    for (int i = 0; i < 8; i++) g_fbc[i] = (fb_cache_t){0}; g_fbc_use = 0;
+
+    // Seed both layers green.
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &arr;
+    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
+    rp_flush();
+
+    // Direct (non-lazy) red clear on layers 0..1, then fragment shader reads layer 1 via 2D view.
+    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1);
+    S.chmask.mask = 0xfu; S.tex[1][0] = tid_2d_l1; args_dirty(1);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && !R.clear_c[0] && g_fb_use[0] != nil,
+          "layered attachment feedback detects layer 1 read and flushes direct clear");
+    if (g_fb_n == 1 && g_fb_use[0]) readback(g_fb_use[0], out, 0);
+
+    // 1-slice 2DArray view of layer 1 also snapshots cleanly (no RED_ONCE(80) skip).
+    NvProg *pr_a = [NvProg new]; NvShader *fs_a = [NvShader new]; pr_a->sh[1] = fs_a;
+    fs_a->stage = 1; strcpy(fs_a->key, "1a7e2fb000000002");
+    fs_a->rf.nb = 1; fs_a->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2DArray};
+    fs_a->rf.color_known = 1; fs_a->rf.color_mask = 1;
+    tex_bar();
+    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
+    S.tex[1][0] = tid_arr1_l1; args_dirty(1);
+    fb_prepare(pr_a);
+    CHECK(g_fb_n == 1 && !g_enc && !R.clear_c[0] && g_fb_use[0] && g_fb_use[0].textureType == MTLTextureType2DArray,
+          "1-slice 2DArray view of layer 1 flushes pending clear and takes 2DArray snapshot");
+    if (g_fb_n == 1 && g_fb_use[0]) {
+        blit_barrier();
+        enc_b_copy_texture_buffer(blit(), g_fb_use[0], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(4, 4, 1), out, 1024, 256, 1024);
+    }
+
+    // Unlanded R.clear_d + direct TEXU depth read while writing depth (dsw != 0) must flush R.clear_d.
+    tex_t dtex = {.magic=MAGIC('T','E','X',0), .serial=99836};
+    dtex.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_DEPTH32F, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    MTLTextureDescriptor *dd = tex_desc(&dtex, 0); dd.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:dd];
+    CHECK(dt != nil, "direct TEXU depth clear target allocates");
+    if (dt) {
+        res_add(dt); mtl_tex_init(&dtex); serial_put(dtex.serial, dt);
+        const int tid_d = 732;
+        mtl_reg_tex(tid_d, &dtex, NULL);
+        NvProg *upr = [NvProg new]; NvShader *ufs = [NvShader new]; upr->sh[1] = ufs;
+        ufs->stage = 1; strcpy(ufs->key, "1a7e2fb000000003");
+        ufs->rf.bindless = 1; ufs->rf.nb = 1;
+        ufs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEXU, .reg=0, .off=0, .dtt=MTLTextureType2D};
+        g_ubo_words[0] = (uint32_t)tid_d; g_ubo_words[1] = 0;
+        S.ubo[1][0] = (p_bind_buf){.addr=(uint64_t)(uintptr_t)g_ubo_words, .size=64};
+        R.rt.n = 0; R.rt.depth = &dtex; R.clear_d = 1; R.cd = 0.25; g_setrt_n++;
+        S.ds.dt = 1; S.ds.dw = 1; args_dirty(1);
+        fb_prepare(upr);
+        CHECK(!g_enc && !R.clear_d, "unlanded R.clear_d flushes on direct TEXU depth read even when dsw != 0");
+    }
+
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "layered feedback submission completed");
+    CHECK(!mtl_last_commit_error(), "layered feedback submission has no error");
+    pixels(out, 0, (const uint8_t[]){255, 0, 0, 255}, "layer 1 snapshot holds flushed red clear (not stale green)");
+    pixels(out, 1024, (const uint8_t[]){0, 0, 255, 255}, "1-slice 2DArray layer 1 snapshot holds flushed blue clear");
+    printf("layered attachment feedback: %s\n", before == failed ? "PASS" : "FAIL");
+    mtl_tex_release(&arr);
+    if (dt) mtl_tex_release(&dtex);
+    (void)lib;
+}
 int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_NVN_GPU_TS", "segment", 1);
     mtl_init(); NSError *error = nil;
@@ -2051,6 +2443,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     report_value_bracket_case();
     merge_case();
     pass_split_queued_case();
+    vertex_read_case();
+    vertex_read_view_case();
+    vertex_read_draw_case();
+    aliased_feedback_case(lib);
+    layered_attachment_feedback_case(lib);
     printf("feedback snapshot: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

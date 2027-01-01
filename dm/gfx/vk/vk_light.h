@@ -267,7 +267,11 @@ static void light_apply(rs_t *s) {   // no encoder is open
 static void light_now(rs_t *s) {   // the world's shadows go into the picture here: with the casters of the submits before, and this one's up to the command the replay is at
     end_blit(s); end_comp(s); light_cast(s, s->top, s->cmd); light_apply(s);
 }
-static void light_pass(rs_t *s, int depth) { if (light_on() && !depth && !s->re && !s->cut && light_waiting()) light_now(s); }   // before a render pass begins
+static void light_pass(rs_t *s, int depth) {   // before a render pass begins
+    if (!light_on() || depth || !light_waiting()) return;
+    if (s->held) finish_rp(s);   // a pass without depth does not go on in the world's encoder
+    if (!s->re && !s->cut) light_now(s);
+}
 static int light_draw(rs_t *s) { if (!light_on()) return 0; light_seen(s); return light_blob(s); }                              // before a draw. 1: it is left out
 static void light_pass_end(rs_t *s) { if (light_on() && light_waiting() && s->rpd && s->rpd.depthAttachment.texture == g_lf.depth) s->st_d = keep(s->st_d); }   // the game may let its depth go here: the light still reads it
 static void light_submit_end(rs_t *s, VkCommandBuffer cb) { if (light_on() && light_waiting()) light_cast(s, cb, NULL); }        // this submit's casters, while its buffers are the game's

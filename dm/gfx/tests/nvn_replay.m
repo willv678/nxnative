@@ -59,7 +59,12 @@ static uint64_t g_raw_hits[OP_COUNT_][OP_COUNT_];
 static int raw_addr(void *ctx, uint64_t *field, uint64_t len, int writable) {
     (void)ctx; uint64_t v = *field; if (!cap_is_addr(v)) return 1;
     uint64_t r = cap_addr_region(v), lo = cap_addr_off(v), hi = lo + (len ? len : 1);
-    if (writable && g_raw_write) { if (g_nrw == g_rwcap) { g_rwcap = g_rwcap ? 2 * g_rwcap : 256; g_rw = realloc(g_rw, g_rwcap * sizeof *g_rw); } g_rw[g_nrw++] = (raw_w){r, lo, hi, g_raw_op}; return 1; }
+    if (g_raw_write) {
+        if (!writable) return 1;   // The read walk already counted this field against earlier writes.
+        if (g_nrw == g_rwcap) { g_rwcap = g_rwcap ? 2 * g_rwcap : 256; g_rw = realloc(g_rw, g_rwcap * sizeof *g_rw); }
+        g_rw[g_nrw++] = (raw_w){r, lo, hi, g_raw_op};
+        return 1;
+    }
     for (size_t i = 0; i < g_nrw; i++) if (g_rw[i].r == r && lo < g_rw[i].hi && g_rw[i].lo < hi) { g_raw_hits[g_rw[i].op][g_raw_op]++; break; }
     return 1;
 }
@@ -403,7 +408,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     char live[65]; cap_hex(pres->sha256, live); int same_all = 1, ok_all = 1; uint64_t worst_px = 0;
     for (int rep = 0; rep < warm; rep++) {
         uint64_t exec_ns = 0, setup_ns = 0, pass0 = 0, draw0 = 0, frame_no = rep == 0 && mtl_frame ? mtl_frame : 1000000 + (uint64_t)rep;   // the first replay takes the live frame number (frame-keyed diagnostics)
-        if (tdir) { char tp[1200]; snprintf(tp, sizeof tp, "%s/r%d_%%d.png", tdir, index + rep); dm_gfx_texdump_next(tp); g_td_frame = (long)frame_no; }
+        if (tdir) { char tp[1200]; snprintf(tp, sizeof tp, "%s/r%d_%%d.png", tdir, index + rep); td_arm_frame((long)frame_no, tp); }
         if (rep) {   // back to the state at the first submit
             for (uint32_t r = 0; r < rp_nrg; r++) if (rp_rg[r].mem) {
                 if (rp_rg[r].sparse) zero_nonzero(rp_rg[r].mem, rp_rg[r].size);
@@ -456,6 +461,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 if (d) { npx++; big = MAX(big, d); x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y); } } }
         int ok = same || (have_px && npx <= maxpx); ok_all &= ok; if (have_px) worst_px = MAX(worst_px, npx);
         cap_buf_free(&mine);
+        td_apply_pending();
         if (g_td_frame == (long)frame_no && !g_td_done) td_dump();
         if (rep == 0) {   // textures the GPU writes that the frame made itself (no captured content): a second replay starts from what this one left in them
             __block uint64_t n = 0, bytes = 0;

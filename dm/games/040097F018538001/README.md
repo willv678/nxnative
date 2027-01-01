@@ -42,6 +42,11 @@ Unlike the original Switch version (which paces at 30 fps stock), the Switch 2 e
 
 Build the Mac development host and shaders with `scripts/build_ipa_from_nsp.py "<game folder>" --platform mac`, then run its printed `dmhost` command (`DM_WINDOW=1 DM_AUDIO=1`). On a fresh save, press `A` to dismiss the DLC notices and select **New Game**, hold `B` (`B~3`) once the skip prompt appears in the opening cutscene, press `A` through Cobra's boat dialogue, move right (`LRight`) to the arrow, and hold `X` (`X~2`) to dive into the Blue Hole.
 
+## Found on this game
+
+- [An end of stream without a picture came at time 0](../../../docs/reference/movies.md#an-end-of-stream-without-a-picture-came-at-time-0) ([PR #4512](https://github.com/seedds/nxnative/pull/4512): empty EOS at `ts = 0` tripped Unity's 5-frame overdue seek check at `main+0x1cef91c..0x1cef974`, hanging on the last frame of the logo movie in 11 of 32 starts).
+- [Unity 6000.0 FMOD Switch 2 OutputStream spawns two mixer threads](../../../docs/reference/audio.md#unity-60000-fmod-switch-2-outputstream-spawns-two-mixer-threads) ([issue #4617](https://github.com/seedds/nxnative/issues/4617): `OutputAudioStream::init` at `main+0x1e1a4ec..0x1e1a504` prematurely started the stream and a second `'FMOD mixer thread'` before `startCallback`, causing constant `1024`-frame boundary static on concurrent Darwin pthreads; fixed by an engine-wide structural rule in `dm/tools/engine_patches.py`).
+
 ## Open
 
 - Extended gameplay past the opening of the first Blue Hole dive (harpoon/fish catching, sushi bar service, later chapters, and DLC stories), save reload, final Mac `.app` and iOS `.ipa` builds, and iPhone/iPad device validation remain untested.

@@ -544,6 +544,13 @@ To enroll a cut for any game's own module:
 - **Fix:** `patch_nso.py` divides those sites between the front and back areas in proportion to their reachable padding. Individual branches still go through the checked branch encoder and fail if no suitable padding exists. Offsets and executable sections keep their existing layout.
 - **Found on:** [Minecraft for Nintendo Switch](../../dm/games/0100D71004694000/README.md) 1.26.62, with 261.8 MiB of text and 39,859 emitted hops in the completed rewrite.
 
+### A back patch area no site takes
+
+- **Symptom:** `FATAL …/main.fixups.tsv: back patch area, but BACK_OFF / BACK_LEN missing or wrong` when the host loads a freshly rewritten module, before `nnMain`.
+- **Cause:** a module with two patch areas can have every site in the front one. With large data and bss after the text, few or no padding words are in the back area's reach, so the split above gives it nothing. `patch_nso.py` still extended `IMAGE_SIZE` to `BACK_OFF` and wrote `BACK_OFF` with `BACK_LEN` 0, which `loader.c` refuses.
+- **Fix:** `patch_nso.py` appends the back patch area, extends `IMAGE_SIZE`, and writes `BACK_OFF` / `BACK_LEN` only when the back area holds code (`BACK_LEN > 0`). When it is empty, the module keeps the ordinary front-only `patched.bin` and `fixups.tsv` layout, which the loader and `gen_embed.py` already handle.
+- **Found on:** Two Point Museum for Nintendo Switch 2 (12.0.242469, 186 MB of text) and Monster Hunter Wilds (1.0.3, 239 MB of text): `back 0` in both rewrites.
+
 ## Cuts and observation gates
 
 ### Observation gates on any relocatable instruction
@@ -711,6 +718,13 @@ To enroll a cut for any game's own module:
 - **Fix:** `patch_nso.py` maps `SDK_KEY` to `'sdk'` when `NAME` is `subsdk<N>` and the image contains `NintendoSDK_nnSdk-` or `NintendoSdk_nnSdk-`, and `profile_guess.py` checks `spec: Ounce` in `subsdk<N>` as well as `sdk`.
 - **Check:** `dm/tools/tests/test_nso_match.py` (`test_sdk_wide_rules_apply_to_nnsdk_in_subsdk`) and `dm/tools/tests/test_profile_guess.py` (`test_ounce_in_subsdk`).
 - **Found on:** [Hogwarts Legacy (Switch 2)](../../dm/games/04009570209F8000/README.md) (`v0`, SDK 20.5.7 in `subsdk0`, node-area cut matched at `subsdk0+0x14de78` / `+0x14df04`).
+
+### Motor / id Tech offline NVIDIA hardware BVH toggle
+
+- **Symptom:** An id Tech 7+ / Motor Switch 2 title loads pre-baked Switch 2 NVIDIA hardware BVHs directly from disk into acceleration-structure memory instead of calling `nvnCommandBufferBuildAccelerationStructure`, leaving Metal with no built `MTLAccelerationStructure` for those meshes.
+- **Cause:** Switch 2 Motor titles ship offline-built NVIDIA Ampere hardware BVHs gated on the cvar `r_accelerationStructureEnableOfflineKiwi` (default `1`). Metal cannot consume opaque NVIDIA BVH bytes directly; the engine already has a full runtime `BuildAccelerationStructure` path when the cvar is `0`.
+- **Fix:** general (`engine`, `structural`) in `dm/tools/engine_patches.py` (`_locate_idtech_offline_blas`): locate the `r_accelerationStructureEnableOfflineKiwi` cvar descriptor from its string xref, find every direct `.text` loader of its value field (`+0x28`), and patch those loads to `mov wReg, #0` so the engine always uses its runtime BLAS build path (a necessary workaround for Switch 2 pre-baked NVIDIA hardware BVHs outside our control).
+- **Found on:** [Indiana Jones and the Great Circle](../../dm/games/0400C11023B5A000/README.md#found-on-this-game) (`v0` / `1.0.3`, structural match at `main+0x2d8b074` and `main+0x2d8ccb8`).
 
 ## Checking a rewriter change
 

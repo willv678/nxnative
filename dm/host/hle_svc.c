@@ -199,6 +199,12 @@ static double guest_file_dirty(size_t pg) {
     if (guest_file_bss_dirty(pg, &all)) return -1;
     return (double)all * pg;
 }
+static double guest_file_dirty_timed(size_t pg, double *ms) {
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    double dirty = guest_file_dirty(pg);
+    clock_gettime(CLOCK_MONOTONIC, &t1); *ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    return dirty;
+}
 static void guest_file_sweep(void);
 // The free space on the files' disk with what the system can purge on demand (caches, offloadable data): NSURLVolumeAvailableCapacityForImportantUsageKey, through CFURL, the figure an app is
 // meant to check before writing what the user asked for, and close to what Settings shows as available; f_bavail leaves that space out (on the iPad that stopped at 5.0 GB f_bavail).
@@ -220,17 +226,21 @@ static double guest_file_free_important(void) {
 // (mincore), so the kernel can never drop them again (on the iPad, memory taken from everything else until something is killed), and every other write to the disk fails with ENOSPC
 // (saves, Metal's shader cache, the system's own files). The room counts f_bavail first; only when that is short does it ask for the free space with what the system can purge
 // (guest_file_free_important, at most every 10 s), and goes on on that while f_bavail's own room stays above half the minimum, since the system purges only as the disk fills.
+// The free space is this second's, the dirty bytes up to 9 s old: what the kernel wrote out in between is gone from the free space and still in the count, so it is taken off twice.
+// Before the game is stopped any older dirty-page or purgeable-space count is read again, and it is stopped only when they still say so. The purgeable space, up to 10 s old too, is
+// less what the free space has lost since (guest_file_free_now), so that a disk that is filling stops the game in the second it falls short.
 // Every 10th second one line, [RED] with under a gigabyte to the minimum: what the disk cost so far and the footprint's parts
+static double guest_file_free_now(double imp, double avail_then, double avail) { return avail < avail_then ? imp - (avail_then - avail) : imp; }
 static void *guest_file_thread(void *arg) {
     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize();
     uint64_t mem_bytes = 0; size_t msz = sizeof mem_bytes;
     if (sysctlbyname("hw.memsize", &mem_bytes, &msz, NULL, 0)) mem_bytes = 0;
     int purge_told = 0, mincore_ran = 0;
-    double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0;
+    double imp = -1, imp_avail = 0, dirty = -1, count_ms = 0; unsigned imp_at = 0, dirty_at = 0;   // imp_at, dirty_at: the second each was read in; imp_avail: f_bavail in that second
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
         sleep(1);
-        struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
+        struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st;
         if (g_gf_n && sec % 10 == 0) guest_file_sweep();
         int fs_ok = 0;
         if (g_gf_n) fs_ok = !fstatfs(g_gf_tab[0], &fs);
@@ -244,9 +254,7 @@ static void *guest_file_thread(void *arg) {
         uint64_t upper = guest_file_dirty_upper(guest_file_opened_bytes(pg), mem_bytes);
         if (sec % 10 == 1) {   // every 10 s, from the first second: only run chunked mincore when disk space approaches min_free + upper + 2 GiB
             if (guest_file_need_mincore(avail, g_gf_min_free, upper)) {
-                clock_gettime(CLOCK_MONOTONIC, &t0);
-                dirty = guest_file_dirty(pg);
-                clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+                dirty = guest_file_dirty_timed(pg, &count_ms); dirty_at = sec;
                 mincore_ran = 1;
             } else {
                 dirty = -1;
@@ -257,26 +265,36 @@ static void *guest_file_thread(void *arg) {
         double need = guest_file_need_bytes(mincore_ran, dirty, upper), held = 0;
         double room = avail - need;
         if (fs_ok && g_gf_min_free && !mincore_ran && room < (double)g_gf_min_free + G) {
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            dirty = guest_file_dirty(pg);
-            clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+            dirty = guest_file_dirty_timed(pg, &count_ms); dirty_at = sec;
             mincore_ran = 1;
             need = guest_file_need_bytes(mincore_ran, dirty, upper);
             room = avail - need;
         }
         if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
-            if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
-            if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {
+            if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; imp_avail = avail; }
+            int stop = room < g_gf_min_free / 2.0 || guest_file_free_now(imp, imp_avail, avail) - need < (double)g_gf_min_free;
+            if (stop && (dirty_at != sec || imp_at != sec)) {   // re-read any older count before stopping
+                if (dirty_at != sec) {
+                    dirty = guest_file_dirty_timed(pg, &count_ms); dirty_at = sec;
+                    need = guest_file_need_bytes(mincore_ran, dirty, upper);
+                    room = avail - need;
+                }
+                if (room < (double)g_gf_min_free && imp_at != sec) {
+                    imp = guest_file_free_important(); imp_at = sec; imp_avail = avail;
+                }
+                stop = room < g_gf_min_free / 2.0 || (room < (double)g_gf_min_free && imp - need < (double)g_gf_min_free);
+            }
+            if (stop) {
                 LOG("[RED] [mem] guest file: %.1f GB free on its disk (%.1f with what the system can purge), %.1f GB of it still to be taken by dirty pages: under %.1f GB left, stopping the game",
                     avail / G, imp / G, need / G, g_gf_min_free / G);
                 dm_session_events_end_crash_exit(87);
                 _exit(87);
             }
-            if (!purge_told) { purge_told = 1; LOG("[mem] guest file: %.1f GB free on its disk, less %.1f GB for dirty pages, is under %.1f GB, but %.1f GB with what the system can purge: going on (stopping under %.1f GB of f_bavail)",
+            if (!purge_told && room < (double)g_gf_min_free) { purge_told = 1; LOG("[mem] guest file: %.1f GB free on its disk, less %.1f GB for dirty pages, is under %.1f GB, but %.1f GB with what the system can purge: going on (stopping under %.1f GB of f_bavail)",
                                                     avail / G, need / G, g_gf_min_free / G, imp / G, g_gf_min_free / 2.0 / G); }
         }
         if (sec % 10) continue;
-        if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
+        if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; imp_avail = avail; }
         for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
         pthread_mutex_lock(&g_gf_bss_mu);
         int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
@@ -536,6 +554,27 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
 }
 
 #if !TARGET_OS_IPHONE
+// SDK 0 (36-bit process layout) omits address bits 36+ in HIPC descriptors, while macOS places >=2 GB reservations
+// above 2^36 (>=0x7000000000). Place the guest block inside a single 64 GB window with low 36 bits >= 8 GB
+// (0x200000000..0x1000000000) so it never wraps modulo 2^36 and never collides with loaded modules or host thread
+// stacks (~0x100000000..0x180000000) when bits 36+ are stripped.
+static uint8_t *reserve_sdk0_unambiguous(size_t total, uint64_t max_top) {
+    const uint64_t low_floor = UINT64_C(8) << 30;
+    const uint64_t low_mask = (UINT64_C(1) << 36) - 1;
+    if (!total || (uint64_t)total > (UINT64_C(1) << 36) - low_floor) return MAP_FAILED;
+    for (uint64_t h = 7; h < (max_top >> 36); h++) {
+        uint64_t hint = (h << 36) | low_floor;
+        if (hint > max_top - (uint64_t)total) break;
+        uint8_t *p = mmap((void *)(uintptr_t)hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) continue;
+        uint64_t lo = (uint64_t)(uintptr_t)p, hi = lo + (uint64_t)total;
+        if (hi >= lo && hi <= max_top && (lo >> 36) == ((hi - 1) >> 36) && (lo & low_mask) >= low_floor)
+            return p;
+        munmap(p, total);
+    }
+    return MAP_FAILED;
+}
+
 // mem_39bit: a game that keeps tags at bit 39 and above of its pointers (CryEngine's lock-free lists in Crysis 1-3 Remastered keep `pointer & 0x7fffffffff`
 // beside a counter) cuts every address past 2^39. The console's 64 GB alias region cannot fit below 2^39 on macOS 27, so the block takes the largest alias
 // region of `want`, 32, 16, 8, 4, 2 GB and `floor` (bounded by [floor, want]) that fits below 2^39. XNU's non-fixed mmap with a 4 GB hint returns the lowest
@@ -587,8 +626,24 @@ static void mem_init_once(void) {
     // DM_ALIAS_SIZE=<bytes> and DM_STACK_SIZE=<bytes> set other sizes while keeping the heap as the profile says; the profile's values reproduce an unentitled iPhone's layout on the Mac.
     size_t heap_cap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000;
     size_t stack_offset = 0x10000000 + heap_cap;
+    int sdk0 = dm_sdk_major() == 0;
     size_t base_stack = dm_stack_size(), stack = base_stack;
     size_t base_alias = dm_alias_size_for(dm_sdk_ounce()), alias = base_alias;
+#if !TARGET_OS_IPHONE
+    if (sdk0) {
+        const char *as_env = getenv("DM_ALIAS_SIZE");
+        if (!(as_env && *as_env)) {
+            // Horizon's 36-bit process layout (SDK 0) has a 4 GB alias region and a 64 GB total address space.
+            // Keep the Mac block within 2^36 so no two guest allocations can collide modulo 2^36 when SDK 0
+            // truncates HIPC buffer addresses to 36 bits.
+            base_alias = DM_GAME_MEM_ALIAS > DM_SWITCH_ALIAS_36 ? DM_GAME_MEM_ALIAS : DM_SWITCH_ALIAS_36;
+            size_t max_alias = stack_offset < (UINT64_C(1) << 36) && base_stack < (UINT64_C(1) << 36) - stack_offset
+                ? ((UINT64_C(1) << 36) - stack_offset - base_stack) & ~(pg - 1) : 0;
+            if (max_alias >= 0x10000000 && base_alias > max_alias) base_alias = max_alias;
+            alias = base_alias;
+        }
+    }
+#endif
     size_t padding = alignment ? alignment - pg : 0;
 #if TARGET_OS_IPHONE
     int expand_stack = ios_stack_expand_allowed(getenv("DM_STACK_SIZE"), base_stack);
@@ -599,7 +654,14 @@ static void mem_init_once(void) {
     g_as = MAP_FAILED;
     int below_39 = 0;
 #if !TARGET_OS_IPHONE
-    if (DM_GAME_MEM_39BIT) {
+    if (sdk0 && stack_offset <= SIZE_MAX - stack &&
+        alias <= SIZE_MAX - (stack_offset + stack) &&
+        padding <= SIZE_MAX - (stack_offset + stack + alias)) {
+        uint64_t max_top = DM_GAME_MEM_39BIT ? (UINT64_C(1) << 39) : (UINT64_C(1) << 40);
+        g_as = reserve_sdk0_unambiguous(stack_offset + stack + alias + padding, max_top);
+        if (g_as != MAP_FAILED && DM_GAME_MEM_39BIT) below_39 = 1;
+    }
+    if (g_as == MAP_FAILED && DM_GAME_MEM_39BIT) {
         const char *as = getenv("DM_ALIAS_SIZE");
         size_t floor = (as && *as) ? base_alias : (DM_GAME_MEM_ALIAS < base_alias ? DM_GAME_MEM_ALIAS : base_alias);
         g_as = reserve_below_2_39(stack_offset + base_stack, padding, base_alias, floor, &alias);
@@ -906,6 +968,13 @@ static uint64_t stack_try_place(uint64_t sb, uint64_t se, uint64_t sz, uint64_t 
     }
     return stack_find_gap(spans, n, sb, se, sz, align, off, guard, top_down);
 }
+void dm_guest_regions(uint64_t *as, uint64_t *as_n, uint64_t *stack, uint64_t *stack_n) {
+    mem_init();
+    if (as) *as = (uint64_t)(uintptr_t)g_as;
+    if (as_n) *as_n = g_reserve;
+    if (stack) *stack = (uint64_t)(uintptr_t)g_stack;
+    if (stack_n) *stack_n = g_stack_cap;
+}
 int dm_stack_region_matches(uint64_t start, uint64_t end) {
     mem_init();
     uint64_t sb = (uintptr_t)g_stack;
@@ -1129,6 +1198,55 @@ static int transfer_source_backed(uintptr_t address, size_t size) {
     int backed = map_source_backed(address, size) && !map_source_busy(address, size);
     pthread_mutex_unlock(&g_map_lock);
     return backed;
+}
+
+static int guest_as_range_backed_locked(uint64_t cand, uint64_t len) {
+    if (memory_contains((uintptr_t)g_heap, g_heap_cur, cand, len)) return 1;
+    int k = map_find(cand, len);
+    if (k && memory_contains(g_map[k - 1].base, g_map[k - 1].size, cand, len)) return 1;
+    if (memory_contains((uintptr_t)g_alias, g_alias_cap, cand, len) && !alias_unmapped(cand - (uintptr_t)g_alias, len)) return 1;
+    return 0;
+}
+
+// SDK 0 (36-bit process layout) omits address bits 36+ from HIPC buffer descriptors. Search every h<<36 slot
+// overlapping [g_as, g_as + g_reserve) for backed guest memory (live heap, mapped stack/shared memory, or mapped
+// alias pages). Returns 1 (*out = resolved) when a single backed candidate matches, 0 (*out = a36) when none does,
+// or -1 (*out = 0) when multiple backed candidates share the same low 36 bits (ambiguous).
+int dm_guest_as_resolve_36(uint64_t a36, uint64_t size, uint64_t *out) {
+    if (out) *out = a36;
+    if (!g_as || !g_reserve || !a36 || (a36 >> 36)) return 0;
+    uint64_t as_lo = (uintptr_t)g_as, as_hi = as_lo + g_reserve;
+    uint64_t h_lo = as_lo >> 36, h_hi = (as_hi - 1) >> 36;
+    uint64_t check_len = size ? size : 1;
+    int any_in_as = 0;
+    for (uint64_t h = h_lo; h <= h_hi; h++) {
+        uint64_t cand = a36 | (h << 36);
+        if (memory_contains(as_lo, g_reserve, cand, check_len)) { any_in_as = 1; break; }
+    }
+    if (!any_in_as) return 0;
+    uint64_t found = 0, second = 0;
+    pthread_mutex_lock(&g_map_lock);
+    for (uint64_t h = h_lo; h <= h_hi; h++) {
+        uint64_t cand = a36 | (h << 36);
+        if (!memory_contains(as_lo, g_reserve, cand, check_len)) continue;
+        if (!guest_as_range_backed_locked(cand, check_len)) continue;
+        if (!found) found = cand;
+        else { second = cand; break; }
+    }
+    pthread_mutex_unlock(&g_map_lock);
+    if (second) {
+        static _Atomic int nred;
+        if (atomic_fetch_add(&nred, 1) < 8)
+            LOG("[RED] [mem] SDK 0 36-bit IPC address %#llx (+%#llx) is ambiguous between backed guest ranges %#llx and %#llx",
+                (unsigned long long)a36, (unsigned long long)size, (unsigned long long)found, (unsigned long long)second);
+        if (out) *out = 0;
+        return -1;
+    }
+    if (found) {
+        if (out) *out = found;
+        return 1;
+    }
+    return 0;
 }
 
 int hle_map_transfer_memory(hle_transfer_mapping *mapping, uint32_t handle, uint64_t size, uint32_t owner_perm) {
