@@ -70,6 +70,11 @@
 #define FSTEP_RAMP 0.05       // the fall in cost from one half of a grace window to the next that shows the clock still rising (the per-frame noise of a 25 ms frame is 4%, of 15 frames 1%)
 #define FSTEP_PROBE_MAX 180   // grace frames a probe may take in all (3 s at 60 fps): a clock that keeps rising without reaching the hold is not waited for longer
 #define FSTEP_GPU_IDLE 0.05   // GPU time (in the frame's unit) under which nothing is being drawn: 0.8 ms at 60 fps (Ocarina of Time's progress screen 0.2–0.3 ms, its scenes 12 ms)
+// Without payback (120 fps) every late frame is slow motion for good, also one or two at a time: a scene just over the hold never had three in a row and ran 3–6% slow for minutes, its
+// voices ahead of the picture (Bayonetta's cutscene at 115 fps on an M2 Pro). lag is what the frames took past the hold over about the last FSTEP_LAG_N frames; more than
+// FSTEP_LAG of their time steps up too. A hitch does not reach it (each frame counts at most FSTEP_SHORT_MAX), and a fight at 118–120 fps stays under it
+#define FSTEP_LAG 0.03
+#define FSTEP_LAG_N 240.0
 #define FSTEP_UHOLD_MAX 3600.0   // the longest hold-off before a speculative probe (unpaced, intermediate hold, CPU-failed GPU probe), doubled on failure: 60 s
 #define FSTEP_RHOLD0 (2 * FSTEP_HOLD_MAX)       // first bounded re-probe while the failed probes' ratio suppresses kmin: 16 s
 #define FSTEP_RHOLD_MAX (2 * FSTEP_UHOLD_MAX)   // longest hold-off for a ratio-suppressed re-probe (16 → 32 → 64 → 120 s): at most one check every 2 min in a genuinely GPU-bound scene
@@ -118,6 +123,8 @@ typedef struct {
     int up_idle;              // 1 = the last step up came from FSTEP_RUN late frames with the GPU idle among them (for the caller's log)
     double uhold;             // vsyncs since the last step up before a speculative probe (uprobe 1/2): 1 s, doubled after each one fails up to FSTEP_UHOLD_MAX, back to 1 s when kmin holds or a probe's run lasts
     double rhold;             // vsyncs since the last step up before a ratio-suppressed re-probe (uprobe 3): 16 s (FSTEP_RHOLD0), doubled on failure up to FSTEP_RHOLD_MAX (120 s), back to 16 s when kmin holds 8 s
+    double lag;               // without payback: the ticks the last FSTEP_LAG_N frames or so ran past the hold (a decaying sum)
+    int up_lag;               // 1 = the last step up came from lag alone (for the caller's log)
     int ckmin;                // the kmin run, crun and cref belong to
     double cref_at[FSTEP_KMIN_MAX + 1];   // cref of each kmin, kept while another kmin is in force
     double over[FSTEP_RUN], over_sum; int over_i, over_k;   // the last FSTEP_RUN frames at the hold over_k: shown − k of each (clamped), their sum; the next slot
@@ -236,6 +243,9 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     }
     // A late frame with the GPU idle neither counts toward the 3 nor ends their run; FSTEP_RUN late frames in a row step up whatever the GPU (a CPU-heavy scene, not a load)
     if (late) { if (!stall) s->late++; s->late_run = grace || sgrace ? 0 : s->late_run + !idle; s->ilate_run = grace || sgrace ? 0 : s->ilate_run + 1; s->fit_run = 0; } else s->late_run = s->ilate_run = 0;
+    if (!s->no_payback || held != kmin || s->k != held) s->lag = 0;
+    else if (!grace && !sgrace) { s->lag += over - s->lag / FSTEP_LAG_N; if (s->lag < 0) s->lag = 0; }
+    const int behind = s->lag > FSTEP_LAG * FSTEP_LAG_N * held;
     // The frame waited for nothing in the host's pacing while held longer than kmin, and its GPU time fits a shorter hold: the hold is not what the GPU needs (nvn_fstep_unpaced)
     // (k − q, not kmin: the GPU clock falls at a longer hold, so a GPU that fits kmin there may read above it; a GPU that really needs the hold fails the probe)
     s->urun = held > kmin && s->k == held && gpu_on && gpu <= FSTEP_FIT * (held - q) && cost >= shown - late_by ? s->urun + 1 : 0;
@@ -261,7 +271,7 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     // around it the next three late frames stepped to 30 for a second (Mario Kart World on an M4 Max, 43-68 ms stalls; issue #1823)
     double omax = 0; for (int i = 0; i < FSTEP_RUN; i++) if (s->over[i] > omax) omax = s->over[i];
     int short_of_k = scr || s->no_payback || s->over_sum - omax > late_by * FSTEP_RUN;
-    if ((s->late_run >= 3 || s->ilate_run >= FSTEP_RUN) && s->k < kmax && short_of_k) {   // step up to the cost of the cheapest of the three late frames, at least one vsync (q ticks)
+    if ((s->late_run >= 3 || s->ilate_run >= FSTEP_RUN || behind) && s->k < kmax && short_of_k) {   // step up to the cost of the cheapest of the three late frames, at least one vsync (q ticks)
         double c3 = s->last_cost[0] < s->last_cost[1] ? s->last_cost[0] : s->last_cost[1]; if (s->last_cost[2] < c3) c3 = s->last_cost[2];
         int want = (int)ceil(c3 - ceil_slack);
         if (want < s->k + q) want = s->k + q;
@@ -276,8 +286,8 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
             if (s->uprobe == 1 || s->uprobe == 2) s->uhold = s->uhold * 2 < uhold_max ? s->uhold * 2 : uhold_max;   // a CPU or intermediate hold that needs backing off: probed ever more rarely
             else if (s->uprobe == 3) s->rhold = s->rhold * 2 < rhold_max ? s->rhold * 2 : rhold_max;                 // a ratio-suppressed re-probe that still failed: back off 16 → 32 → 64 → 120 s
         } else if (s->probe == 2) { s->hold = s->uhold = hold0; if (held <= kmin) s->rhold = rhold0; }   // the probe's run at its hold lasted
-        if (held == kmin && s->run >= hold_max) { s->cref = s->crun; s->uhold = hold0; s->rhold = rhold0; }   // kmin held 8 s at this cost
-        s->up_idle = s->late_run < 3;
+        if (held == kmin && s->run >= hold_max) { s->cref = behind ? 0 : s->crun; s->uhold = hold0; s->rhold = rhold0; }   // kmin held 8 s at this cost (behind: it did not hold)
+        s->up_lag = behind && s->late_run < 3 && s->ilate_run < FSTEP_RUN; s->up_idle = s->late_run < 3 && !s->up_lag; s->lag = 0;
         s->k = want; s->ups++; s->late_run = s->ilate_run = s->fit_run = s->urun = 0; s->since = 0; s->probe = s->uprobe = s->pk = 0; s->tpend = 0;
     } else if (s->trial && !grace && !sgrace && !--s->trial) { if (s->probe) { s->probe = 2; s->pk = 0; s->since = 0; } else { s->tpend = 1; s->tsince = 0; } }   // the trial held: its run is judged by how long it lasts
     // A frame also fits k − q while the running mean of this hold's frames on time does: single frames over the fit among frames under it are
@@ -288,8 +298,12 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     if (s->k >= kmax && (s->late_run >= 3 || s->ilate_run >= FSTEP_RUN)) { if (!s->fine) s->fines++; s->fine = 1; s->fine_ok = 0; }
     else if (s->fine) { if (!sgrace) s->fine_ok = late && !idle ? 0 : s->fine_ok + dt; if (s->k < kmax || s->fine_ok >= hold_max) s->fine = 0; }
     if (!late) s->fit_run = s->k > kmin && fitc <= FSTEP_FIT * (s->k - q) ? s->fit_run + 1 : 0;
-    if (s->fit_run >= FSTEP_RUN && s->since >= s->hold && !s->trial) { s->k -= q; s->downs++; s->trial = FSTEP_RUN; s->fit_run = 0; s->probe = s->uprobe = 0; }
-    else if (s->k > kmin && s->since >= s->hold && !s->trial) {   // probe: straight to kmin, so the controller sees the whole deadline; else to the hold between that the GPU fits
+    if (s->fit_run >= FSTEP_RUN && s->since >= s->hold && !s->trial) {
+        s->k -= q; s->downs++; s->trial = FSTEP_RUN; s->fit_run = 0; s->probe = s->uprobe = 0;
+        // Without payback three late frames alone fail the trial, and the first two or three after the change were already paced by the longer hold (acquired, or waiting in the link):
+        // every trial failed on them (Bayonetta at 120 fps on an M2 Pro: 16.7, 16.7 and 16.8 ms after each step to 8.3, at a cost of 0.2–0.6; 12 of 13 trials). So it has a probe's grace
+        if (s->no_payback) { s->grace = FSTEP_GRACE; s->late_run = s->ilate_run = 0; s->pa = s->pb = 0; s->plate = s->ptotal = 0; }
+    } else if (s->k > kmin && s->since >= s->hold && !s->trial) {   // probe: straight to kmin, so the controller sees the whole deadline; else to the hold between that the GPU fits
         int fast = slow == FSTEP_SLOW_FAST || nvn_fstep_same(s);
         int backoff = (slow == FSTEP_SLOW_BACKOFF || nvn_fstep_unpaced(s)) && s->since >= s->uhold;
         int between = gto > kmin && gto < s->k;

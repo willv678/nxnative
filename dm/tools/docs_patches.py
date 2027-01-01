@@ -47,6 +47,8 @@ NOT_SWITCHES = {'pad_layout', 'depth_mode', 'mem_used', 'sys_resource', 'shader_
 
 # The host's build-keyed rows: (table, the start of the row's label ('' = any), main build ('' = any), entry); the first that fits classifies a row
 HOST_BINDING = [
+    ('speed_lock', 'Bayonetta', '', {'what': "Bayonetta's speed for each frame, at a fixed address in a main with NXRemaster's 120 fps patch", 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the game counts frames; the word is one the patch reads and the stock main leaves 0, so the row holds for that patch alone"}),
     ('k_nier_dr', '', '', {'what': "NieR's frame interval and dynamic-resolution floor at fixed addresses", 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
      'checked': "both releases' mains, where these rows were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09)",
      'why': "the game's own display object; the Asian release's function is the global one's 0x13c0 further on, so the rewriter's function match could give the host both releases' "

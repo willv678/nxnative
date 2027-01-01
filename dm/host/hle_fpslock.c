@@ -22,12 +22,18 @@
 // (the acquire waits): Luigi's Mansion 3's display interval p99 18.69 → 16.67 ms, 60.0 fps. Not at 30: with present_interval display the presents follow every vsync and hold no
 // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
 // Also: a frame time in ticks as a uint32 (scale / frame rate: 19,200,000 for the Switch's 19.2 MHz system tick), a frame step in seconds as a float (1 / frame rate), and a mode
-// switch an engine reads before it takes those fields at all (written 1 at any target)
-enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32, SINGLE_VBLANK_SECS_F32, VSYNCS_U8, FPS_MODE_U8, FPS_MODE_I32, DRAGON_FPS_MODE_U32, CAP_SECS_F32 };
+// switch an engine reads before it takes those fields at all (written 1 at any target); and a speed, how much of a 60 fps frame's step the game takes each frame (60 / frame rate, a float)
+enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32, SINGLE_VBLANK_SECS_F32, VSYNCS_U8, FPS_MODE_U8, FPS_MODE_I32, DRAGON_FPS_MODE_U32, CAP_SECS_F32, SPEED60_F32 };
 #define MS_MARGIN 0.5f
 static float ms_want(int fps) { return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
 typedef struct { const char *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t scale; uint32_t flag; } lock_t;   // flag: byte offset << 8 | bit mask the object must have set for the write (0: none)
-#define MAX_LOCKS 20   // target, NLG, Criterion (5), Monolith, four Unreal rows, two Unity rows, Frostbite frame regulator
+#define MAX_LOCKS 21   // target, Bayonetta, NLG, Criterion (5), Monolith, four Unreal rows, two Unity rows, Frostbite frame regulator
+// Bayonetta 1.0.0: the game steps by frames, and main+0xf00360 is the speed its characters, effects and mission clock are multiplied by (1.0). At 0.5 and 120 fps those run right, but
+// everything else that counts frames runs at double speed: NXRemaster's 120 fps patch of main runs that on every second frame while the speed is 0.5. The patch takes the speed from the
+// word after it (0 in the game's own main, 1.0 in a patched one: the flag here) at the start of each game frame, on the game's thread: the presents come from its render thread, so a
+// speed written straight into place changed in the middle of a frame. Without the patch the game stays at 60
+static const char k_speed_build[] = "7ae22ddabce854f51e76ed76a773cdd3";
+static const lock_t speed_lock = { "Bayonetta game speed", 0, 0xf00364, SPEED60_F32, 1, 0, 0xf00367u << 8 | 0x10 };
 
 static int rd(uint64_t a, void *out, size_t n) { vm_size_t got = 0; return a >= 0x1000 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n; }
 
@@ -480,6 +486,7 @@ static void lock_find(void) {
         if (g_mod[i].native_fps_blocked) { LOG("[RED] main: native frame target disabled: a required timing correction did not match"); continue; }
         for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; nier = 1; display = k_nier_dr[k].display; }
         const module_t *m = &g_mod[i];
+        if (!strcmp(m->build_id, k_speed_build) && (m->base[speed_lock.flag >> 8] & speed_lock.flag & 0xff)) { rows[nrow++] = &speed_lock; base = m->base; }
         if (m->fps_startup_interval) startup_interval = m->base[m->fps_startup_interval];
         if (m->lanoire_render_skip) {
             if (m->fps_target_f32 && m->fps_target_ptr && m->guest_size >= 8 &&
@@ -573,6 +580,8 @@ static void unity_nvn_native_single_vblank_tick(void) {
 // Without one, and without a frame step state page, nothing makes the game follow the cap, so the graphics layer keeps the game's own present interval (hle_nvn.c fps_present_cap):
 // presenting at a cap the game does not step by runs a fixed-step game fast or slow (Tears of the Kingdom 1.4.2 at 2x with DM_FPS_TARGET=60)
 int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow || nier || fb.n || uq.base || lanoire.base || fs_flip.base || startup_interval; }
+// Whether the running main's limiter takes a step of its own for each frame (SPEED60_F32), so a frame late at 120 fps is paid back by the next one's step (hle_nvn.c fstep_tick)
+int dm_fps_lock_steps(void) { pthread_once(&g_found, lock_find); for (int r = 0; r < nrow; r++) if (rows[r]->kind == SPEED60_F32) return 1; return 0; }
 int nvn_fps_high_now(void);   // hle_nvn.c
 void dm_fps_lock_tick(void) {
     dynamic_resolution_tick();   // separate from the FPS cap
@@ -709,6 +718,10 @@ void dm_fps_lock_tick(void) {
                 memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
                 if (cur == want || !(f >= 1.0f / 120 && f <= 0.1f) || (L->kind == CAP_SECS_F32 && f <= w)) continue;   // not set yet (0 before the game's first frame), or already <= cap
                 snprintf(was, sizeof was, "%.5f s", f);
+            } else if (L->kind == SPEED60_F32) {
+                float f, w = 60.0f / (float)target; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
+                if (cur == want || !(f >= 0.5f && f <= 2.0f)) continue;
+                snprintf(was, sizeof was, "%g", f);
             } else if (L->kind == TICKS_U32) {
                 want = L->scale / (uint32_t)target;
                 if (cur == want || cur < L->scale / 120 || cur > L->scale / 10) continue;
@@ -726,13 +739,14 @@ void dm_fps_lock_tick(void) {
             }
             uint32_t *p = (uint32_t *)(uintptr_t)a;
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
-            if (nlog[r] < 8) { nlog[r]++; char now[24];
+            if (nlog[r] < (L->kind == SPEED60_F32 ? 2 : 8)) { nlog[r]++; char now[24];
                 if (L->kind == MS_F32) snprintf(now, sizeof now, "%.3f ms (%d fps)", ms_want(target), target);
                 else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32 || L->kind == CAP_SECS_F32) {
                     float secs; memcpy(&secs, &want, sizeof secs);
                     if (secs == 0) snprintf(now, sizeof now, "one vblank (%d fps)", target);
                     else snprintf(now, sizeof now, "%.5f s (%d fps)", secs, target);
                 }
+                else if (L->kind == SPEED60_F32) snprintf(now, sizeof now, "%g (%d fps)", 60.0 / target, target);
                 else if (L->kind == TICKS_U32) snprintf(now, sizeof now, "%u (%d fps)", want, target);
                 else if (L->kind == MODE_U32) snprintf(now, sizeof now, "1 (%d fps)", target);
                 else snprintf(now, sizeof now, "%u%s", L->kind == FPS_F32 ? (unsigned)target : want, L->kind == FPS_F32 || L->kind == FPS_I32 ? " fps" : " vsyncs");

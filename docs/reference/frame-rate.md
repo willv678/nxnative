@@ -513,6 +513,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#frame-rate) 1.4.3, [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#frame-rate) 1.9.0.
 - **Open:** fights, Ultrahand and cutscenes above 60; how even it looks on a ProMotion screen.
 
+### At 120 fps every trial failed, and a scene just over the hold ran slow
+
+- **Symptom:** with a 120 fps game, after one heavy moment steps down to 60, every return fails at once (`hold 2 → 1 … (trial; cost 0.58…)`, then three presents later `hold 1 → 2 … (3 late frames; cost 0.55…)`), up to 8 s apart, so scenes that fit stay at 60; and a scene at 115 fps never steps down but plays 3 to 6% slow, its voices ahead of the picture.
+- **Cause:** at 120 fps the game steps by its target and a late frame is not paid back (`nvn_fstep.no_payback`), so three late frames alone raise the hold. The first two or three frames after a trial starts were already paced by the longer hold (16.7 ms each), so they failed it whatever the scene costs. Late frames one or two at a time never made three in a row, and nothing else counted them.
+- **Fix:** `nvn_fstep.h`: a trial without payback has a probe's grace (`FSTEP_GRACE` frames), and late frames that add up to more than `FSTEP_LAG` (3%) of the last `FSTEP_LAG_N` (240) step up too (`late frames now and then, over 3% behind`). A limiter that takes a step for each frame (`SPEED60_F32` in `hle_fpslock.c`, `dm_fps_lock_steps`) needs neither slow motion nor the second rule: a late frame is paid back by one step of 1/60 s, as at 60 fps.
+- **Found on:** Bayonetta 1.0.0 (`010076F0049A2000`, no profile here; M2 Pro, windowless, 720p, 2026-12-25), its frame-stepped `main` patched by NXRemaster to take a speed per frame: 12 of 13 trials failed in a 60 s fight that holds 117–120 fps with the fix; a cutscene at 115 fps went from 0.94–0.97 to 0.99–1.02 of real time.
+- **Check:** `t_fstep` (three frames paced before the trial; a scene late after the grace, ever rarer trials; 6% behind steps down, 1.5% and a lone hitch do not), `t_fpslock` (the speed row: only a patched main, both steps).
+
 ### 40 fps in ticks of 1/120 s
 
 - **Symptom:** a game the frame step holds at 60 that cannot keep 60 drops to 30 (33.3 ms), though a 120 Hz screen could show 40 evenly (25 ms, three refreshes). `DM_FPS_TARGET=40` was refused (`must be 0, 30 or 60`).

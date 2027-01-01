@@ -145,7 +145,19 @@ static void check_frostbite_inline(uint8_t *base, int which) {
     assert(writes == 2 * (simulation + regulator));
 }
 
+// Bayonetta: the wanted speed is written only in a main with the 120 fps patch (1.0 in its word, 0 in the game's own), and follows each frame's step
+static void check_speed(int patched) {
+    setenv("DM_FPS_TARGET", "120", 1);
+    size_t len = 0x1000000; uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(base != MAP_FAILED);
+    memset(g_mod, 0, sizeof test_modules); g_nmod = 1; strcpy(g_mod[0].name, "main"); strcpy(g_mod[0].build_id, "7ae22ddabce854f51e76ed76a773cdd3"); g_mod[0].base = base; g_mod[0].size = len;
+    float *f = (float *)(base + 0xf00360); f[0] = 1; f[1] = patched ? 1 : 0;
+    assert(dm_fps_lock_engine() == patched && dm_fps_lock_steps() == patched);
+    test_high = 120; dm_fps_lock_tick(); assert(f[0] == 1 && f[1] == (patched ? 0.5f : 0));
+    test_high = 60; dm_fps_lock_tick(); assert(f[0] == 1 && f[1] == (patched ? 1 : 0) && writes == 2 * patched);
+    munmap(base, len);
+}
 static void check(int which) {
+    if (which >= 112) { check_speed(which == 112); return; }
     size_t len = 0x13000000;
     uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(base != MAP_FAILED);
@@ -735,7 +747,7 @@ int main(void) {
     if (!bss) { check_frostbite_bss(); _exit(0); }
     int bss_status; assert(waitpid(bss, &bss_status, 0) == bss); assert(WIFEXITED(bss_status) && WEXITSTATUS(bss_status) == 0);
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 112; i++) {
+    for (int i = 0; i < 114; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
