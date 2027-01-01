@@ -319,6 +319,33 @@ check_t_lod_clamp: t_lod_clamp
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_lod_clamp
 t_tscale: t_tscale.c ../nvn/nvn_tscale.h ../nvn/nvn_tex.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_tscale.c
+# DM_TEX_OVERRIDE_DIR's KTX2 reader (nvn_remix_ktx2.h): the parser alone, under the sanitizers (a damaged file must not be read past its end), then the textures on a device
+t_remix_ktx2: t_remix_ktx2.c t_remix_ktx2_fixture.h ../nvn/nvn_remix_ktx2.h
+	clang -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ t_remix_ktx2.c
+t_remix_ktx2_mtl: t_remix_ktx2_mtl.m t_remix_ktx2_fixture.h ../nvn/nvn_remix_ktx2.h
+	clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -o $@ t_remix_ktx2_mtl.m -framework Metal -framework Foundation
+check_t_remix_ktx2_mtl: RUN_ENV = MTL_DEBUG_LAYER=1
+# DM_SHELL_GRASS: the fragment module (nvn_remix_grass.metal) compiled and drawn as the host draws a grass draw and its shells, with the host's constants and moves (nvn_remix_grass.h)
+t_remix_grass: t_remix_grass.m ../nvn/nvn_remix_grass.h ../nvn/nvn_remix_grass.metal
+	clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -o $@ t_remix_grass.m -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics
+check_t_remix_grass: RUN_ENV = MTL_DEBUG_LAYER=1
+# DM_HALF_RES_AO: the host's kernels (../msl/nxr_ao.metal) with the host's constants and targets (nvn_remix_ao.h), and the fragment side of the contract (nvn_remix_ao.metal)
+t_remix_halfres_ao: t_remix_halfres_ao.m ../nvn/nvn_remix_ao.h ../nvn/nvn_remix_cam.h ../nvn/nvn_remix_ao.metal ../msl/nxr_ao.metal
+	clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -o $@ t_remix_halfres_ao.m -framework Metal -framework Foundation
+check_t_remix_halfres_ao: RUN_ENV = MTL_DEBUG_LAYER=1
+# DM_HALF_RES_SSGI: the host's kernels (../msl/nxr_gi.metal) with the host's constants and targets (nvn_remix_gi.h), and the fragment side of the contract (nvn_remix_gi.metal)
+t_remix_halfres_ssgi: t_remix_halfres_ssgi.m ../nvn/nvn_remix_gi.h ../nvn/nvn_remix_ao.h ../nvn/nvn_remix_cam.h ../nvn/nvn_remix_gi.metal ../msl/nxr_gi.metal ../msl/nxr_ao.metal
+	clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -o $@ t_remix_halfres_ssgi.m -framework Metal -framework Foundation
+check_t_remix_halfres_ssgi: RUN_ENV = MTL_DEBUG_LAYER=1
+# DM_HALF_RES_AO through the host itself: synthetic frames submitted to nvn_mtl.m with the switch on (nxr_pass_open, nxr_ao_run's Metal 4 dispatches, slot 5); and with DM_CAMERA_BLOCK and DM_HALF_RES_TEMPORAL,
+# frames of a drifting camera with draws (the matrix read from a draw's uniform block, the block in fragment buffer 26, the history targets written in turn)
+t_remix_ao_host: t_remix_ao_host.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_remix_ao_host.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+check_t_remix_ao_host: t_remix_ao_host
+	MTL_DEBUG_LAYER=1 ./t_remix_ao_host
+	MTL_DEBUG_LAYER=1 ./t_remix_ao_host temporal
+	MTL_DEBUG_LAYER=1 ./t_remix_ao_host ssgi
+	MTL_DEBUG_LAYER=1 ./t_remix_ao_host grass
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h

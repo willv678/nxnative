@@ -391,7 +391,7 @@ static uint8_t bias_clamp_mode_for(NvProg *pr, int has_color, int has_depth, int
 }
 static inline uint8_t draw_bias_clamp(NvProg *pr) { return bias_clamp_mode_for(pr, g_pass.has_color, g_pass.hd, 1); }
 static void draw_body(const p_draw *dw, const p_draw_idx *di);
-static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (dw && DM_IS_MESH_TASKS(dw->prim)) mesh_tasks_draw(dw); else draw_(dw, di); cp_end(5, start); }
+static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (dw && DM_IS_MESH_TASKS(dw->prim)) mesh_tasks_draw(dw); else if (__builtin_expect(g_nxr_grass_on, 0)) nxr_grass_draw(dw, di); else draw_(dw, di); cp_end(5, start); }
 // The pass dump's line for every attachment of a draw pass and the alias decision (see g_ad), for matching against a frame map
 static void ad_dump(MTL4RenderPassDescriptor *d, int need, int relaxed) {
     if (!passdump()) return;
@@ -1094,6 +1094,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
     if (pr && __builtin_expect((pr->ad_ltex & 0x1du) != 0 || g_mtk.on || g_geo_mesh.on, 0)) vtx_feedback_split(pr);   // after fb_prepare (substituted depth snapshots keep the pass open) and before order_draw
+    if (__builtin_expect(g_nxr_cam_on, 0)) nxr_cam_draw(pr);   // DM_CAMERA_BLOCK: the frame's camera from this draw's uniform block, if its vertex shader is in the table (nvn_remix.inc)
+    if (__builtin_expect(g_nxr_ao_on, 0) && nxr_ao_draw(pr)) rp_end();   // DM_HALF_RES_AO_FS: the occlusion is computed before the pass this draw reads it in (nvn_remix.inc)
     if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_rp.order || g_rp.vdraws), 0)) order_draw(pr, g_rp.sm_pass || g_geo_mesh.on || g_mtk.on || g_pvm.on);   // a write after an ordering barrier or earlier draws in the pass
     if (R.has_sc && !g_enc && !S.rast_discard && !(R.sc.x <= 0 && R.sc.y <= 0 && (long)R.sc.x + R.sc.w > 0 && (long)R.sc.y + R.sc.h > 0)) {
         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
@@ -1254,6 +1256,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                 { uint32_t sw; memcpy(&sw, S.vp_sw[0], 4);
                   if (sw == 0x100) { v.originY += v.height; v.height = -v.height; }
                   else if (sw) RED_ONCE(108, "viewport swizzle %d,%d,%d,%d not implemented (drawn unswizzled)", S.vp_sw[0][0], S.vp_sw[0][1] ^ 2, S.vp_sw[0][2] ^ 4, S.vp_sw[0][3] ^ 6); }
+                if (__builtin_expect(g_nxr_grass_on, 0)) nxr_grass_viewport(&v);   // a grass shell is the draw again, moved up the screen (nvn_remix.inc)
                 if (__builtin_expect(g_nst_shaker[0] != 0, 0) && S.ds.dt && R.rt.depth && R.rt.n > 0) {   // added steps' `jitter` (nvn_steps_core.inc): the scene's draws, not what is laid over it
                     NSUInteger jw, jh; uint32_t at = nst_shake(nst_frame(), &jw, &jh); if (at && tw == jw && th == jh) { v.originX += nst_places[at - 1][0]; v.originY += nst_places[at - 1][1]; } }
                 if (!(g_ed.ok & ED_VP) || g_ed.vp.originX != v.originX || g_ed.vp.originY != v.originY || g_ed.vp.width != v.width || g_ed.vp.height != v.height || g_ed.vp.znear != v.znear || g_ed.vp.zfar != v.zfar) { enc_r_viewport(en, v); g_ed.vp = v; g_ed.ok |= ED_VP; }
@@ -1300,6 +1303,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                 if (!(g_ed.ok & ED_CULL) || g_ed.cull != cu) { enc_r_cull(en, (MTLCullMode)cu); g_ed.cull = cu; g_ed.ok |= ED_CULL; }
                 if (!(g_ed.ok & ED_WIND) || g_ed.wind != wi) { enc_r_winding(en, (MTLWinding)wi); g_ed.wind = wi; g_ed.ok |= ED_WIND; }
                 if (!(g_ed.ok & ED_FILL) || g_ed.fill != fi) { enc_r_fill(en, (MTLTriangleFillMode)fi); g_ed.fill = fi; g_ed.ok |= ED_FILL; }
+                if (__builtin_expect(g_nxr_grass_on, 0)) nxr_grass_bias(bi);   // a grass shell lies on its ground, not at its root's depth (nvn_remix.inc)
                 if (!(g_ed.ok & ED_BIAS) || g_ed.bias[0] != bi[0] || g_ed.bias[1] != bi[1] || g_ed.bias[2] != bi[2]) { enc_r_depth_bias(en, bi[0], bi[1], bi[2]); memcpy(g_ed.bias, bi, sizeof bi); g_ed.ok |= ED_BIAS; }
                 if (!(g_ed.ok & ED_CLIP) || g_ed.clip != cl) { enc_r_depth_clip(en, cl); g_ed.clip = cl; g_ed.ok |= ED_CLIP; }
                 g_ed.pos_far = pos_far; g_ed.bc = bc; g_ed.q_oll = g_queue_origin_ll;
@@ -1407,6 +1411,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if ((fs->has_alpha || fs->u_alpha) && atest_on()) at_bind(en);
         if (fs->has_bz) bz_bind(en, draw_lmap);
         if ((fs->has_logic || fs->u_logic) && lop_on()) lo_bind(en);
+        if (__builtin_expect(g_nxr_grass_on, 0)) nxr_grass_bind(en, fs, dw, di);   // fragment buffer NXR_BUF_GRASS: this draw's grass constants, or the ones that say none
     }
     int prim = dw ? dw->prim : di->prim;
     MTLPrimitiveType mp;
@@ -2377,6 +2382,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
         sb = (__bridge id<MTLBuffer>)mb;
     }
     g_cut_copy = 1;
+    const uint8_t *nxr_src = sb.contents ? (const uint8_t *)sb.contents + mo : NULL; size_t nxr_row = row, nxr_img = img;   // the source in the game's layout, before rb_swap_gpu (nxr_copied)
     if (is3d && passdump()) { const char *dd = getenv("DM_NVN_CBDUMP"); if (dd) {   // the source bytes of a 3D upload, beside the uniform dumps (F<frame>_c3d_<serial>.bin)
         char p[1024]; snprintf(p, sizeof p, "%s/F%llu_c3d_%llu.bin", dd, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)c->tex->serial);
         FILE *f = fopen(p, "wb"); if (f) { fwrite((const uint8_t *)sb.contents + mo, 1, img * nz, f); fclose(f); } } }
@@ -2444,6 +2450,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
         if (!copy_t2t_draw(t, scaled, 0, 0, 0, layer0 + (unsigned)c->r.zoffset, &one, &big, !fmt_int_or_ds(t.pixelFormat), 0)) RED_ONCE(212, "DM_TARGET_SCALE: a buffer copy into a scaled target of Metal format %lu is not done", (unsigned long)t.pixelFormat); }
     if (paired) bcp_after_to(c->tex, &pair, level, layer0 + (unsigned)c->r.zoffset, &c->r);
     if (level == 0) ua_note_write(c->tex, scaled ? scaled : t, 0, 0);
+    if (__builtin_expect(g_nxr_tex_on, 0) && level == 0) nxr_copied(c->tex, scaled ? scaled : t, level, layer0 + (unsigned)c->r.zoffset, is3d ? 0 : nz, &c->r, nxr_src, nxr_row, nxr_img);   // nvn_remix.inc: a copy of the whole of level 0 gives the texture its hash
     fb_snap_invalidate(c->tex->serial);
 }
 

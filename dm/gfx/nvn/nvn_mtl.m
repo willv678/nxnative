@@ -138,6 +138,18 @@ static uint64_t g_ft_addr[31]; static uint32_t g_ft_valid;   // the fragment tab
 static unsigned g_vbuf_dirty = 0xffffu;   // vertex stream slots whose vertex-table slot may be stale (bind_vbufs / enc_r_vbuf)
 static void geo_mesh_ft_change(void);   // nvn_geometry.inc
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip, g_vbuf_copies, g_vbuf_copy_bytes;   // copies: vertex streams at addresses not 4-byte aligned (vbuf_unaligned)
+// nvn_remix.inc: the opt-in scene depth, texture dump and texture override hooks (DM_EXPOSE_SCENE_DEPTH, DM_TEX_DUMP_DIR, DM_TEX_OVERRIDE_DIR). All three flags are 0 unless one is set
+static int g_nxr_any, g_nxr_tex_on, g_nxr_ovr_on, g_nxr_bind_on, g_nxr_grass_on, g_nxr_ao_on, g_nxr_cam_on, g_nxr_gi_on;   // grass_on: DM_SHELL_GRASS with a grass.tsv (nxr_grass_draw); bind_on: nxr_bind is called (an override folder, or DM_CTL texdump_scene collecting a frame)
+static int nxr_ft_textures(void);
+static void nxr_uploaded(const tex_t *t, id<MTLTexture> mt, uint8_t *count);
+static void nxr_bind(__unsafe_unretained id<MTLTexture> *tp, uint64_t *rid, uint64_t pbr[4], const tex_t *tx, int reg);
+static void nxr_copied(const tex_t *t, __unsafe_unretained id<MTLTexture> mt, unsigned level, unsigned layer, int nz, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img);
+static void nxr_gpu_wrote(__unsafe_unretained id<MTLTexture> mt);
+static inline void nxr_pbr_apply(const uint64_t pbr[2]);
+static void nxr_pass_open(MTL4RenderPassDescriptor *pd);
+static void nxr_pass_end(void);
+static int nxr_ao_draw(NvProg *pr); static void nxr_cam_draw(NvProg *pr);
+static void nxr_grass_draw(const p_draw *dw, const p_draw_idx *di); static void nxr_grass_viewport(MTLViewport *v); static void nxr_grass_bias(float bi[3]); static void nxr_grass_bind(id en, NvShader *fs, const p_draw *dw, const p_draw_idx *di);
 static void cb_end(id cb, id<MTLResidencySet> also);   // every Metal 4 command buffer ends here (after nvn_rec.h)
 static id<MTLSharedEvent> g_ev;
 static void (*g_active_fence_between)(void);    // test hook (t_sparse_shadow): runs between mtl_active_fence's two reads; the host never sets it
@@ -818,7 +830,9 @@ static void mtl_init_once(void) {
     g_vt = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_vt) MDIE("failed to create the vertex argument table: %s", ate.localizedDescription.UTF8String);
     atd.supportAttributeStrides = NO;
     g_vt_valid = 0; g_vt_stride_valid = 0; g_ft_valid = 0; g_vbuf_dirty = 0xffffu;
+    atd.maxTextureBindCount = (NSUInteger)nxr_ft_textures();   // 1, as the other tables, unless a hook reserves fragment texture slots (nvn_remix.inc)
     g_ft = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ft) MDIE("failed to create the fragment argument table: %s", ate.localizedDescription.UTF8String);
+    atd.maxTextureBindCount = 1;
     g_ct = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ct) MDIE("failed to create the compute argument table: %s", ate.localizedDescription.UTF8String);
     g_ot = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ot) MDIE("failed to create the object argument table: %s", ate.localizedDescription.UTF8String);
     g_up_ct = [g_dev newArgumentTableWithDescriptor:atd error:&ate]; if (!g_up_ct) MDIE("failed to create the upload compute argument table: %s", ate.localizedDescription.UTF8String);
@@ -4858,7 +4872,7 @@ static inline void rp_state_reset(void) {
     g_ad_pd = nil;
     memset(&g_rp, 0, sizeof g_rp);
 }
-static void rp_end_at(const char *fn, int line) { if (__builtin_expect(g_side_enc != nil, 0)) side_end(); if (g_enc) { AP_B; geo_mesh_flush_pass(); PD("E %llu pass ends in %s:%d", g_stat_pass, fn, line);
+static void rp_end_at(const char *fn, int line) { if (__builtin_expect(g_side_enc != nil, 0)) side_end(); if (g_enc) { AP_B; geo_mesh_flush_pass(); if (__builtin_expect(g_nxr_any, 0)) nxr_pass_end(); PD("E %llu pass ends in %s:%d", g_stat_pass, fn, line);
     if (enc_label_on()) { static uint64_t lf = ~0ull, base; uint64_t f = atomic_load(&g_cur_frame); if (f != lf) { lf = f; base = g_stat_pass - 1; }   // Intra-frame serial: the same pass has the same name every frame, so the table can aggregate by name
         [(id)g_enc setLabel:[NSString stringWithFormat:@"p%02llu %dx%d %s d%d", (unsigned long long)(g_stat_pass - base), g_el_w, g_el_h, g_el_key[0] ? g_el_key : "-", g_el_draws]]; }
     sd_finish(); if (g_rp.mode == 1 && !g_rp.clear_relaxed) m4_end(g_enc); else enc_r_end_pass(g_enc); g_gp_bw_l0 = g_bw_load; g_gp_bw_s0 = g_bw_store;   // the profile's per-pass ledger counts from the previous pass end, profiled or not
@@ -4880,7 +4894,10 @@ static void rp_end_at(const char *fn, int line) { if (__builtin_expect(g_side_en
 // through an RGBA16UI view: one pixel = one 8-byte block, i.e. BC4 encoded on the GPU). Metal can neither attach a compressed format as a colour attachment nor create compressed <-> uncompressed views
 // (the pipeline descriptor validation aborts the process). A BC texture with an uncompressed view whose pixel size equals the block size is drawn through a shadow (bcrt_attach); any other compressed target
 // is left out (a pass with no attachment at all skips its draws), with a red line
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"   // the PVRTC names are deprecated; the range test still has to start at the first of them
 static int mtl_fmt_block(MTLPixelFormat f) { return (f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB) || (f >= MTLPixelFormatPVRTC_RGB_2BPP && f < MTLPixelFormatGBGR422); }
+#pragma clang diagnostic pop
 static int nvn_fmt_bc(uint32_t f) { return f >= 0x41 && f <= 0x50; }   // NVN BC1–7 / BC6H formats (0x41 RGB_DXT1 … 0x50 BC6H unsigned)
 static int bc_block_bytes(MTLPixelFormat f) {   // bytes per 4x4 block of a BC format, 0 for other formats
     if (f < MTLPixelFormatBC1_RGBA || f > MTLPixelFormatBC7_RGBAUnorm_sRGB) return 0;
@@ -5643,6 +5660,7 @@ static void *rp_begin_ex_(int clear_only) {
       void td_note(id pd, NSUInteger nc); td_note(pd, nc);
       void ts_note(id pd, NSUInteger nc); ts_note(pd, nc);
       if (__builtin_expect(g_ks_left != 0, 0)) ks_note(pd, nc); }
+    if (__builtin_expect(g_nxr_any, 0)) nxr_pass_open(pd);   // the opt-in hooks' fragment texture slots and texture dumps (nvn_remix.inc)
     enc_close_blit();   // the copy encoder the shadows' blocks were moved in with (bcrt_attach)
     g_ua_rp_draws = g_stat_draw; g_ua_rp_bar = g_fb_bar;
     g_stat_pass++;   // gp_begin records this pass; match the attachment and draw dump labels
@@ -6898,11 +6916,11 @@ void mtl_exec(const uint8_t *p) {
                 g_exec_next = NULL;
                 break;
             case OP_DRAW: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
-                p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); cp_stamp cs = cp_begin(); if (__builtin_expect(DM_IS_MESH_TASKS(dw->prim), 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
+                p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); cp_stamp cs = cp_begin(); if (__builtin_expect(DM_IS_MESH_TASKS(dw->prim), 0)) mesh_tasks_draw(dw); else if (__builtin_expect(g_nxr_grass_on, 0)) nxr_grass_draw(dw, NULL); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
             case OP_DRAW_IDX: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
                 p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; cp_stamp cs = cp_begin();
                 const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
-                if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
+                if (__builtin_expect(g_nxr_grass_on, 0)) nxr_grass_draw(NULL, di); else if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
                 g_rp.draw_copy_ib = g_enc ? di->ibuf : 0;
                 cp_end(5, cs); g_exec_next = NULL; break; }
             // Do not mark dirty if the state did not change (the game often re-sends the same program / state block / vertex format before each draw; the dirty flag only decides whether to re-fetch the pipeline / depth-stencil object, and equal values mean the same object)
@@ -7619,10 +7637,9 @@ static int up_mfx_encode(NvShader *cs) {
     int ti = -1, oi = -1;
     if (!up_mfx_1tex_1img(cs, &ti, &oi)) return 0;
     int tin = bound_tex_id(bound_tex(5, cs->rf.b[ti].reg)), tout = cs->rf.b[oi].reg < 32 ? bound_tex_id(bound_img(5, cs->rf.b[oi].reg)) : -1;
-    tex_t dout = {0}; id<MTLTexture> in, out;
+    id<MTLTexture> in, out;
     os_unfair_lock_lock(&g_rmu);
     int ok = tin >= 0 && tin < g_ntreg && g_treg[tin].ok && tout >= 0 && tout < g_ntreg && g_treg[tout].ok;
-    if (ok) dout = g_treg[tout].t;
     in = ok ? tex_by_id(tin) : nil;
     // The sampled view can be read-only (channel swizzle) even when the image backing is writable.
     // Use the shader's image binding so its level and slice survive without replacing the backing with a sampled view.
@@ -8005,6 +8022,7 @@ void mem_census(const char *why) { @autoreleasepool {
 } }
 #include "nvn_capture.inc"   // DM_NVN_CAPTURE (one frame for dm/gfx/tests/nvn_replay)
 #include "nvn_ndve.inc"      // DM_NDVE_ENGINE (nn::ndve's movie network)
+#include "nvn_remix.inc"     // DM_EXPOSE_SCENE_DEPTH, DM_TEX_DUMP_DIR, DM_TEX_OVERRIDE_DIR (opt-in hooks)
 
 // ---------- Layer 2 nvn_tex_mtl.m downward hook adapters ----------
 static uint64_t mtl_tex_sub_serial(void) { return g_sub_serial; }

@@ -685,6 +685,7 @@ static void ua_before_write_only(const tex_t *t, id<MTLTexture> mt) {
 }
 static void ua_note_write_ex(const tex_t *t, id<MTLTexture> mt0, int is_clear, int zero_clear, uint64_t bar) {
     if (bar != ~0ull) tex_wf_note_tex(mt0);
+    if (__builtin_expect(g_nxr_tex_on, 0) && bar != ~0ull && mt0 && on_sub_thread()) nxr_gpu_wrote(mt0);   // nvn_remix.inc: a hash of the texture's earlier level 0 goes
     if (!bcp_on() || !t || !t->mem || !mt0) return;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;
     ua_drain_drops();

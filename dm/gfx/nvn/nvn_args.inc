@@ -5343,7 +5343,7 @@ static inline int ab_mtk_c0_ok(__unsafe_unretained NvShader *sh, int nvn_stage) 
 static inline __attribute__((always_inline)) int encode_args(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
     cbs_note(sh); za_shader((__bridge const void *)sh, sh->key[0] ? sh->key : sh->builtin ? sh->builtin : "?"); AP_B;
     int r;
-    if (__builtin_expect((unsigned)nvn_stage < NVN_RESOURCE_STAGES && nvn_stage != NVN_RT_RESOURCE_STAGE && !sh->rf.ngptr && !passdump() && !g_ks_watch, 1)) {
+    if (__builtin_expect((unsigned)nvn_stage < NVN_RESOURCE_STAGES && nvn_stage != NVN_RT_RESOURCE_STAGE && !sh->rf.ngptr && !passdump() && !g_ks_watch && !g_nxr_bind_on, 1)) {
         if (__builtin_expect(!sh->rf.nb, 0)) { r = 1; goto out; }
         args_sync_dirty();
         if (__builtin_expect(ab_block_live(sh, nvn_stage)
@@ -5392,6 +5392,7 @@ static inline __attribute__((always_inline)) int encode_args(__unsafe_unretained
     }
     r = encode_args_full(en, sh, nvn_stage, metal_vertex, NULL);
 out:
+    if (__builtin_expect(g_nxr_ovr_on, 0) && nvn_stage == 1) nxr_pbr_apply(sh->nxr_pbr);   // nvn_remix.inc: this shader's maps, whichever way its block was made
     AP_E(3);
     return r;
 }
@@ -5516,6 +5517,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     // Fill the validated Metal layout in its submission arena, as on the patch paths. Two c2 texture/sampler pairs alone take 1,204 entries.
     __unsafe_unretained id<MTLBuffer> ab; arena_at block = arena_take_u(arg_len, &ab);
     uint64_t *slots = (uint64_t *)(void *)block.cpu; memset(slots, 0, arg_len);
+    uint64_t nxr_pbr[4] = {0, 0, 0, 0};   // DM_TEX_OVERRIDE_DIR: the maps of this block's fragment textures, its grass entry and the registers of its grass textures (nxr_bind)
     #define USE(r, u) do { (void)(u); if (__builtin_expect(g_res_check_on, 0)) res_check((r), sh->key, reg); } while (0)
     // DM_NVN_PASSDUMP: on the first new encode per pass per stage, records the shader key (K) and the actual source of each binding (B: UBO address / length / first 4 floats, texture ID and serial, or "dummy")
     static uint64_t bl_pass[NVN_RESOURCE_STAGES]; static int bl_all = -1; if (bl_all < 0) bl_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;   // Record on every new encode (otherwise only the first time per pass per stage)
@@ -5685,6 +5687,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                 else if (vtt == MTLTextureTypeTextureBuffer || b->dtt == MTLTextureTypeTextureBuffer) { tex_mis_note(sh, nvn_stage, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "a buffer texture: the slot reads 0 (dummy)"); t = nil; }
                 else tex_mis_note(sh, nvn_stage, b->kind == NVN_RB_TEX ? reg : -1, tid, t, (MTLTextureType)b->dtt, "bound as is"); }
             if (t && b->dpf == NVN_DPF_FLOAT && mtl_pf_dpf((MTLPixelFormat)vpf) != NVN_DPF_FLOAT) { uint64_t r2 = 0; id<MTLTexture> v = tex_float_fit(tid, t, &r2); if (v) { t = v; trid = r2; } }   // see tex_float_fit
+            if (__builtin_expect(g_nxr_bind_on, 0) && t && nvn_stage == 1 && snap < 0 && b->dtt == (uint8_t)MTLTextureType2D && t.textureType == MTLTextureType2D) nxr_bind(&t, &trid, nxr_pbr, tid >= 0 && tid < g_ntreg ? &g_treg[tid].t : NULL, b->kind == NVN_RB_TEX ? reg : -1);   // a texture override, or a binding texdump_scene collects (nvn_remix.inc)
             if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; }
             else if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) t = tbuf_shadow(tid, t, &trid);   // see tbuf_shadow
             slots[aid] = trid;
@@ -6146,6 +6149,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     sh->ab_hu_pgen = pgen;
     g_args_wrote[nvn_stage] = g_args_seq;
     g_stat_args_enc++;
+    if (__builtin_expect(g_nxr_ovr_on, 0) && nvn_stage == 1) { sh->nxr_pbr[0] = nxr_pbr[0]; sh->nxr_pbr[1] = nxr_pbr[1]; sh->nxr_pbr[2] = nxr_pbr[2]; sh->nxr_pbr[3] = nxr_pbr[3]; }
     return 1;
 }
 static id<MTLBuffer> g_quad_ib; static uint64_t g_quad_gpu;

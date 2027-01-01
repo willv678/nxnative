@@ -143,7 +143,7 @@ static inline void *tex_mtl_result(id<MTLTexture> texture, id<MTLTexture> __stro
 // ---------- Packaged textures (NvPkg), edge snapshots, dirtycheck, spares, sharing ----------
 typedef struct vc_set vc_set;
 @class NvWtAlias;
-@interface NvPkg : NSObject <NvOwnComposite> { @public id<MTLTexture> tex, spare, view, twin; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu, hot_pos; const void *span; int fmt, sparse, vbase, part; uint8_t sp_untracked, retired, hot_edge, edge_skips[2]; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end
+@interface NvPkg : NSObject <NvOwnComposite> { @public uint8_t nxr_n; /* uploads hashed so far (nvn_remix.inc nxr_uploaded) */ id<MTLTexture> tex, spare, view, twin; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu, hot_pos; const void *span; int fmt, sparse, vbase, part; uint8_t sp_untracked, retired, hot_edge, edge_skips[2]; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end
 @interface NvPkgRef : NSObject { @public __weak NvPkg *pkg; } @end
 
 extern nvn_hmap g_pkg_share;

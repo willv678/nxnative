@@ -129,6 +129,9 @@ typedef struct {
 
 @interface NvShader : NSObject { @public
     uint64_t nst_gen, nst_role;   // added steps (nvn_steps_core.inc): what the watches make of this shader, and for which list of steps
+    uint8_t nxr_cam_seen; const void *nxr_cam[6];   // DM_CAMERA_BLOCK: the table's row of this shader for each kind (nvn_remix_cam.h NXR_CAM_KINDS), looked up once (a bit a kind)
+    uint8_t nxr_ao;   // DM_HALF_RES_AO_FS: 0 not looked up yet, 1 this fragment shader is not named, 2 it is (nvn_remix.inc nxr_ao_draw)
+    uint64_t nxr_pbr[4];   // DM_TEX_OVERRIDE_DIR: the normal and roughness maps of the textures in its argument block (nvn_remix.inc nxr_bind), 0 for none; [2]: DM_SHELL_GRASS, the grass.tsv entry of one of them (an NxrGrass, kept for the run); [3]: a bit for the texture register of each that has an entry
     id<MTLFunction> fn, tf_fn, discard_fn, geo_fn, early_fn;
     NSString *u_name; id<MTLLibrary> ulib; NSMutableDictionary *ufn;   // u_name: the typed-output entry point (dmsh_entry.py fs_uint), nil when the shader has none; in the side library <key>_bx when u_side, else in its own (ulib: that library, loaded on first need when u_side; ulib_state as afn_state); ufn: it specialized per pipeline's target classes, alpha test, logic operation, dual-source blending and depth-output stripping (typed_fn); u_alpha / u_logic / u_dual / u_depth: it holds those four (the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
     id<MTLLibrary> xlib;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn

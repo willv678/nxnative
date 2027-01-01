@@ -107,7 +107,8 @@ static void check_probes(void) {
 }
 
 static int sbt_run(void) { @autoreleasepool {
-    crash_install();mtl_init();CHECK(g_dev.supportsRaytracing,"device supports actual ray queries");if(!g_dev.supportsRaytracing)return 1;
+    crash_install();mtl_init();if(accel_no_hw())return 0;   // t_nvn_accel.m: Metal 4 ray tracing needs hardware this device may not have
+    CHECK(g_dev.supportsRaytracing,"device supports actual ray queries");if(!g_dev.supportsRaytracing)return 1;
     calculate=as_proc("nvnDeviceCalculateAccelerationStructureMemoryRequirements");build_as=as_proc("nvnCommandBufferBuildAccelerationStructures");
     copy_as=as_proc("nvnCommandBufferCopyAccelerationStructure");compact_as=as_proc("nvnCommandBufferCompactAccelerationStructure");
     if(posix_memalign((void **)&memory,getpagesize(),memory_size))return 2;memset(memory,0,memory_size);

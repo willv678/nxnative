@@ -2853,7 +2853,8 @@ void dm_gfx_suspend(int on) {
     if (timed_out) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), (void *)timed_out, gfx_suspend_timeout);
 }
 void dm_gfx_quit(int wait_ms) { mtl_arch_save(wait_ms, 1); }
-void dm_gfx_quit_begin(void) { mtl_warm_stop(); mtl_arch_save(0, 0); }   // the end's first step: no more prewarm compiles, and what the archive holds starts writing beside the drain (which can wait on a draw that compiles)
+void (*dm_gfx_quit_hook)(void);   // nvn_remix.inc sets it with DM_TEX_OVERRIDE_DIR: the override coverage over the run (a pointer: unit tests link this file without nvn_mtl.m, others compile both as one unit)
+void dm_gfx_quit_begin(void) { mtl_warm_stop(); mtl_arch_save(0, 0); if (dm_gfx_quit_hook) dm_gfx_quit_hook(); }   // the end's first step: no more prewarm compiles, and what the archive holds starts writing beside the drain (which can wait on a draw that compiles)
 _Static_assert(DM_QUIT_ARCH_MS == MTL_QUIT_ARCH_MS, "a graceful exit gives the pipeline archive the time a quit does");
 // One submission at a time: the Metal replay keeps one command buffer and one upload batch for the submission in progress (nvn_mtl.m g_cb). Fire Emblem: Three Houses initializes two queues and
 // submits on both from two threads; the second submission arrived while the first was replaying and the host stopped with "submit re-entered" at the ninth frame. NVN orders work on different queues only
@@ -4212,7 +4213,6 @@ static int fstep_kmax(int c, const char **why) {
 // Stuck at a longer hold because macOS lowered the GPU clock: each frame's GPU work takes FSTEP_GPU_SLOW times what it took at the shortest hold, for a second. The failed probes'
 // ratio (nvn_fgpu.ratio_at) says such a scene does not fit, which is right only while the clock is down, so this goes by the reference. The clock is raised by work the game does not
 // have (nvn_gpu_awake.inc). A scene that is only heavier looks the same: each try waits twice as long as the one before, up to 8 minutes, until 10 s at the shortest hold
-__attribute__((weak)) void mtl_gpu_awake_stuck(void) {}
 static void fstep_stuck(int kmin) {
     static int slow, good; static uint64_t next, wait = 15000000000ull;
     if (g_fs.k <= kmin) { slow = 0; if (++good >= 600) { wait = 15000000000ull; next = 0; } return; }
