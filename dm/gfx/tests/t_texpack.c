@@ -31,6 +31,7 @@ int main(void) {
     n = build(b, 0, 0); T(!nvn_texpack_check(b, n, &p) && !nvn_texpack_find(&p, 5), "an empty pack");
     T(nvn_texpack_open("/nonexistent/pack", &p) != NULL && !p.n, "a missing file");
     T(nvn_texpack_view_format(204, 134) == 204 && nvn_texpack_view_format(204, 135) == 186 && nvn_texpack_view_format(186, 130) == 204 && nvn_texpack_view_format(190, 131) == 190, "a BC view of an ASTC picture");
+    T(nvn_texpack_view_format(190, 186) == 190 && nvn_texpack_view_format(190, 204) == 208 && nvn_texpack_view_format(208, 186) == 190, "a 4x4 view of a 6x6 picture");
     T(nvn_texpack_view_format(134, 135) == 135 && nvn_texpack_view_format(204, 186) == 186 && nvn_texpack_view_format(70, 71) == 71, "other views as asked for");
     printf("t_texpack: %d passed, %d failed\n", ok, bad); return bad != 0;
 }
