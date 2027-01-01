@@ -35820,6 +35820,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if (vp_oll != g_ed.vp_oll) ed_need |= ED_VP;
         if (g_queue_origin_ll != g_ed.q_oll) ed_need |= ED_WIND;
         if (__builtin_expect(g_wl.on || S.dbnd.on || pc_tp() != g_pc_rep_tp, 0)) ed_need = ED_ALL_DYN;
+        if (__builtin_expect(g_nst_shaker[0] != 0, 0)) ed_need |= ED_VP;   // the viewport then follows the depth test too
         if (ed_need) {
             // Each face has its own reference value (SetStencilRef takes a face), as it has its own compare function, operations and masks in dss_get
             // (docs/reference/rendering.md, "Front and back stencil reference values")
@@ -35836,6 +35837,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                 { uint32_t sw; memcpy(&sw, S.vp_sw[0], 4);
                   if (sw == 0x100) { v.originY += v.height; v.height = -v.height; }
                   else if (sw) RED_ONCE(108, "viewport swizzle %d,%d,%d,%d not implemented (drawn unswizzled)", S.vp_sw[0][0], S.vp_sw[0][1] ^ 2, S.vp_sw[0][2] ^ 4, S.vp_sw[0][3] ^ 6); }
+                if (__builtin_expect(g_nst_shaker[0] != 0, 0) && S.ds.dt && R.rt.depth && R.rt.n > 0) {   // added steps' `jitter` (nvn_steps_core.inc): the scene's draws, not what is laid over it
+                    NSUInteger jw, jh; uint32_t at = nst_shake(nst_frame(), &jw, &jh); if (at && tw == jw && th == jh) { v.originX += nst_places[at - 1][0]; v.originY += nst_places[at - 1][1]; } }
                 if (!(g_ed.ok & ED_VP) || g_ed.vp.originX != v.originX || g_ed.vp.originY != v.originY || g_ed.vp.width != v.width || g_ed.vp.height != v.height || g_ed.vp.znear != v.znear || g_ed.vp.zfar != v.zfar) { enc_r_viewport(en, v); g_ed.vp = v; g_ed.ok |= ED_VP; }
                 g_ed.vp_oll = vp_oll;
             }

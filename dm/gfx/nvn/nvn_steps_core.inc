@@ -29,6 +29,10 @@
 //
 //   view  <width>                                     only draws to a colour target at least this wide count, for every line: a game that lights a small second view with the same shaders
 //
+//   jitter <step>                                     the game's view is moved by a part of a pixel, another one each frame (8 in turn, nst_shake), for a step that puts several frames together
+//   Only draws with a depth test onto a colour target of that step's size are moved, by the viewport alone, and only when the step ran in the frame before: a menu or a scene without it
+//   stands still. nst_params.shake tells the steps which of the 8 this frame has, 1 to 8, and 0 for none. NVN only.
+//
 // `target` needs no watch: it is the first colour target the game's draw at the step's place is about to draw to, as an input of a step or in `onto`.
 // A name can have several watch lines (the variants of one pass): the latest one seen in the frame counts. A step runs once a frame, right before the first draw of its `before` shader,
 // in the file's order. `size 2` is half the first texture input's width and height, rounded up. An input is a watch, an earlier step's name, or prev:<step>, its result of the frame before.
@@ -48,7 +52,7 @@
 #include <sys/stat.h>
 #include <QuartzCore/QuartzCore.h>   // CACurrentMediaTime
 enum { NST_WATCH = 48, NST_STEP = 48, NST_IN = 12, NST_CB = 1024, NST_KEYS = 8192, NST_IDLE = 4 };
-typedef struct { float out_size[4], in_size[4]; uint32_t frame, prev_ok; float time; uint32_t pad; } nst_params;   // sizes: w, h, 1 / w, 1 / h (the first texture input's in in_size); time: seconds, from 1 to 3601 and round again, one value for a whole frame
+typedef struct { float out_size[4], in_size[4]; uint32_t frame, prev_ok; float time; uint32_t shake; } nst_params;   // sizes: w, h, 1 / w, 1 / h (the first texture input's in in_size); time: seconds, from 1 to 3601 and round again, one value for a whole frame
 // What moves in an added pass goes by the clock: a game's frames come at 30, 60 or 120 a second. Every step of a frame gets the same time
 static float nst_clock(uint64_t f) { static uint64_t of = ~0ull; static float t; if (f != of) { of = f; t = (float)(1.0 + fmod(CACurrentMediaTime(), 3600.0)); } return t; }
 typedef struct { char name[24], (*key)[17]; int nkey, cb, ds, vs, reg; uint32_t off, len; uint64_t frame, seq; __strong id<MTLTexture> tex; nst_more t; uint8_t bytes[NST_CB]; } nst_watch;
@@ -58,6 +62,7 @@ typedef struct { char name[24], (*key)[17], onto[24], file[512], func[64]; int n
                  __strong id<MTLComputePipelineState> cps; __strong id<MTLFunction> ff; __strong NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *rps;
                  __strong NST_TABLE at; __strong id<MTLTexture> out[2]; int cur; uint64_t frame, before, tried, due, rest; int bad, told, rested; } nst_step;   // out[cur]: the result of `frame`, the other one that of `before`
 static int g_nst_on = -1; static char g_nst_path[1024]; static uint64_t g_nst_gen = 1, g_nst_seq; static long g_nst_mtime; static int g_nst_live;
+static char g_nst_shaker[24];   // the step named by `jitter`
 static nst_watch *g_nst_w; static nst_step *g_nst_s; static int g_nst_nw, g_nst_ns, g_nst_view; static id<MTLFunction> g_nst_vf; static id<MTLTexture> g_nst_zero;
 
 typedef struct { __strong id<MTLTexture> tx[NST_IN]; const nst_watch *cb[NST_IN]; int nt, nb; nst_params q; } nst_job;   // what a step gets: its textures and number blocks in order, and the numbers about sizes and time
@@ -138,6 +143,9 @@ static const char *nst_line(char *line, const char *dir) {
         g_nst_nw++; return NULL;
     }
     if (!strcmp(a[0], "view")) { if (n != 2 || (g_nst_view = atoi(a[1])) < 1) return "expected view <width>"; return NULL; }
+#ifdef NST_JITTER
+    if (!strcmp(a[0], "jitter")) { if (n != 2) return "expected jitter <step>"; strlcpy(g_nst_shaker, a[1], sizeof g_nst_shaker); return NULL; }
+#endif
 #ifdef NST_CROP
     if (!strcmp(a[0], "crop")) { if (n != 2) return "expected crop draw|<watch>"; strlcpy(NST_CROP, a[1], sizeof NST_CROP); return NULL; }
 #endif
@@ -172,7 +180,7 @@ static void nst_free(void) {
     for (int i = 0; i < NST_STEP; i++) { nst_step *s = &g_nst_s[i]; s->cps = nil; s->ff = nil; s->rps = nil; s->at = nil; s->out[0] = s->out[1] = nil; }
     for (int i = 0; i < NST_WATCH; i++) { g_nst_w[i].tex = nil; nst_forget(&g_nst_w[i]); free(g_nst_w[i].key); }   // also of the line that was wrong
     for (int i = 0; i < NST_STEP; i++) free(g_nst_s[i].key);
-    memset((void *)g_nst_w, 0, sizeof(nst_watch) * NST_WATCH); memset((void *)g_nst_s, 0, sizeof(nst_step) * NST_STEP); g_nst_nw = g_nst_ns = g_nst_view = 0;
+    memset((void *)g_nst_w, 0, sizeof(nst_watch) * NST_WATCH); memset((void *)g_nst_s, 0, sizeof(nst_step) * NST_STEP); g_nst_nw = g_nst_ns = g_nst_view = 0; g_nst_shaker[0] = 0;
 #ifdef NST_CROP
     NST_CROP[0] = 0;
 #endif
@@ -184,6 +192,7 @@ static int nst_load(void) {
     char *line = NULL; size_t room = 0; int no = 0; const char *err = NULL; while (!err && getline(&line, &room, f) > 0) { no++; err = nst_line(line, dir); }
     free(line); fclose(f);
     for (int i = 0; !err && i < g_nst_ns; i++) for (int k = 0; k < g_nst_s[i].nin; k++) if (g_nst_s[i].in[k].kind == 2 && nst_step_named(g_nst_s[i].in[k].name, g_nst_ns) < 0) err = "prev: names no step";
+    if (!err && g_nst_shaker[0] && nst_step_named(g_nst_shaker, g_nst_ns) < 0) err = "jitter names no step";
 #ifdef NST_CROP
     for (int i = 0; !err && i <= g_nst_nw; i++) { const char *c = i < g_nst_nw ? g_nst_w[i].t.crop : NST_CROP; int at = nst_watch_named(c); if (*c && strcmp(c, "draw") && (at < 0 || g_nst_w[at].cb)) err = "crop names neither draw nor a watch of a texture or depth"; }
 #endif
@@ -231,6 +240,14 @@ static int nst_rests(nst_step *s, uint64_t f) {
     if (!r) return 0;
     if (!s->rested++) NST_LOG("added step %s rests from frame %llu: nothing to add", s->name, (unsigned long long)f);
     NST_NOTE("added step %s rests", s->name); s->rest = s->tried = f; return 1;
+}
+// Which of the 8 places inside a pixel this frame is drawn from (1 to 8), 0: where the game drew it. One answer for a whole frame. w, h: the size of the targets it is for; x, y: in their pixels,
+// each under half a pixel, so a draw over the whole target still covers every pixel's centre
+static const float nst_places[8][2] = {{0, -1.f / 6}, {-.25f, 1.f / 6}, {.25f, -7.f / 18}, {-.375f, -1.f / 18}, {.125f, 5.f / 18}, {-.125f, -5.f / 18}, {.375f, 1.f / 18}, {-.4375f, 7.f / 18}};   // Halton 2, 3
+static uint32_t nst_shake(uint64_t f, NSUInteger *w, NSUInteger *h) {
+    static uint64_t of = ~0ull, gen; static uint32_t is; static NSUInteger sw, sh; if (!g_nst_shaker[0]) return 0;
+    if (of != f || gen != g_nst_gen) { of = f; gen = g_nst_gen; is = 0; int i = nst_step_named(g_nst_shaker, g_nst_ns); const nst_step *s = i < 0 ? NULL : &g_nst_s[i]; id<MTLTexture> t = s && s->frame + 1 == f ? s->out[s->cur] : nil; if (t) { is = 1 + (uint32_t)(f & 7); sw = t.width; sh = t.height; } }
+    if (w) { *w = sw; *h = sh; } return is;
 }
 static id<MTLTexture> nst_new(MTLPixelFormat pf, NSUInteger w, NSUInteger h) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate;
@@ -290,7 +307,7 @@ static void nst_run(nst_step *s, uint64_t f, const nst_watch *at) {   // at: the
         d = s->out[k]; size = MTLSizeMake(w, h, 1);
     }
     id<MTLRenderPipelineState> rps = nil; if (s->draw && !(rps = nst_rps(s, d.pixelFormat, d.sampleCount))) return;
-    j.q = (nst_params){.out_size = {size.width, size.height, 1.f / size.width, 1.f / size.height}, .in_size = {j.tx[0].width, j.tx[0].height, 1.f / j.tx[0].width, 1.f / j.tx[0].height}, .frame = (uint32_t)f, .prev_ok = prev_ok, .time = nst_clock(f)};
+    j.q = (nst_params){.out_size = {size.width, size.height, 1.f / size.width, 1.f / size.height}, .in_size = {j.tx[0].width, j.tx[0].height, 1.f / j.tx[0].width, 1.f / j.tx[0].height}, .frame = (uint32_t)f, .prev_ok = prev_ok, .time = nst_clock(f), .shake = nst_shake(f, NULL, NULL)};
     if (!nst_encode(s, &j, d, onto, rps)) return;
     if (!s->draw) s->cur = !s->cur;
     s->before = s->frame; s->frame = f; NST_NOTE("added step %s (%lux%lu)", s->name, (unsigned long)size.width, (unsigned long)size.height);

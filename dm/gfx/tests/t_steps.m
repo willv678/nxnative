@@ -126,6 +126,14 @@ int main(void) { @autoreleasepool {
     // Reading the file again while frames are on their way (DM_NVN_STEPS_LIVE)
     write_file(list, good); for (uint64_t f = 12; f < 72; f++) { CHECK(nst_load(), "reload %llu", (unsigned long long)f); frame(f, 1); } CHECK(near_to(value(&scene), 126), "after 60 reloads: %d", value(&scene));
 
+    // `jitter`: another place inside the pixel each frame, only once the step has run in the frame before, and only with a depth test
+    { char j[1300]; snprintf(j, sizeof j, "%sjitter count\n", good); write_file(list, j); CHECK(nst_load(), "a file with jitter loads"); NSUInteger w = 0, h = 0;
+      frame(90, 1); CHECK(!nst_shake(90, NULL, NULL), "the first frame stands still"); frame(91, 1); CHECK(nst_shake(91, &w, &h) == 1 + (91 & 7) && w == 2 && h == 2, "the next one is moved, for targets of the step's size: %lux%lu", (unsigned long)w, (unsigned long)h);
+      CHECK(near_to(value(&scene), 151), "a draw without a depth test stays in place: %d", value(&scene)); CHECK(!nst_shake(93, NULL, NULL), "after a frame left out it stands still");
+      float x = 0, y = 0; for (int i = 0; i < 8; i++) { x += nst_places[i][0]; y += nst_places[i][1]; CHECK(fabsf(nst_places[i][0]) < .5f && fabsf(nst_places[i][1]) < .5f, "place %d is inside the pixel", i); }
+      CHECK(fabsf(x / 8) < .07f && fabsf(y / 8) < .07f, "the picture as a whole does not move: %f %f", x / 8, y / 8);
+      write_file(list, "jitter nothing\n"); CHECK(!nst_load(), "jitter must name a step"); write_file(list, good); CHECK(nst_load(), "a file without it loads"); CHECK(!g_nst_shaker[0], "and turns it off"); }
+
     // `idle`: a step with nothing to add is not encoded, and the game's pass is not broken up. 100 x 50 / 255 is 20 where the step draws
     NvProg *none = [NvProg new]; none->sh[0] = vs; none->sh[1] = make_shader(lib, @"fs_none", "4444444444444444_b", 1); serial_put(pg_none.serial, none);
     size_t page = (size_t)getpagesize(); if (posix_memalign((void **)&g_block, page, page)) return 1; memset(g_block, 0, page); mtl_pool_add(g_block, page);

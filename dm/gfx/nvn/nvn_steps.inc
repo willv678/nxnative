@@ -23,6 +23,7 @@ static void nst_made(id<MTLTexture> t) { res_add(t); }
 static const char *nst_key_of(nst_drawn fs) { return fs->key; }
 static int nst_reads(nst_drawn fs, const void *watch);
 static int nst_width(void) { id<MTLTexture> m = R.rt.n > 0 && R.rt.color[0] ? tex_mtl_replay(R.rt.color[0]) : nil; return m ? (int)m.width : 0; }
+#define NST_JITTER
 #include "nvn_steps_core.inc"
 _Static_assert(NST_BIND == NST_IN + 1, "a step's argument table holds its inputs and one more");
 
