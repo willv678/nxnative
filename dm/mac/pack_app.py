@@ -173,12 +173,12 @@ def info_plist(a, minos, icon):
 
 
 def source_commit():   # DMCommit: the checkout that packed the app (scripts/bug_report.py reads it), short hash, +dirty with uncommitted changes to tracked files; falls back to .nxnative-commit in bundled GUI payloads
-    repo = HERE.parent.parent
+    repo = HERE.parent.parent; stamp = repo / '.nxnative-commit'
+    if stamp.is_file() and not (repo / '.git').exists(): return stamp.read_text(encoding='utf-8').strip() or None   # no checkout: git is not asked (without Xcode it offers to install it)
     try:
         head = subprocess.run(['git', '-C', repo, 'rev-parse', '--short=12', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
         dirty = subprocess.run(['git', '-C', repo, 'status', '--porcelain', '--untracked-files=no'], capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
-        stamp = repo / '.nxnative-commit'
         return stamp.read_text(encoding='utf-8').strip() or None if stamp.is_file() else None
     return head + ('+dirty' if dirty else '') if head else None
 

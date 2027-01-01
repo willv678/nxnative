@@ -22,9 +22,15 @@ def cache_dir():   # the per-user folder, or None when it is not this user's alo
     return d if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022 else None
 
 
+def prebuilt(lib):
+    try: return ctypes.CDLL(str(lib)) if lib.is_file() else None
+    except OSError as e: print(f'{lib.name}: not loaded, the Python code runs: {e}', file=sys.stderr); return None
+
+
 def load(src, cache=None):
     """src (a C file) as a ctypes.CDLL, built into cache (default cache_dir()) if it is not there yet; None when it cannot be built or loaded"""
     src, cmd = Path(src), command()
+    if ready := os.environ.get('DM_PREBUILT'): return prebuilt(Path(ready) / f'{src.stem}.dylib')   # a Mac without Xcode: made ahead (scripts/prebuild_mac.sh)
     if cmd is None: return None
     try:
         d = Path(cache) if cache else cache_dir()

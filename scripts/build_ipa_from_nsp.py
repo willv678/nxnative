@@ -1671,7 +1671,7 @@ def check_prereqs(env, xlate, mac=False):   # mac: a Mac-only build (PLATFORM 'm
     check_capstone()
     tools = {'xcodebuild': 'Xcode', 'xcodegen': 'brew install xcodegen', 'zstd': 'brew install zstd', 'make': 'Xcode', 'glslangValidator': 'brew install glslang'}   # glslang: an OpenGL game's shaders, checked before its capture
     if mac: del tools['xcodegen']
-    if mac and env.get('DM_PREBUILT'): del tools['xcodebuild'], tools['make']   # the host and the launcher are built ahead; `xcrun metal` comes from the same folder's stand-in (PATH)
+    if mac and env.get('DM_PREBUILT'): del tools['xcodebuild'], tools['make'], tools['zstd']   # the host and the launcher are built ahead; `xcrun metal` comes from the same folder's stand-in (PATH)
     gone = [f'{t} ({how})' for t, how in tools.items() if not shutil.which(t, path=env['PATH'])]
     if gone: raise BuildError('tools not found: ' + ', '.join(gone))
     sdk_out = None if mac else check_ios_sdk(env)   # before the Metal check, whose message would blame the Metal toolchain

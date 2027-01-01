@@ -1,6 +1,7 @@
 #!/bin/sh
 # The programs a Mac app build compiles for itself, built ahead into one folder, so that a player's Mac needs no Xcode: the NSP script takes them from there when DM_PREBUILT names it.
 #   dmhost       the universal Mac host (every game; its profile is a file beside it)      launcher     the app's own start program and settings window
+#   *.dylib      the tools' C helpers (native_c.py)
 #   mtl_arch     prints this Mac's GPU architecture                                         arm32_xlate  the translator for 32-bit games' code
 # They belong to the checkout they were built from: ship the folder with that checkout and no other. The shader compiler is not among them (it comes with macOS; see the front end that sets DM_PREBUILT).
 # Usage: prebuild_mac.sh <folder>
@@ -12,6 +13,7 @@ make -s -j"$(sysctl -n hw.ncpu)" -C "$REPO/dm/host" gen/dmhost
 cp "$REPO/dm/host/gen/dmhost" "$OUT/dmhost"
 MIN=$(sed -n 's/^MACOS_MIN := *//p' "$REPO/dm/mac/min_os.mk")
 xcrun clang -O2 -Wall -Wextra -Wno-unused-function "-mmacosx-version-min=$MIN" "-I$REPO/dm/host" "$REPO/dm/tools/arm32_xlate.c" -o "$OUT/arm32_xlate"
+for c in yaz0 nvn_arch_trim; do src=$(find "$REPO/dm/gfx" -name "$c.c" | head -1); xcrun clang -arch arm64 -O2 -shared "-mmacosx-version-min=$MIN" -o "$OUT/$c.dylib" "$src"; done   # dm/tools/native_c.py
 cd "$REPO" && PYTHONPATH="$REPO/dm/mac:$REPO/dm/tools:$REPO/scripts" "${PYTHON:-python3}" - "$OUT" "$MIN" <<'PY'
 import subprocess, sys, tempfile
 from pathlib import Path
