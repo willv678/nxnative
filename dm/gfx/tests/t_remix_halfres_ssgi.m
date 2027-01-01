@@ -20,7 +20,7 @@ static int g_checks, g_fail;
 #define CHECK(c, ...) do { g_checks++; if (!(c)) { g_fail++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static id<MTLDevice> dev; static id<MTLCommandQueue> q;
-static id<MTLComputePipelineState> g_key, g_ps[NXR_GI_PASSES]; static id<MTLRenderPipelineState> g_read;
+static id<MTLComputePipelineState> g_key, g_sm, g_ps[NXR_GI_PASSES]; static id<MTLRenderPipelineState> g_read;
 
 static id<MTLTexture> tex(MTLPixelFormat pf, uint32_t w, uint32_t h, MTLTextureUsage usage, MTLStorageMode sm) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
@@ -365,6 +365,51 @@ static void t_temporal(void) {
     (void)cn0; (void)sg0; (void)nd0; (void)eo0; (void)er0; (void)cn1; (void)sg1; (void)nd1; (void)eo1; (void)er2; (void)eo2; (void)cn2; (void)sg2; (void)nd2; (void)er3; (void)eo3; (void)sg3; (void)nd3;
 }
 
+// The smoothing's two dispatches over a result, as the host encodes them. s: its targets, made here. The GPU time in ms
+static double smooth(const nxr_gi_cfg *c, id<MTLTexture> key, id<MTLTexture> res, __strong id<MTLTexture> s[NXR_GI_SMOOTH]) {
+    uint32_t w = (uint32_t)res.width, h = (uint32_t)res.height; if (!s[0] && nxr_gi_smooth_targets(dev, w, h, s)) { printf("FAIL: no smoothing targets\n"); g_fail++; return 0; }
+    uint64_t rid[NXR_GI_SMOOTH] = {s[0].gpuResourceID._impl, s[1].gpuResourceID._impl}; id<MTLCommandBuffer> cb = [q commandBuffer];
+    for (int rep = 0; rep < g_reps; rep++) for (int i = 0; i < NXR_GI_SMOOTH; i++) {
+        nxr_gi_sargs a = nxr_gi_smooth_plan(c, i, w, h, key.gpuResourceID._impl, res.gpuResourceID._impl, rid);
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder]; [e useResource:key usage:MTLResourceUsageRead]; [e useResource:i ? s[0] : res usage:MTLResourceUsageRead]; [e useResource:s[i] usage:MTLResourceUsageWrite];
+        [e setComputePipelineState:g_sm]; [e setBytes:&a length:sizeof a atIndex:0];
+        [e dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; [e endEncoding]; }
+    return run(cb) / g_reps;
+}
+static void t_smooth(void) {
+    enum { W = 200, H = 120 }; nxr_gi_cfg c, off; nxr_gi_cfg_parse("1", NULL, &c, NULL, 0); nxr_gi_cfg_parse("1", "smooth=0", &off, NULL, 0);
+    CHECK(c.smooth == 1 && off.smooth == 0, "on by default, smooth=0 turns it off");
+    // A tilted plane to the left of column 100 and a flat one four times as far to the right, sky over both; the near one lit, the far one not, and a lone dot on the far one
+    float *k = calloc(W * H, sizeof *k), *v = calloc(W * H * 4, sizeof *v);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { size_t i = (size_t)y * W + x; if (y < 20) continue;
+        k[i] = x < 100 ? 0.04f + 0.0002f * (float)x + 0.0003f * (float)y : 0.015f; v[i * 4] = x < 100 ? 1 : 0; v[i * 4 + 1] = x < 100 ? 0.5f : 0; v[i * 4 + 3] = 16; }
+    for (int y = 69; y < 72; y++) for (int x = 149; x < 152; x++) v[((size_t)y * W + x) * 4 + 2] = 1;
+    id<MTLTexture> key = upload(MTLPixelFormatR32Float, k, W, H, 4, MTLTextureUsageShaderRead), res = rgba_tex(v, W, H); __strong id<MTLTexture> s[NXR_GI_SMOOTH] = {nil};
+    smooth(&c, key, res, s); float *o = read_rgba(s[1]), *same = read_rgba(res); int leak = 0, sky = 0, moved = 0; double sum = 0, top = 0;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { size_t i = (size_t)y * W + x; const float *p = o + i * 4;
+        if (y < 20) sky += p[0] != 0 || p[3] != 0; else if (x < 100) leak += fabsf(p[0] - 1) > 2e-3f || fabsf(p[1] - 0.5f) > 2e-3f || p[2] != 0; else leak += p[0] != 0 || p[1] != 0;
+        moved += memcmp(same + i * 4, v + i * 4, 16) != 0; sum += p[2]; if (p[2] > top) top = p[2]; }
+    CHECK(!leak && !sky, "a lit surface keeps its light to its very edge, a tilted one too, and gives none to the surface behind it or the sky (%d and %d texels do not)", leak, sky);
+    CHECK(fabs(sum - 9) < 0.1 && top < 0.12, "a lone 3x3 square is spread, not lost: its sum is 9 still (%.3f) and its brightest texel %.3f of what it was", sum, top);
+    CHECK(!moved, "the accumulated result, which the next frame reads, is as it was");
+    free(o); free(same); free(k); free(v);
+    // The corner after 16 frames of a still camera: how far beside texels are from each other, before and after
+    enum { FW = 960, FH = 540 }; uint32_t w, h; nxr_ao_half(FW, FH, &w, &h); nxr_ao_cfg ao; nxr_ao_cfg_parse("1", NULL, NULL, &ao, NULL, 0);
+    float *raw, *rgba; int meet = corner(FW, FH, 6, 0, 1, 0.02f, &raw, &rgba) / 2; rig r = {0}; rig_make(&r, depth_tex(raw, FW, FH), rgba_tex(rgba, FW, FH), nil, 0); free(raw); free(rgba);
+    nxr_camera still = {.flags = {1, 1, 1, 0}}; still.reproj[0] = still.reproj[5] = still.reproj[10] = still.reproj[15] = 1;
+    for (int f = 0; f < 16; f++) frame(&r, &c, &ao, f & 1, &still, f > 0, (uint64_t)f, 0, NXR_GI_PASSES);
+    __strong id<MTLTexture> s2[NXR_GI_SMOOTH] = {nil}; smooth(&c, r.key, r.T[2], s2); double rough[2], mean[2];
+    for (int j = 0; j < 2; j++) { float *a = read_rgba(j ? s2[1] : r.T[2]); double d = 0, m = 0; int n = 0;
+        for (uint32_t y = (uint32_t)meet - 40; y < (uint32_t)meet - 2; y++) for (uint32_t x = w / 4; x < w * 3 / 4; x++) { size_t i = ((size_t)y * w + x) * 4; d += fabsf(a[i + 4] - a[i]); m += a[i]; n++; }
+        rough[j] = d / n; mean[j] = m / n; free(a); }
+    printf("the smoothing at a wall's foot: a texel differs from the one beside it by %.4f before, %.4f after, of a mean of %.4f and %.4f\n", rough[0], rough[1], mean[0], mean[1]);
+    CHECK(rough[1] < rough[0] * 0.2 && fabs(mean[1] / mean[0] - 1) < 0.1, "after 16 frames the bounce is less than a fifth as rough, and as bright");
+    { __strong id<MTLTexture> s4[NXR_GI_SMOOTH] = {nil}; float *kk = malloc(1920 * 1080 * 4), *vv = calloc(1920 * 1080 * 4, 4); for (int i = 0; i < 1920 * 1080; i++) kk[i] = 0.02f;
+      id<MTLTexture> bk = upload(MTLPixelFormatR32Float, kk, 1920, 1080, 4, MTLTextureUsageShaderRead), bv = rgba_tex(vv, 1920, 1080); free(kk); free(vv); double best = 1e9; g_reps = 4;
+      for (int i = 0; i < 12; i++) { double m = smooth(&c, bk, bv, s4); if (m < best) best = m; }
+      g_reps = 1; printf("the smoothing at a 3840x2160 depth's half size: %.2f ms (a quarter of that at 1920x1080)\n", best); }
+}
+
 static void t_read(void) {
     enum { W = 37, H = 23, FW = 73, FH = 45 };   // an odd full size: the half size is rounded up
     float px[W * H * 4]; for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { float *p = px + (y * W + x) * 4; p[0] = (float)x * 0.125f; p[1] = (float)y * 0.25f; p[2] = 1.5f; p[3] = 0.5f; }
@@ -460,6 +505,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     g_key = [dev newComputePipelineStateWithFunction:[al newFunctionWithName:@"nxr_ao_key"] error:&e];
     for (int i = 0; i < NXR_AO_PASSES; i++) g_aops[i] = [dev newComputePipelineStateWithFunction:[al newFunctionWithName:@(nxr_ao_fn[i])] error:&e];
     for (int i = 0; i < NXR_GI_PASSES; i++) { g_ps[i] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(nxr_gi_fn[i])] error:&e]; if (!g_ps[i] || !g_key) { printf("FAIL: no pipeline for %s: %s\n", nxr_gi_fn[i], e.localizedDescription.UTF8String); return 1; } }
+    g_sm = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"nxr_gi_smooth"] error:&e]; if (!g_sm) { printf("FAIL: no pipeline for nxr_gi_smooth: %s\n", e.localizedDescription.UTF8String); return 1; }
     NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n%@\n"
         "struct V { float4 p [[position]]; };\n"
         "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
@@ -472,7 +518,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     g_read = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
     if (!g_read) { printf("FAIL: no pipeline for the full-size read: %s\n", e.localizedDescription.UTF8String); return 1; }
     int only_time = argc > 1 && !strcmp(argv[1], "time");
-    if (!only_time) { t_switch(); t_targets(); t_energy(); t_nan(); t_temporal(); t_read(); }
+    if (!only_time) { t_switch(); t_targets(); t_energy(); t_nan(); t_temporal(); t_smooth(); t_read(); }
     t_time();
     printf("t_remix_halfres_ssgi: %d checks, %d failed (Metal validation %s)\n", g_checks, g_fail, getenv("MTL_DEBUG_LAYER") ? "on" : "off");
     return g_fail != 0;

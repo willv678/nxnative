@@ -839,12 +839,13 @@ static id<MTLTexture> nxr_scene_of(MTL4RenderPassDescriptor *pd, uint64_t nc) {
 }
 static id<MTLTexture> g_nxr_gi_t[NXR_GI_TARGETS]; static int g_nxr_gi_cur, g_nxr_gi_prev_ok; static uint64_t g_nxr_gi_frame = ~0ull, g_nxr_gi_runs;   // the targets, which of each pair this frame writes, whether the other holds last frame's, the frame last run in
 static uint64_t nxr_gi_run(void) {   // the result's resource ID, 0 when it cannot be made. Called with this frame's occlusion computed (the key target is this depth's)
-    static id<MTLComputePipelineState> ps[NXR_GI_PASSES]; static int failed; static const void *last_scene;
+    static id<MTLComputePipelineState> ps[NXR_GI_PASSES], sm; static id<MTLTexture> st[NXR_GI_SMOOTH]; static int failed; static const void *last_scene;
     if (failed) return 0;
     if (!ps[0]) {
         NSError *e = nil; id<MTLLibrary> lib = host_lib("nxr_gi", &e);
         for (int i = 0; i < NXR_GI_PASSES && lib; i++) { id<MTLFunction> fn = [lib newFunctionWithName:@(nxr_gi_fn[i])]; ps[i] = fn ? dev_cps(fn, &e) : nil; }
-        for (int i = 0; i < NXR_GI_PASSES; i++) if (!ps[i]) { failed = 1; ps[0] = nil; MLOG("[RED] DM_HALF_RES_SSGI: cannot create the kernels: %s; the slot keeps its stand-in", e.localizedDescription.UTF8String); return 0; }
+        id<MTLFunction> sf = lib && g_nxr_gic.smooth ? [lib newFunctionWithName:@"nxr_gi_smooth"] : nil; sm = sf ? dev_cps(sf, &e) : nil;
+        for (int i = 0; i < NXR_GI_PASSES; i++) if (!ps[i] || (g_nxr_gic.smooth && !sm)) { failed = 1; ps[0] = nil; MLOG("[RED] DM_HALF_RES_SSGI: cannot create the kernels: %s; the slot keeps its stand-in", e.localizedDescription.UTF8String); return 0; }
     }
     __unsafe_unretained id<MTLTexture> d = g_nxr_depth, sc = g_nxr_lit, gb = g_nxr_gbuf; uint32_t fw = (uint32_t)d.width, fh = (uint32_t)d.height, w, h; nxr_ao_half(fw, fh, &w, &h);
     if (!g_nxr_gi_t[0] || g_nxr_gi_t[0].width != w || g_nxr_gi_t[0].height != h) {   // another size: no history
@@ -852,6 +853,11 @@ static uint64_t nxr_gi_run(void) {   // the result's resource ID, 0 when it cann
         g_nxr_gi_frame = ~0ull; g_nxr_gi_prev_ok = 0;
         if (nxr_gi_targets(g_dev, fw, fh, g_nxr_gi_t)) { RED_ONCE(185, "DM_HALF_RES_SSGI: cannot create the %ux%u targets", w, h); return 0; }
         for (int i = 0; i < NXR_GI_TARGETS; i++) res_add(g_nxr_gi_t[i]);
+        if (sm) {
+            for (int i = 0; i < NXR_GI_SMOOTH; i++) if (st[i]) { defer_obj_release(st[i]); st[i] = nil; }
+            if (nxr_gi_smooth_targets(g_dev, w, h, st)) { failed = 1; RED_ONCE(185, "DM_HALF_RES_SSGI: cannot create the %ux%u smoothing targets", w, h); return 0; }
+            for (int i = 0; i < NXR_GI_SMOOTH; i++) res_add(st[i]);
+        }
         MLOG("DM_HALF_RES_SSGI: %ux%u targets for a %ux%u scene depth (three RGBA16Float, two R16Float)", w, h, fw, fh);
     }
     uint64_t f = atomic_load(&g_cur_frame);
@@ -885,7 +891,19 @@ static uint64_t nxr_gi_run(void) {   // the result's resource ID, 0 when it cann
         at_addr(g_ct, at.gpu, 0, "half-resolution bounce table slot", 0); enc_c_pso(e, ps[i]);
         enc_c_dispatch(e, MTLSizeMake((nxr_gi_grid_w(&g_nxr_gic, i, w) + 7) / 8, (h + 7) / 8, 1), MTLSizeMake(8, 8, 1));
     }
-    g_nxr_gi_rid = t[1 + g_nxr_gi_cur]; g_nxr_gi_stale = 0; g_nxr_gi_runs++;
+    g_nxr_gi_rid = t[1 + g_nxr_gi_cur];
+    if (sm) {
+        uint64_t s[NXR_GI_SMOOTH]; for (int i = 0; i < NXR_GI_SMOOTH; i++) s[i] = st[i].gpuResourceID._impl;
+        for (int i = 0; i < NXR_GI_SMOOTH; i++) {
+            nxr_gi_sargs a = nxr_gi_smooth_plan(&g_nxr_gic, i, w, h, g_nxr_ao_t[0].gpuResourceID._impl, t[1 + g_nxr_gi_cur], s);
+            __strong id<MTLBuffer> ab; arena_at at = arena_take(sizeof a, &ab); memcpy(at.cpu, &a, sizeof a);
+            id<MTL4ComputeCommandEncoder> e = dispatch_enc();
+            at_addr(g_ct, at.gpu, 0, "half-resolution bounce table slot", 0); enc_c_pso(e, sm);
+            enc_c_dispatch(e, MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1), MTLSizeMake(8, 8, 1));
+        }
+        g_nxr_gi_rid = s[NXR_GI_SMOOTH - 1];
+    }
+    g_nxr_gi_stale = 0; g_nxr_gi_runs++;
     if ((__bridge const void *)sc != last_scene) { static int nl; last_scene = (__bridge const void *)sc;
         if (nl++ < 8) MLOG("DM_HALF_RES_SSGI: the lit scene is %lux%lu Metal format %lu mtl=%p (frame %llu, taken before pass %llu); normals from %s", (unsigned long)sc.width, (unsigned long)sc.height, (unsigned long)sc.pixelFormat, (__bridge void *)sc, (unsigned long long)f, g_stat_pass + 1,
                            gb && g_nxr_gic.normal ? (cam ? "the G-buffer target" : "the depth (no camera this frame)") : "the depth"); }

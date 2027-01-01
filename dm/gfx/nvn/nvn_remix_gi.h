@@ -7,6 +7,7 @@
 #define NXR_SLOT_HALF_GI 7        // the fragment texture slot of the result (texture2d<float>, RGBA16Float: RGB the gathered radiance, A the frames accumulated, 0 on the far plane)
 #define NXR_GI_PF 115             // MTLPixelFormatRGBA16Float: the rays and the result
 #define NXR_GI_PF_KEY 25          // MTLPixelFormatR16Float: the key kept for the next frame
+#define NXR_GI_SMOOTH 2             // the smoothing's two dispatches, and its two targets (RGBA16Float; the second is what the picture reads)
 #define NXR_GI_TARGETS 5          // [0] this frame's rays (A their key); [1], [2] the accumulated result (A the frames accumulated), written in turn; [3], [4] the key, written in turn
 
 // The fragment argument table's texture slots with DM_HALF_RES_SSGI: slot 7, whatever else is on (slots 4 to 6 then hold their stand-ins where their switches are off)
@@ -17,6 +18,7 @@ typedef struct {
     float reach, cone, bias;                 // a ray's length as a fraction of the pixel's distance; the cosine a hit lies within of its ray; how far off the surface a ray starts, the same way
     float src_lo, src_hi, lclamp, exposure;  // the luminance over which a surface becomes a source (soft, lo to hi) and the most one ray brings, after the scene is multiplied by exposure
     float edge, zoff, kmin;                  // the uv margin a hit fades over at the picture's edge; added to the key before 1 / key (a projection whose far plane is not at infinity); no bounce at keys at or under this
+    uint32_t smooth;                         // 1: the picture reads the result smoothed along each surface (nxr_gi_smooth); 0: as it was accumulated
     uint32_t rays, steps, normal, checker;   // rays a texel and steps a ray; the G-buffer normal's encoding (0: not used, 1: octahedral in xy, 2: xyz * 2 - 1); 1: rays for half the texels a frame, the halves in turn
     float sharp, frames, gamma, depthtol, forget, floor_k;   // the 3x3 blur's 1 / depth tolerance; the history's settings, as DM_HALF_RES_AO_TUNE's; the least half-width of the neighbourhood box, as a fraction of the larger of the history's value and the neighbourhood's mean
 } nxr_gi_cfg;
@@ -27,7 +29,7 @@ static inline int nxr_gi_cfg_parse(const char *on, const char *tune, nxr_gi_cfg 
     *c = (nxr_gi_cfg){0}; if (nerr) err[0] = 0;
     if (!on || atoi(on) == 0) return 0;
     *c = (nxr_gi_cfg){.on = 1, .reach = 0.6f, .cone = 0.9f, .bias = 0.004f, .src_lo = 0.30f, .src_hi = 0.75f, .lclamp = 3.0f, .exposure = 1.0f, .edge = 0.04f, .zoff = 0, .kmin = 0,
-                    .rays = 2, .steps = 4, .normal = 1, .checker = 1, .sharp = 33.0f, .frames = 16.0f, .gamma = 1.5f, .depthtol = 0.03f, .forget = 0.5f, .floor_k = 0.9f};
+                    .smooth = 1, .rays = 2, .steps = 4, .normal = 1, .checker = 1, .sharp = 33.0f, .frames = 16.0f, .gamma = 1.5f, .depthtol = 0.03f, .forget = 0.5f, .floor_k = 0.9f};
     int bad = 0; char buf[512];
     if (tune && *tune) {
         snprintf(buf, sizeof buf, "%s", tune);
@@ -47,6 +49,7 @@ static inline int nxr_gi_cfg_parse(const char *on, const char *tune, nxr_gi_cfg 
                 else if (!strcmp(tok, "zoff") && v >= 0 && v < 1) c->zoff = (float)v;
                 else if (!strcmp(tok, "kmin") && v >= 0 && v < 1) c->kmin = (float)v;
                 else if (!strcmp(tok, "normal") && (v == 0 || v == 1 || v == 2)) c->normal = (uint32_t)v;
+                else if (!strcmp(tok, "smooth") && (v == 0 || v == 1)) c->smooth = (uint32_t)v;
                 else if (!strcmp(tok, "checker") && (v == 0 || v == 1)) c->checker = (uint32_t)v;
                 else if (!strcmp(tok, "sharp") && v >= 1 && v <= 1000) c->sharp = (float)v;
                 else if (!strcmp(tok, "frames") && v >= 1 && v <= 64) c->frames = (float)v;
@@ -97,6 +100,13 @@ static inline const void *nxr_gi_plan_at(const nxr_gi_plan_t *p, int i, size_t *
     *n = sizeof p->temporal; return &p->temporal;
 }
 
+// `S` (nxr_gi_smooth), dispatch i of two: key as `G`'s; res: the accumulated result; s: the two smoothing targets
+typedef struct { uint64_t key, src, dst, pad0; uint32_t w, h; int32_t step; float sharp; } nxr_gi_sargs;
+_Static_assert(sizeof(nxr_gi_sargs) == 48, "nxr_gi.metal's S");
+static inline nxr_gi_sargs nxr_gi_smooth_plan(const nxr_gi_cfg *c, int i, uint32_t w, uint32_t h, uint64_t key, uint64_t res, const uint64_t s[NXR_GI_SMOOTH]) {
+    return (nxr_gi_sargs){.key = key, .src = i ? s[0] : res, .dst = s[i], .w = w, .h = h, .step = i ? 4 : 2, .sharp = c->sharp};
+}
+
 #ifdef __OBJC__
 _Static_assert(NXR_GI_PF == MTLPixelFormatRGBA16Float && NXR_GI_PF_KEY == MTLPixelFormatR16Float, "nvn_remix_gi.h: the values of Metal's pixel formats");
 // The five private targets for an fw x fh scene depth, half its size as DM_HALF_RES_AO's. 0 with all made, -1 with none
@@ -107,6 +117,15 @@ static inline int nxr_gi_targets(id<MTLDevice> dev, uint32_t fw, uint32_t fh, __
         d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate;
         t[i] = [dev newTextureWithDescriptor:d];
         if (!t[i]) { for (int j = 0; j <= i; j++) t[j] = nil; return -1; }
+    }
+    return 0;
+}
+// The smoothing's two, of the same size
+static inline int nxr_gi_smooth_targets(id<MTLDevice> dev, uint32_t w, uint32_t h, __strong id<MTLTexture> s[NXR_GI_SMOOTH]) {
+    for (int i = 0; i < NXR_GI_SMOOTH; i++) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)NXR_GI_PF width:w height:h mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate;
+        s[i] = [dev newTextureWithDescriptor:d]; if (!s[i]) { for (int j = 0; j <= i; j++) s[j] = nil; return -1; }
     }
     return 0;
 }

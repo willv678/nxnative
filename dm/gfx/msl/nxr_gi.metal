@@ -181,3 +181,28 @@ kernel void nxr_gi_temporal(constant T &a [[buffer(0)]], uint2 g [[thread_positi
   float cnt = have ? min(n + 1.0, a.frames) : n;
   if (any(isnan(o)) || any(isinf(o))) { o = float3(0.0); cnt = 0.0; }
   a.out.write(float4(o, cnt), g); }
+
+struct S { texture2d<float> key; texture2d<float> src; texture2d<float, access::write> dst; ulong pad0; uint w, h; int step; float sharp; };
+// What the picture reads (setting `smooth`): the accumulated result through a 5x5 B-spline whose taps lie `step` texels apart, run twice (2, then 4). A ray in ten finds a
+// light, so on a dark cloth the accumulated value is a few 3x3 squares that were hit among many that were not; over the some hundred texels of these two passes it is the
+// mean the rays were drawn for. Only texels of the same surface count: the key is 1 / distance, which on a plane changes evenly across the picture, so the centre's key and
+// its slope say what the plane's key is at a tap, and a tap further than 1 / sharp from it weighs nothing. Never read back by the next frame: the history stays as it was
+kernel void nxr_gi_smooth(constant S &a [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+  if (g.x >= a.w || g.y >= a.h) return;
+  float k = a.key.read(g, 0).x; float4 c = a.src.read(g, 0);
+  if (!(k > 0.0)) { a.dst.write(float4(0.0), g); return; }   // the far plane
+  int2 hi = int2(int(a.w) - 1, int(a.h) - 1), p = int2(g);
+  float2 dk = float2(0.0);   // the key's slope: on each axis the smaller side's, so a silhouette beside the texel does not count
+  for (int i = 0; i < 2; i++) {
+    int2 o = i ? int2(0, 1) : int2(1, 0); float l = a.key.read(uint2(max(p - o, int2(0))), 0).x, r = a.key.read(uint2(min(p + o, hi)), 0).x;
+    float dl = l > 0.0 ? k - l : 1e9, dr = r > 0.0 ? r - k : 1e9; if (p[i] == 0) dl = dr; if (p[i] == hi[i]) dr = dl;
+    float d = abs(dl) < abs(dr) ? dl : dr; dk[i] = abs(d) < 0.25 * k ? d : 0.0; }
+  const float b[3] = {0.375, 0.25, 0.0625};
+  float3 acc = c.xyz * (b[0] * b[0]); float ws = b[0] * b[0];
+  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+    if (x == 0 && y == 0) continue;
+    int2 o = int2(x, y) * a.step, q = p + o; if (any(q < int2(0)) || any(q > hi)) continue;
+    float kq = a.key.read(uint2(q), 0).x, kp = k + dot(dk, float2(o)); if (!(kq > 0.0) || !(kp > 0.0)) continue;
+    float w = b[abs(x)] * b[abs(y)] * saturate(1.0 - abs(kp / kq - 1.0) * a.sharp);
+    acc += a.src.read(uint2(q), 0).xyz * w; ws += w; }
+  a.dst.write(float4(acc / ws, c.w), g); }
