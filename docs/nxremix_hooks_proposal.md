@@ -339,6 +339,7 @@ The host reads the scene's own values. The recipe's module multiplies the scene 
 | `zoff`, `kmin` | 0, 0 | Added to the key before 1 / key (Three Houses: 0.0001667, its projection's far plane); no bounce at keys at or under `kmin` |
 | `normal` | 1 | The G-buffer normal's encoding: 1 octahedral in xy, 2 xyz * 2 - 1, 0 not used |
 | `sharp` | 33 | A neighbour counts in the 3x3 within 1 / 33 of the distance |
+| `smooth` | 1 | Two 5x5 passes over the result, along the same surface only (by the depth key's slope): without them single rays leave pale squares on dark cloth. 0.4 ms at 1920x1080; the history is not smoothed. 0: off |
 | `frames`, `gamma`, `depthtol`, `forget`, `floor` | 16, 1.5, 0.03, 0.5, 0.9 | The history: its length, the box's half-width in deviations, the depth tolerance, the share of a history's frames dropped when the box moved it a whole width, the least half-width as a fraction of the value |
 
 ### The bounce: what was checked, and what a run has to show
