@@ -166,6 +166,17 @@ int main(void) {
     CHECK(!strcmp(DM_GAME_ID, "010049900F546000"), "override cleared");
     CHECK(!strcmp(DM_GAME_APP_TITLE_ID, "010049900F546000"), "app_title_id restored");
 
+    // 6. DM_APP_POOL_MB: a larger pool, and a heap region larger by the same; a smaller or meaningless value changes nothing
+    CHECK(dm_game_load_file(p1), "p1 again");
+    const uint64_t pool = DM_GAME_APP_POOL, reserve = DM_GAME_MEM_RESERVE; char mb[32];
+    snprintf(mb, sizeof mb, "%llu", (unsigned long long)(pool >> 20) + 2000);
+    setenv("DM_APP_POOL_MB", mb, 1); CHECK(dm_game_load_file(p1), "load with a larger pool");
+    CHECK(DM_GAME_APP_POOL >= pool + (2000ull << 20) && DM_GAME_APP_POOL <= pool + (2002ull << 20), "the larger pool");
+    CHECK(DM_GAME_MEM_RESERVE - reserve == DM_GAME_APP_POOL - pool, "the heap region grows by the difference");
+    const char *keep[] = {"1", "0", "-5", "x", ""};
+    for (int i = 0; i < 5; i++) { setenv("DM_APP_POOL_MB", keep[i], 1); CHECK(dm_game_load_file(p1) && DM_GAME_APP_POOL == pool && DM_GAME_MEM_RESERVE == reserve, "the profile's pool is kept"); }
+    unsetenv("DM_APP_POOL_MB");
+
     unlink(p1);
     unlink(p2);
     unlink(p3);

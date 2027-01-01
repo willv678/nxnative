@@ -88,7 +88,7 @@ static void rt(chain *c, const tex_t *t, int layer, const tex_t *ds) {
     if(layer>=0) { r.has_cview[0]=1; r.cview[0]=(view_t){.set_layers=1,.min_layer=layer,.nlayers=1}; }
     emit(c,OP_SET_RT,&r,sizeof r);
 }
-static void bind(chain *c, const prog_t *p, int stages) {
+static void bind_(chain *c, const prog_t *p, int stages) {
     p_bind_program b={p,stages}; emit(c,OP_BIND_PROGRAM,&b,sizeof b);
 }
 static void triangle(chain *c) {
@@ -113,7 +113,7 @@ static NvProg *make_program(id<MTLLibrary> lib, prog_t *pg, const char *fragment
 static void slices(id<MTLLibrary> lib) {
     tex_t t=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"red");
-    chain c={0}; bind(&c,&pg,3);
+    chain c={0}; bind_(&c,&pg,3);
     // Between some layers the compact uniform and vertex buffer binds the recorder writes (OP_BIND_UBO_SMALL, OP_BIND_VBUF1; Mario Kart World binds them between its per-layer
     // draws): plain state, which must not end the look-ahead (sm_scan) any more than OP_BIND_UBO or OP_BIND_VBUF do
     for(int sl=0;sl<6;sl++) { rt(&c,&t,sl,NULL); triangle(&c);
@@ -193,7 +193,7 @@ static void slices_mrt(id<MTLLibrary> lib) {
     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"two"); p->sh[1]->rf.color_mask=3;
     // Two 2D-array targets across six layers.
     tex_t a=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6), b=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
-    chain c={0}; bind(&c,&pg,3);
+    chain c={0}; bind_(&c,&pg,3);
     for(int sl=0;sl<6;sl++) {
         p_set_rt r={.n=2}; r.color[0]=&a; r.color[1]=&b;
         for(int k=0;k<2;k++) { r.has_cview[k]=1; r.cview[k]=(view_t){.set_layers=1,.min_layer=(uint16_t)sl,.nlayers=1}; }
@@ -208,7 +208,7 @@ static void slices_mrt(id<MTLLibrary> lib) {
 
     // Two 3D targets across depth planes 2..5 (nonzero lo exercises depthPlane offset + renderTargetArrayLength).
     tex_t d0=texture(NVN_TEXTURE_TARGET_3D,NVN_FORMAT_RGBA8,6), d1=texture(NVN_TEXTURE_TARGET_3D,NVN_FORMAT_RGBA8,6);
-    chain c3={0}; bind(&c3,&pg,3);
+    chain c3={0}; bind_(&c3,&pg,3);
     for(int z=2;z<6;z++) {
         p_set_rt r={.n=2}; r.color[0]=&d0; r.color[1]=&d1;
         for(int k=0;k<2;k++) { r.has_cview[k]=1; r.cview[k]=(view_t){.set_layers=1,.set_target=1,.min_layer=(uint16_t)z,.nlayers=1,.target=NVN_TEXTURE_TARGET_3D}; }
@@ -268,7 +268,7 @@ static void level_group(id<MTLLibrary> lib) {
     prog_t pg={0}; make_program(lib,&pg,"red");
     // Face by face in order 0, 2, 1 so the last original segment is level 1 (not the highest level), exercising last_lv post-run state preservation.
     const int lorder[3]={0,2,1};
-    chain c={0}; bind(&c,&pg,3);
+    chain c={0}; bind_(&c,&pg,3);
     for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) emit_lv_seg(&c,&t,lorder[i],sl);
     execute(&c); wait_sm_amp();
     layers_zero(&t,3,6);
@@ -281,7 +281,7 @@ static void level_group(id<MTLLibrary> lib) {
         S.vp[0][2]==4.0f && S.vp[0][3]==4.0f && R.rt.has_cview[0] && R.rt.cview[0].base_level==1 && R.rt.cview[0].min_layer==5);
 
     // Guard 1: same opcode (OP_BIND_UBO) writing different slots across levels must refuse regrouping.
-    chain bad_slot={0}; bind(&bad_slot,&pg,3);
+    chain bad_slot={0}; bind_(&bad_slot,&pg,3);
     for(int sl=0;sl<6;sl++) for(int lv=0;lv<3;lv++) {
         p_bind_buf u={.stage=1,.index=(lv&1),.addr=0,.size=0};
         emit(&bad_slot,OP_BIND_UBO,&u,sizeof u);
@@ -301,7 +301,7 @@ static void level_group(id<MTLLibrary> lib) {
     tex_t disjoint=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1); disjoint.mem=m1; disjoint.L.size=256;
     mtl_reg_tex(505,&alias,NULL); mtl_reg_tex(506,&disjoint,NULL);
     for(int use_alias=0;use_alias<2;use_alias++) {
-        chain bt={0}; bind(&bt,&pg,3);
+        chain bt={0}; bind_(&bt,&pg,3);
         p_bind_handles h={.stage=1,.first=0,.n=1,.h={use_alias?505u:506u}};
         for(int sl=0;sl<6;sl++) for(int lv=0;lv<3;lv++) {
             emit(&bt,OP_BIND_TEX,&h,sizeof h);
@@ -315,7 +315,7 @@ static void level_group(id<MTLLibrary> lib) {
 
     // Guard 3: 3D texture levels must not enter level grouping.
     tex_t t3=texture_lv(NVN_TEXTURE_TARGET_3D,NVN_FORMAT_RGBA8,6,2);
-    chain c3={0}; bind(&c3,&pg,3);
+    chain c3={0}; bind_(&c3,&pg,3);
     for(int z=0;z<4;z++) for(int lv=0;lv<2;lv++) {
         p_set_rt r={.n=1}; r.color[0]=&t3; r.has_cview[0]=1;
         r.cview[0]=(view_t){.set_levels=1,.set_layers=1,.set_target=1,.base_level=(uint8_t)lv,.nlevels=1,.min_layer=(uint16_t)(z>>lv),.nlayers=1,.target=NVN_TEXTURE_TARGET_3D};
@@ -333,7 +333,7 @@ static void level_group(id<MTLLibrary> lib) {
         uint64_t reported[2][2];
         for(int on=0;on<2;on++) {
             g_rg_mode=on;
-            chain cv={0}; bind(&cv,&pg,3);
+            chain cv={0}; bind_(&cv,&pg,3);
             uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED; emit(&cv,OP_RESET_COUNTER,&type,sizeof type);
             for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) emit_lv_seg(&cv,&t,lorder[i],sl);
             emit(&cv,OP_REPORT_COUNTER,&(uint64_t[2]){type,(uint64_t)(uintptr_t)&reported[on][0]},16);
@@ -351,7 +351,7 @@ static void level_group(id<MTLLibrary> lib) {
 
         uint64_t reported_reset[2]={0,0};
         uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED;
-        chain cq={0}; bind(&cq,&pg,3);
+        chain cq={0}; bind_(&cq,&pg,3);
         for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) {
             if(sl==3 && i==0) emit(&cq,OP_RESET_COUNTER,&type,sizeof type);
             emit_lv_seg(&cq,&t,lorder[i],sl);
@@ -386,7 +386,7 @@ static void faces(id<MTLLibrary> lib) {
     tex_t t=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"six");
     p->sh[0]->fn=fn4_note(p->sh[0]->fn,lib,@"v",nil); p->sh[1]->fn=fn4_note(p->sh[1]->fn,lib,@"six",nil); p->sh[1]->rf.color_mask=0x3f;
-    chain c={0}; bind(&c,&pg,3);
+    chain c={0}; bind_(&c,&pg,3);
     p_set_rt r={.n=6}; for(int i=0;i<6;i++) { r.color[i]=&t; r.has_cview[i]=1; r.cview[i]=(view_t){.set_layers=1,.min_layer=5-i,.nlayers=1}; }
     emit(&c,OP_SET_RT,&r,sizeof r); triangle(&c);
     execute(&c);   // asks for the six pipelines, built in the background: this draw keeps its targets
@@ -432,7 +432,7 @@ static void merges(id<MTLLibrary> lib) {
     tex_t x=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6,2), y=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,12,2);
     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"six");
     p->sh[0]->fn=fn4_note(p->sh[0]->fn,lib,@"v",nil); p->sh[1]->fn=fn4_note(p->sh[1]->fn,lib,@"six",nil); p->sh[1]->rf.color_mask=0x3f;
-    chain c={0}; bind(&c,&pg,3);
+    chain c={0}; bind_(&c,&pg,3);
     const struct { const tex_t *t; int level, base; } order[6]={{&x,0,0},{&x,1,0},{&y,0,0},{&y,1,0},{&y,0,6},{&y,1,6}};
     for(int i=0;i<6;i++) { faces_target(&c,order[i].t,order[i].level,order[i].base); triangle(&c); }
     execute(&c);   // the pipelines, if this program's are not built yet
@@ -478,7 +478,7 @@ static void faces_sb_fits(id<MTLLibrary> lib) {
     // Warm the 6 FSP_MARK pipelines in the background.
     {
         chain c = {0};
-        bind(&c, &pg, 3);
+        bind_(&c, &pg, 3);
         emit(&c, OP_BIND_UBO, &u_red, sizeof u_red);
         faces_target(&c, &a, 0, 0);
         triangle(&c);
@@ -495,7 +495,7 @@ static void faces_sb_fits(id<MTLLibrary> lib) {
 
     // Same submission: normal draw first (caches an sblen-skipped block on fs), then two face-split draws (draw_body + fsm_encode).
     chain c = {0};
-    bind(&c, &pg, 3);
+    bind_(&c, &pg, 3);
     emit(&c, OP_BIND_UBO, &u_red, sizeof u_red);
     rt(&c, &plain, -1, NULL); triangle(&c);
     faces_target(&c, &a, 0, 0); triangle(&c);
@@ -537,9 +537,9 @@ static void merge_read_order(id<MTLLibrary> lib) {
         chain list={0}; emit(&list,OP_SET_TEX_POOL,&pool,sizeof pool);
         p_bind_handles h={.stage=1,.n=1,.h={3}};
         emit(&list,OP_BIND_TEX,&h,sizeof h);
-        bind(&list,&sample,3); faces_target(&list,&a,0,0); triangle(&list);
-        bind(&list,&writer,3); rt(&list,&x,-1,NULL); triangle(&list);
-        bind(&list,&sample,3); faces_target(&list,&c,0,0); triangle(&list);
+        bind_(&list,&sample,3); faces_target(&list,&a,0,0); triangle(&list);
+        bind_(&list,&writer,3); rt(&list,&x,-1,NULL); triangle(&list);
+        bind_(&list,&sample,3); faces_target(&list,&c,0,0); triangle(&list);
         execute(&list);
         for(int j=0;j<g_sm_amp_n;j++) for(int k=0;k<2000;k++) {
             os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[j].done; os_unfair_lock_unlock(&g_sm_amp_lock);
@@ -583,7 +583,7 @@ static void merges_cpu_visible(id<MTLLibrary> lib) {
     }
     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"six");
     p->sh[0]->fn=fn4_note(p->sh[0]->fn,lib,@"v",nil); p->sh[1]->fn=fn4_note(p->sh[1]->fn,lib,@"six",nil); p->sh[1]->rf.color_mask=0x3f;
-    chain c={0}; bind(&c,&pg,3);
+    chain c={0}; bind_(&c,&pg,3);
     for(int i=0;i<8;i++) for(int lv=0;lv<2;lv++) { faces_target(&c,&ts[i],lv,0); triangle(&c); }
     execute(&c);
     for(int i=0;i<g_sm_amp_n;i++) for(int k=0;k<2000;k++) { os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[i].done; os_unfair_lock_unlock(&g_sm_amp_lock); if(done) break; usleep(1000); }
@@ -603,7 +603,7 @@ static void merges_cpu_visible(id<MTLLibrary> lib) {
     // 2. 64 B/px tile-memory cap: 5 RGBA32Float (16 B/px) targets merge at most 4-way (3 joined + 1 base = 64 B/px), leaving the 5th in a second pass.
     tex_t f32[5];
     for(int i=0;i<5;i++) { f32[i]=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA32F,6); mtl_tex_init(&f32[i]); }
-    chain c32={0}; bind(&c32,&pg,3);
+    chain c32={0}; bind_(&c32,&pg,3);
     for(int i=0;i<5;i++) { faces_target(&c32,&f32[i],0,0); triangle(&c32); }
     execute(&c32);
     for(int i=0;i<g_sm_amp_n;i++) for(int k=0;k<2000;k++) { os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[i].done; os_unfair_lock_unlock(&g_sm_amp_lock); if(done) break; usleep(1000); }
@@ -624,8 +624,8 @@ static void merges_cpu_visible(id<MTLLibrary> lib) {
     up->sh[1]->rf.color_mask=0x3f; up->sh[1]->rf.nb=1;
     up->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_CBUF,.reg=0,.aid=0};
     chain ch={0};
-    bind(&ch,&wpg,3); rt(&ch,&w,-1,NULL); triangle(&ch);
-    bind(&ch,&upg,3);
+    bind_(&ch,&wpg,3); rt(&ch,&w,-1,NULL); triangle(&ch);
+    bind_(&ch,&upg,3);
     p_bind_buf uz={.stage=1,.index=0,.addr=(uint64_t)((uint8_t *)mem+zoff),.size=16};
     p_bind_buf uw={.stage=1,.index=0,.addr=(uint64_t)w.mem,.size=16};
     emit(&ch,OP_BIND_UBO,&uz,sizeof uz); faces_target(&ch,&a,0,0); triangle(&ch);
@@ -644,7 +644,7 @@ static void merges_cpu_visible(id<MTLLibrary> lib) {
     {
         int saved_counting=g_vis_counting, saved_need=g_vis_need, saved_on=g_vis_on;
         uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED, rep_full[2]={0,0}, rep_mid[2]={0,0};
-        chain cq={0}; bind(&cq,&pg,3);
+        chain cq={0}; bind_(&cq,&pg,3);
         emit(&cq,OP_RESET_COUNTER,&type,sizeof type);
         for(int i=0;i<4;i++) for(int lv=0;lv<2;lv++) { faces_target(&cq,&ts[i],lv,0); triangle(&cq); }
         emit(&cq,OP_REPORT_COUNTER,&(uint64_t[2]){type,(uint64_t)(uintptr_t)&rep_full[0]},16);
@@ -653,7 +653,7 @@ static void merges_cpu_visible(id<MTLLibrary> lib) {
               g_fsp_npass-p0==(uint64_t)(split?(on?2:8):0) && g_fsm_npass-m0==(uint64_t)(on?2:0) && g_fsm_moved-d0==(uint64_t)(on?6:0));
         CHECK("face-split/merge counts exact 1x samples passed (4*64 + 4*16 = 320)",rep_full[0]==320);
 
-        chain cm={0}; bind(&cm,&pg,3);
+        chain cm={0}; bind_(&cm,&pg,3);
         emit(&cm,OP_RESET_COUNTER,&type,sizeof type);
         for(int i=0;i<4;i++) {
             if(i==2) emit(&cm,OP_RESET_COUNTER,&type,sizeof type);
@@ -684,7 +684,7 @@ static void hoists(id<MTLLibrary> lib) {
     void *mem=NULL; if(posix_memalign(&mem,getpagesize(),getpagesize())) abort(); memset(mem,0,getpagesize()); mtl_pool_add(mem,getpagesize());
     tex_t t=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
     for(int hazard=0;hazard<3;hazard++) {   // 1: a barrier of every bit; 2: the barriers a particle dispatch comes between (Link's Awakening: 0x20 before, 0x1 after)
-        chain c={0}; memset(mem,0,4); rt(&c,&t,-1,NULL); bind(&c,&pg,3); bind(&c,&cp,32);
+        chain c={0}; memset(mem,0,4); rt(&c,&t,-1,NULL); bind_(&c,&pg,3); bind_(&c,&cp,32);
         p_bind_buf b={.stage=5,.index=0,.addr=(uint64_t)mem,.size=4}; emit(&c,OP_BIND_SSBO,&b,sizeof b);
 
         triangle(&c);
@@ -710,7 +710,7 @@ static void hoists(id<MTLLibrary> lib) {
         serial_put(copy_cp.serial,ccs);
         uint32_t *tf_cap=(uint32_t *)((uint8_t *)mem+512), *tf_out=(uint32_t *)((uint8_t *)mem+640);
         memset(tf_cap,0,64); *tf_out=0;
-        chain c={0}; rt(&c,&t,-1,NULL); bind(&c,&tfpg,3); bind(&c,&copy_cp,32);
+        chain c={0}; rt(&c,&t,-1,NULL); bind_(&c,&tfpg,3); bind_(&c,&copy_cp,32);
         p_bind_buf s0={.stage=5,.index=0,.addr=(uint64_t)(tf_cap+3),.size=4}, s1={.stage=5,.index=1,.addr=(uint64_t)tf_out,.size=4};
         emit(&c,OP_BIND_SSBO,&s0,sizeof s0); emit(&c,OP_BIND_SSBO,&s1,sizeof s1);
         p_tf_bind tb={.index=0,.addr=(uint64_t)tf_cap,.size=64}; emit(&c,OP_TF_BIND,&tb,sizeof tb);

@@ -91,6 +91,7 @@ def copy(srcs, dst, clone):   # cp -R of each source to dst (a new path for one 
 
 
 def min_os(host):   # the host's deployment target (LC_BUILD_VERSION minos): the launcher is built for the same and Info.plist says it
+    if os.environ.get('DM_PREBUILT'): return re.search(r'MACOS_MIN := (\S+)', (HERE / 'min_os.mk').read_text()).group(1)   # no otool without Xcode; the folder's programs were built for this
     m = re.search(r'cmd LC_BUILD_VERSION.*?minos (\S+)', run(['otool', '-l', host]), re.S)
     return m.group(1) if m else '14.0'
 
@@ -108,6 +109,7 @@ def swift_sources():   # the settings window, with shared settings and services
 
 
 def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the host's cloud-save / session-event code and LAN discovery, linked by swiftc with the settings window (no Swift main: -parse-as-library)
+    if ready := os.environ.get('DM_PREBUILT'): shutil.copyfile(Path(ready) / 'launcher', out); out.chmod(0o755); return
     units = [src for src in launcher_sources() if src.suffix in ('.c', '.m')]
     with tempfile.TemporaryDirectory(dir=out.parents[3], prefix='.nxnative-') as t:
         objs = [Path(t) / f'{src.stem}.o' for src in units]
@@ -546,8 +548,10 @@ def pack(a):
             pmods, pmsls, _, ptables, _, _, pfiles = selected_inputs(pa)
             pgls = supplemental_gl(pmsl, ptab)
             programs.append((n, Path(prom), pmsl, Path(phtml), pmods, pmsls, ptables, pgls)); files += pfiles + pgls
-        clang = Path(run(['xcrun', '--find', 'clang']).strip()).resolve()
-        swiftc = Path(run(['xcrun', '--find', 'swiftc']).strip())   # not resolved: the driver is a link to swift-frontend, which acts by its name
+        ready = os.environ.get('DM_PREBUILT')   # the launcher built ahead, for a Mac without Xcode (scripts/prebuild_mac.sh)
+        clang = swiftc = Path(ready) / 'launcher' if ready else None
+        if not ready: clang = Path(run(['xcrun', '--find', 'clang']).strip()).resolve()
+        if not ready: swiftc = Path(run(['xcrun', '--find', 'swiftc']).strip())   # not resolved: the driver is a link to swift-frontend, which acts by its name
         sdk = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path']).strip()).resolve()
         if not clang.is_file() or not swiftc.is_file() or not sdk.is_dir(): raise SystemExit(f'no compiler or SDK at {clang}, {swiftc}, {sdk}')
         codesign = shutil.which('codesign')
@@ -565,7 +569,7 @@ def pack(a):
         inputs = {'options': {k: v for k, v in vars(a).items() if k != 'key'}, 'source_commit': commit, 'files': [as_packed(file_row(p, True), last.get(str(p)), moved) if p in large else file_row(p) for p in files + sources],
                   'trees': [(p, romfs_rows if p == a.romfs else inventory(Path(p))) for p in (a.romfs, a.aoc, a.html, str(Path(a.romfs).parent / PROGRAM_ROMFS), *romfs_overlays, *(str(x[1]) for x in programs), *(str(x[3]) for x in programs)) if p and Path(p).exists()],
                   'runtime_python': inventory(runtime_python) if runtime_python else None,
-                  'tools': [[str(c), c.stat().st_mode, c.stat().st_size, c.stat().st_mtime_ns, c.stat().st_ctime_ns, run([c, '--version']).strip()] for c in (clang, swiftc)] + [
+                  'tools': [[str(c), c.stat().st_mode, c.stat().st_size, c.stat().st_mtime_ns, c.stat().st_ctime_ns, digest(c) if ready else run([c, '--version']).strip()] for c in (clang, swiftc)] + [
                             str(sdk), run(['xcrun', '--sdk', 'macosx', '--show-sdk-version']).strip(),
                             str(codesign), codesign.stat().st_mode, digest(codesign), minos]}
         key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()

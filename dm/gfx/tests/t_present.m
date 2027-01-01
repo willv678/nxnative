@@ -150,10 +150,10 @@ int main(void) { @autoreleasepool {
           present_raw_pf(MTLPixelFormatBGRA8Unorm_sRGB) == MTLPixelFormatBGRA8Unorm &&
           present_raw_pf(MTLPixelFormatRGBA8Unorm) == MTLPixelFormatInvalid);
     double sw = 0, sh = 0;
-    present_shape(&sw, &sh);
+    present_shape(nil, NULL, &sw, &sh);
     CHECK("present_shape defaults to 1920x1080", sw == 1920 && sh == 1080);
     mtl_present_layer(1600, 1200);
-    present_shape(&sw, &sh);
+    present_shape(nil, NULL, &sw, &sh);
     CHECK("mtl_present_layer updates present_shape", sw == 1600 && sh == 1200);
     mtl_present_layer(0, 0);
 

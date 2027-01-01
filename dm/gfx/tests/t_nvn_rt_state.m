@@ -53,7 +53,7 @@ static unsigned apply(NVNcommandHandle handle) {
     }
     free(bytes);return records;
 }
-static void bind(const prog_t *p,int mask) {
+static void bind_prog(const prog_t *p,int mask) {
     h_nvnCommandBufferBeginRecording(&commands);
     h_nvnCommandBufferBindProgram(&commands,(const NVNprogram *)p,mask);
     CHECK(apply(h_nvnCommandBufferEndRecording(&commands))==1,"public program bind records exactly once");
@@ -61,27 +61,27 @@ static void bind(const prog_t *p,int mask) {
 static void binding(void) {
     mtl_queue_activate(780101);
     prog_t graphics=program(0),compute=program(0),rt=program(1),other=program(1);
-    bind(&graphics,3);bind(&compute,0x20);
+    bind_prog(&graphics,3);bind_prog(&compute,0x20);
     CHECK(S.prog&&S.prog!=&graphics&&S.prog->serial==graphics.serial&&S.cprog&&S.cprog!=&compute&&S.cprog->serial==compute.serial&&!S.rprog,"graphics and compute have separate initial bindings through host descriptors");
     for(unsigned i=0;i<NVN_RESOURCE_STAGES;i++)g_args_wrote[i]=g_args_seq;
     uint64_t graphics_gen=g_args_gen[0],compute_gen=g_args_gen[5];
-    bind(&rt,0x100);
+    bind_prog(&rt,0x100);
     CHECK(S.rprog&&S.rprog!=&rt&&S.rprog->serial==rt.serial&&S.prog->serial==graphics.serial&&S.cprog->serial==compute.serial,"RT stage identity binds only ray tracing");
     CHECK(g_args_gen[0]==graphics_gen&&g_args_gen[5]==compute_gen,"RT bind leaves raster/compute argument generations alone");
-    uint64_t rt_gen=g_args_gen[6];bind(&rt,0x100);
+    uint64_t rt_gen=g_args_gen[6];bind_prog(&rt,0x100);
     CHECK(g_args_gen[6]==rt_gen,"same RT bind does not dirty arguments again");
     for(unsigned i=0;i<3;i++) {
         int mask=(int[]){0x20,3,0x1ff}[i];
-        bind(&other,mask);
+        bind_prog(&other,mask);
         CHECK(S.rprog&&S.rprog->serial==other.serial&&S.cprog->serial==compute.serial&&S.prog->serial==graphics.serial,"nonnull RT identity wins before caller stage-mask intersection");
-        bind(&rt,0x100);
+        bind_prog(&rt,0x100);
     }
-    bind(&other,0);bind(NULL,0x100);
+    bind_prog(&other,0);bind_prog(NULL,0x100);
     CHECK(S.rprog&&S.rprog->serial==rt.serial&&S.cprog->serial==compute.serial&&S.prog->serial==graphics.serial,"zero mask and null RT mask leave RT state unchanged");
     prog_t missing={.serial=nvn_new_serial()},uninitialized={0},wrong=other;wrong.nstage=1;
-    bind(&missing,0x100);bind(&uninitialized,0x100);bind(&wrong,0x100);
+    bind_prog(&missing,0x100);bind_prog(&uninitialized,0x100);bind_prog(&wrong,0x100);
     CHECK(S.rprog&&S.rprog->serial==rt.serial,"missing serial or ordinary stage metadata cannot become RT identity");
-    bind(&graphics,3);bind(&compute,0x20);
+    bind_prog(&graphics,3);bind_prog(&compute,0x20);
     CHECK(S.rprog&&S.rprog->serial==rt.serial,"ordinary program binding preserves the RT program");
     mtl_queue_forget(780101);
     for(unsigned i=0;i<4;i++)mtl_prog_release(&(prog_t[]){graphics,compute,rt,other}[i]);
@@ -103,7 +103,7 @@ static void ownership(void) {
     queue_program_preserve(); // Already-owned descriptors must not add pins.
     mtl_queue_activate(780103);
     CHECK(!S.rprog&&!S.cprog&&!S.prog,"new queue starts with no RT/compute/raster program");
-    bind(&second_rt,0x100);queue_program_preserve();
+    bind_prog(&second_rt,0x100);queue_program_preserve();
     CHECK(S.rprog!=&second_rt&&S.rprog->serial==serial[6],"second queue independently owns the same RT serial");
     mtl_queue_activate(780102);
     CHECK(S.rprog->serial==serial[6]&&S.cprog->serial==serial[5],"queue restore keeps RT and compute bindings distinct");
@@ -117,8 +117,8 @@ static void ownership(void) {
 }
 static void forgotten(void) {
     prog_t rt=program(1),graphics=program(0),compute=program(0);
-    mtl_queue_activate(780104);bind(&graphics,3);bind(&compute,0x20);bind(&rt,0x100);
-    mtl_queue_activate(780105);bind(&graphics,3);bind(&compute,0x20);bind(&rt,0x100);
+    mtl_queue_activate(780104);bind_prog(&graphics,3);bind_prog(&compute,0x20);bind_prog(&rt,0x100);
+    mtl_queue_activate(780105);bind_prog(&graphics,3);bind_prog(&compute,0x20);bind_prog(&rt,0x100);
     h_nvnProgramFinalize((NVNprogram *)&rt);
     CHECK(!rt.magic,"public finalization invalidates the guest RT descriptor");
     CHECK(!S.rprog&&S.prog&&S.prog->serial==graphics.serial&&S.cprog&&S.cprog->serial==compute.serial,"finalize forgets active RT binding without changing other scopes");

@@ -1671,6 +1671,7 @@ def check_prereqs(env, xlate, mac=False):   # mac: a Mac-only build (PLATFORM 'm
     check_capstone()
     tools = {'xcodebuild': 'Xcode', 'xcodegen': 'brew install xcodegen', 'zstd': 'brew install zstd', 'make': 'Xcode', 'glslangValidator': 'brew install glslang'}   # glslang: an OpenGL game's shaders, checked before its capture
     if mac: del tools['xcodegen']
+    if mac and env.get('DM_PREBUILT'): del tools['xcodebuild'], tools['make']   # the host and the launcher are built ahead; `xcrun metal` comes from the same folder's stand-in (PATH)
     gone = [f'{t} ({how})' for t, how in tools.items() if not shutil.which(t, path=env['PATH'])]
     if gone: raise BuildError('tools not found: ' + ', '.join(gone))
     sdk_out = None if mac else check_ios_sdk(env)   # before the Metal check, whose message would blame the Metal toolchain
@@ -2496,6 +2497,7 @@ def provisional_modules(g, exe_dir, nros):
 
 def ensure_arm32_xlate(repo, dst_dir, logs):
     """Compile dm/tools/arm32_xlate.c on demand into dst_dir/arm32_xlate and reuse when inputs match."""
+    if ready := prebuilt('arm32_xlate'): return ready
     src = repo / 'dm/tools/arm32_xlate.c'
     hdr = repo / 'dm/host/arm32.h'
     exe = dst_dir / 'arm32_xlate'
@@ -2690,12 +2692,28 @@ def apple_silicon():
 HOST_DIRS = ('dm/host', 'dm/gfx', 'dm/gfx/nvn', 'dm/gfx/nvn/include', 'dm/gfx/tex', 'dm/gfx/vk', 'dm/gfx/gl')   # the folders the host's compile lines take their sources and headers from (dm/host/Makefile SRC, GFX)
 
 
+def prebuilt(name, env=os.environ):
+    """A program of a folder of programs built ahead (DM_PREBUILT), for a Mac without Xcode: dmhost (the universal Mac host), launcher (the app's own), mtl_arch, arm32_xlate. They were built from
+    this checkout by scripts/prebuild_mac.sh; None without the folder, and then each is compiled here as it always was"""
+    d = env.get('DM_PREBUILT')
+    if not d: return None
+    p = Path(d) / name
+    if not p.is_file(): raise BuildError(f'DM_PREBUILT names {d}, which has no {name}: build the folder with scripts/prebuild_mac.sh')
+    return p
+
+
 def build_mac_host(repo, out, env, logs, g):
     """The universal Mac host into out (dm/host/gen/dmhost, one shared object tree for all games) plus this profile's runtime game_profile.tsv beside it.
     Reused when the compile lines and their inputs (the source files of HOST_DIRS, the chain header dm/gfx/nvn/dmsh_chain.h among them, host_msl_gen.h, arm32_bridges_gen.h,
     libvpx, dav1d, opus, spirv_cross and third-party headers, the compiler and macOS SDK) match the last build and out is still the program it wrote. Profile-only edits update game_profile.tsv without recompiling the host."""
     if not apple_silicon(): raise BuildError('this step boots the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     host = repo / 'dm/host'
+    if ready := prebuilt('dmhost', env):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if not (out.is_file() and out.read_bytes() == ready.read_bytes()):
+            part = out.with_name(out.name + '.partial'); shutil.copyfile(ready, part); part.chmod(0o755); os.replace(part, out)
+        run([sys.executable, repo / 'dm/games/game.py', 'profile', g.id, out.with_name('game_profile.tsv')], logs / 'mac_host_make.log', env=env, cwd=host)
+        return out
     run(['make', '-s', f'GAME={g.id}', 'game_profile', 'host_headers', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a', 'gen/spirv_cross/libspirv_cross.a'], logs / 'mac_host_make.log', env=env, cwd=host)
     built = host / 'gen/dmhost'
     dry = subprocess.run(['make', '-n', '-B', 'CCACHE=', 'gen/dmhost'], env=env, cwd=host, capture_output=True, text=True)
@@ -4563,8 +4581,8 @@ int main(void) { @autoreleasepool { id<MTLDevice> d = MTLCreateSystemDefaultDevi
 
 def mac_gpu_arch(work, env, logs):
     """This Mac's GPU architecture as Metal names it (MTLDevice.architecture, e.g. applegpu_g14s for an M2 Max): the archive file the host opens in an app's pso/ (pso_bundle_open)"""
-    src, exe = work / 'tools/mtl_arch.m', work / 'tools/mtl_arch'
-    if not (exe.is_file() and src.is_file() and src.read_text() == MTL_ARCH_M):
+    src, exe = work / 'tools/mtl_arch.m', prebuilt('mtl_arch', env) or work / 'tools/mtl_arch'
+    if not env.get('DM_PREBUILT') and not (exe.is_file() and src.is_file() and src.read_text() == MTL_ARCH_M):
         src.parent.mkdir(parents=True, exist_ok=True); src.write_text(MTL_ARCH_M)
         run(['xcrun', 'clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', src, '-o', exe], logs / 'mtl_arch.log', env=env)
     r = subprocess.run([str(exe)], capture_output=True, text=True)
@@ -4583,6 +4601,7 @@ def mac_pso(py, repo, work, lib, g, gpus, env, logs, host=None):
     with --prewarm-host when --prebake is on), which the app carries as Resources/pso and the launcher hands to the host as DM_PSO_BUNDLE, as the iOS app does (docs/development.md,
     The pipeline archive made offline). gpus: --gpu / PSO_GPUS (empty: this Mac's GPU; none: no archive, the app builds what it needs on its first start). Made again only when its inputs
     change (pso_offline.py's cache). Returns the folder when it holds at least one .mtl4a archive with prebuilt.tsv, or None"""
+    if not gpus and env.get('DM_PREBUILT'): gpus = 'none'   # metal-tt is Xcode's; the app builds its bases on its first start
     if gpus == 'none': say('pipeline archive: none (--gpu none): the app builds the pipeline bases on its first start'); return None
     if gpus and not gamemod.valid_gpu_list(gpus): raise BuildError(f'--gpu / PSO_GPUS takes GPU architectures such as g14s, or none: {gpus}')
     try: here = mac_gpu_arch(work, env, logs)

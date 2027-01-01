@@ -37,7 +37,8 @@ static tex_t mk(uint32_t fmt, uint32_t w, uint32_t h) {
 }
 static void pass(chain *c, int n, const tex_t *c0, const tex_t *c1, const tex_t *d, float depth) {
     p_set_rt *r = emit(c, OP_SET_RT, sizeof *r); r->n = n; r->color[0] = c0; r->color[1] = c1; r->depth = d;
-    for (int i = 0; i < n; i++) { p_clear_color *k = emit(c, OP_CLEAR_COLOR, sizeof *k); *k = (p_clear_color){i, 0xf, {0.25f, 0.5f, 0.75f, 1}}; }
+    static int turn; float red = (float)(++turn % 200) / 255;   // a new colour each time: a clear to the value a target already holds is left out
+    for (int i = 0; i < n; i++) { p_clear_color *k = emit(c, OP_CLEAR_COLOR, sizeof *k); *k = (p_clear_color){i, 0xf, {red, 0.5f, 0.75f, 1}}; }
     if (d && depth >= 0) { p_clear_ds *k = emit(c, OP_CLEAR_DS, sizeof *k); *k = (p_clear_ds){depth, 1, 0, 0}; }
 }
 // The result's texels: how many are not (a visibility in 0..1, the key `key`)
@@ -235,7 +236,7 @@ static int ssgi_main(void) {
     CHECK(g_nxr_gi_runs == 1 && g_nxr_ao_runs == 1 && g_nxr_gi_valid && !g_nxr_gi_stale, "one run in the frame, after the occlusion's one, when the reader's pass opened: not when the lit pass opened, there being no lit scene yet (%llu runs, %llu of the occlusion)", (unsigned long long)g_nxr_gi_runs, (unsigned long long)g_nxr_ao_runs);
     int fmt_ok = 1; for (int i = 0; i < NXR_GI_TARGETS; i++) fmt_ok = fmt_ok && g_nxr_gi_t[i] && g_nxr_gi_t[i].width == 128 && g_nxr_gi_t[i].height == 72 && g_nxr_gi_t[i].pixelFormat == (i < 3 ? MTLPixelFormatRGBA16Float : MTLPixelFormatR16Float);
     CHECK(fmt_ok, "five targets of half the scene depth's size, three RGBA16Float and two R16Float");
-    CHECK(g_nxr_cur[NXR_SLOT_HALF_GI - 1] == g_nxr_gi_t[1 + g_nxr_gi_cur].gpuResourceID._impl && g_nxr_cur[NXR_SLOT_HALF_GI - 1] != g_nxr_fb_rid[6] && g_nxr_cur[NXR_SLOT_HALF_PREV - 1] == g_nxr_fb_rid[5] && g_nxr_fb_rid[5], "fragment texture slot 7 holds the result; slot 6, whose switch is off, its stand-in");
+    CHECK(g_nxr_cur[NXR_SLOT_HALF_GI - 1] == g_nxr_gi_rid && g_nxr_gi_rid && g_nxr_cur[NXR_SLOT_HALF_GI - 1] != g_nxr_fb_rid[6] && g_nxr_cur[NXR_SLOT_HALF_PREV - 1] == g_nxr_fb_rid[5] && g_nxr_fb_rid[5], "fragment texture slot 7 holds the result; slot 6, whose switch is off, its stand-in");
     CHECK(px[0] == 128 && px[2] == 128, "the reader's draw sees a texture in slot 7 and the occlusion in slot 5, slot 6 a stand-in (pixel %u %u %u)", px[0], px[1], px[2]);
     CHECK(cnt == 1 && !differ && !litn && px[1] == 16 && px[3] == 128, "the result holds one frame everywhere and no bounce: a wall facing the camera sends none back (count %g, %d texels differ, %d lit; pixel %u %u)", cnt, differ, litn, px[1], px[3]);
     // frames 2 to 5: the camera drifts; the pairs are written in turn and the count goes up
@@ -379,6 +380,7 @@ static int grass_main(void) {
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
+    setenv("DM_NVN_LAZY_CLEAR", "0", 1);   // the frames here are clears without draws, which would otherwise wait for a pass that needs them
     if (argc > 1 && !strcmp(argv[1], "grass")) return grass_main();
     if (argc > 1 && !strcmp(argv[1], "temporal")) return temporal_main();
     if (argc > 1 && !strcmp(argv[1], "ssgi")) return ssgi_main();
@@ -405,24 +407,23 @@ int main(int argc, char **argv) { @autoreleasepool {
     submit(f2.p);
     CHECK(g_nxr_ao_runs == 2, "a new frame computes it again (%llu runs)", (unsigned long long)g_nxr_ao_runs);
     if (g_nxr_ao_t[1]) CHECK(!bad_texels(0.25f, &w, &h), "and it is of the new frame's depth (key 0.25)");
-    // frame 3: the scene depth's pass twice with a reading pass between and no draw anywhere: the host lands waiting clears of the same targets as one pass, so
-    // this is two passes and one run, of the depth as last written (a depth write between two reading passes needs a draw, which needs a game's shaders)
+    // frame 3: the scene depth's pass twice with a reading pass after each: the depth changed between them, so each reading pass gets a run of its own
     mtl_set_frame(3);
     chain f3 = {{0}, 0}; pass(&f3, 2, &ga, &gb, &dep, 0.5f); pass(&f3, 1, &out, NULL, NULL, -1); pass(&f3, 2, &ga, &gb, &dep, 0.75f); pass(&f3, 1, &out, NULL, NULL, -1); emit(&f3, OP_END, 0);
     submit(f3.p);
-    CHECK(g_nxr_ao_runs == 3, "one run for the frame (%llu runs)", (unsigned long long)g_nxr_ao_runs);
+    CHECK(g_nxr_ao_runs == 4, "a run for each depth of the frame (%llu runs)", (unsigned long long)g_nxr_ao_runs);
     if (g_nxr_ao_t[1]) CHECK(!bad_texels(0.75f, &w, &h), "the last one is of the depth as last written (key 0.75)");
     // frame 4: a scene depth of another, odd size: the targets are made again
     mtl_set_frame(4);
     chain f4 = {{0}, 0}; pass(&f4, 2, &ga2, &gb2, &dep2, 0.5f); pass(&f4, 1, &out2, NULL, NULL, -1); emit(&f4, OP_END, 0);
     submit(f4.p);
-    CHECK(g_nxr_ao_runs == 4, "another scene depth: computed (%llu runs)", (unsigned long long)g_nxr_ao_runs);
+    CHECK(g_nxr_ao_runs == 5, "another scene depth: computed (%llu runs)", (unsigned long long)g_nxr_ao_runs);
     if (g_nxr_ao_t[1]) { int bad = bad_texels(0.5f, &w, &h); CHECK(w == 161 && h == 91 && !bad, "the targets follow the scene depth's size, 322x182 -> %ux%u, and every texel is written (%d are not)", w, h, bad); }
     // frame 5: no scene depth yet when the only pass opens: the stand-in
     mtl_set_frame(5);
     chain f5 = {{0}, 0}; pass(&f5, 1, &out, NULL, NULL, -1); emit(&f5, OP_END, 0);
     submit(f5.p);
-    CHECK(g_nxr_ao_runs == 4 && !g_nxr_depth && g_nxr_cur[NXR_SLOT_HALF_AO - 1] == g_nxr_fb_rid[4], "a frame with no scene depth: nothing computed, the slot holds the 1x1 stand-in");
+    CHECK(g_nxr_ao_runs == 5 && !g_nxr_depth && g_nxr_cur[NXR_SLOT_HALF_AO - 1] == g_nxr_fb_rid[4], "a frame with no scene depth: nothing computed, the slot holds the 1x1 stand-in");
     // DM_HALF_RES_AO_FS: only a named fragment shader's draw asks for it, and only while there is no current result
     { NvShader *fs = [NvShader new]; strlcpy(fs->key, "765f636b8206e97c", sizeof fs->key); NvShader *other = [NvShader new]; strlcpy(other->key, "00d7aca292898f19", sizeof other->key);
       NvProg *pr = [NvProg new]; pr->sh[1] = fs; NvProg *po = [NvProg new]; po->sh[1] = other;

@@ -868,7 +868,8 @@ int main(void) { @autoreleasepool {
 
     // Compact NvShader size, lazy c[1] materialization / zero-bank sharing / content dedup, and ae==nil argument length.
     {
-        EXPECT_EQ("NvShader compact instance size <= 2048 bytes", 1, class_getInstanceSize([NvShader class]) <= 2048);
+        // 2048 upstream; this engine keeps 112 bytes more a shader (added steps, camera rows, texture overrides)
+        EXPECT_EQ("NvShader compact instance size <= 2304 bytes", 1, class_getInstanceSize([NvShader class]) <= 2304);
 
         // Compact g_shmap table parses bytes without populating g_shmap dictionary, while explicit overrides in g_shmap win.
         NSMutableDictionary *saved_shmap = g_shmap;
