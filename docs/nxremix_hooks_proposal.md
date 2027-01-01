@@ -369,7 +369,7 @@ Not done: the bounce reads this frame's lit scene, not last frame's reprojected,
 
 `<keys>~p<n>` (Mac `DM_CTL`, player 1): the press is read by exactly n rounds of the game's own input reads, then let go, and the line returns once a round has read it let go. Two such lines are two presses with at least one round between them, whatever the wall clock, the frame rate and the deterministic clock do.
 
-Why it exists: on Three Houses' Save List, presses held in seconds moved several rows or none, and frame-counted presses did nothing (the recipe's Phase 5 report). Read from the game's code ([its note](../dm/games/010055D009F78000/README.md#services), and the reference entry [A press that only the first of a game's two reads saw](reference/services.md#a-press-that-only-the-first-of-a-games-two-reads-saw)):
+Why it exists: on Three Houses' Save List, presses held in seconds moved several rows or none, and frame-counted presses did nothing (the recipe's Phase 5 report). Read from the game's code ([its note](../dm/games/010055D009F78000/README.md#services), and the reference entry A press that only the first of a game's two reads saw (on `nxremix-p6-shape` only)):
 
 - KTGL reads the controller in each update of its main thread, twice (two call sites), and counts holds in updates: a trigger on the press, a repeat when a hold passes 11 updates and then every 5th, a click when a hold of 1 to 3 updates ends. Updates are not presented frames: the render thread presents on its own.
 - The host handed a press that began and ended between two updates to the first of the two reads only, and the game's buttons come from the second. That is fixed for every kind of press (`round_begin`): each reading place sees each latched press once.

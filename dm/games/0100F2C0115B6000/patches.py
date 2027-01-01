@@ -537,8 +537,8 @@ _space_codes = (   # what, the code, the constant's index in it
 # two of each: a list made as tall as the space (str of 1080 to a pane's height), and the seven tests of a map icon against (-960, -540, 960, 540), the register left out
 _list_code = (0xb40000c0, 0x52a890e8, 0xb9005408, 0x39416008, 0x321c0108, 0x39016008)
 _icon_code = (0x1e222000, 0x1e270102, 0x52b880e8, 0x1e22a402, 0x1e270100, 0x52a880e8, 0x1e209428, 0x1e270100)
-_ICON_TESTS, _LISTS = 7, 2
-_space_names = tuple(c[0] for c in _space_codes) + tuple(f'list {i}' for i in range(_LISTS)) + tuple(f'icon test {i}, {e}' for i in range(_ICON_TESTS) for e in ('bottom', 'top'))
+_icon_tests, _lists = 7, 2
+_space_names = tuple(c[0] for c in _space_codes) + tuple(f'list {i}' for i in range(_lists)) + tuple(f'icon test {i}, {e}' for i in range(_icon_tests) for e in ('bottom', 'top'))
 
 
 def _find_all(module, code, count, what, register=False):
@@ -562,8 +562,8 @@ def _locate_screen_shape(module):
     others = {what: find_code(module, code, 'the ' + what) + 4 * i for what, code, i, _ in _size_codes}
     camera, ratio = find_code(module, _camera_code, 'a camera copied into its projection'), find_code(module, _ratio_code, 'the default ratio of the cameras')
     for what, code, i in _space_codes: others[what] = find_code(module, code, what) + 4 * i
-    for i, a in enumerate(_find_all(module, _list_code, _LISTS, 'a list as tall as the screen')): others[f'list {i}'] = a + 4
-    for i, a in enumerate(_find_all(module, _icon_code, _ICON_TESTS, 'a map icon on the screen', register=True)): others[f'icon test {i}, bottom'], others[f'icon test {i}, top'] = a + 8, a + 20
+    for i, a in enumerate(_find_all(module, _list_code, _lists, 'a list as tall as the screen')): others[f'list {i}'] = a + 4
+    for i, a in enumerate(_find_all(module, _icon_code, _icon_tests, 'a map icon on the screen', register=True)): others[f'icon test {i}, bottom'], others[f'icon test {i}, top'] = a + 8, a + 20
     if struct.unpack_from('<I', module.image, adrp_add_target(module.image, ratio + 0x24))[0] != 0x3fe38e3b: raise MatchError('the default ratio of the cameras is not 1.777778')
     # atanf by its name; the library's entries stand beside the sinf the camera's code calls
     sinf = camera + 0x30 + _signed(word(camera + 0x30) & 0x3ffffff, 26) * 4
@@ -603,13 +603,13 @@ def stub_screen_shape(ctx):
         emit(B(here(), off + 4)); put(off, [B(off, start)], f'screen shape: {what}, in the taller space')
 
 
-_REVIEWED_SPACE = {**{what: code[i] for what, code, i in _space_codes}, **{f'list {i}': 0x52a890e8 for i in range(_LISTS)},      # 1.4.3
-                   **{f'icon test {i}, {e}': (0x52b880e0 if e == 'bottom' else 0x52a880e0) | (10 if i == 0 else 8) for i in range(_ICON_TESTS) for e in ('bottom', 'top')}}
+_reviewed_space = {**{what: code[i] for what, code, i in _space_codes}, **{f'list {i}': 0x52a890e8 for i in range(_lists)},      # 1.4.3
+                   **{f'icon test {i}, {e}': (0x52b880e0 if e == 'bottom' else 0x52a880e0) | (10 if i == 0 else 8) for i in range(_icon_tests) for e in ('bottom', 'top')}}
 MATCH_STUBS = {'main': [
     {'name': 'screen shape',
      'anchor': "the output's size, the cameras' default ratio and angle, and the constants of the layouts' space",
      'others': tuple(c[0] for c in _size_codes) + _space_names + ('ratio', 'tanf', 'atanf'), 'locate': _locate_screen_shape, 'stub': stub_screen_shape,
-     'reviewed': [_REVIEWED_SPACE]},   # 1.4.3
+     'reviewed': [_reviewed_space]},   # 1.4.3
     {'name': 'frame handed over before the wait for the last one',
      'anchor': "the main loop's wait for the GPU and its wake of the presentation thread",
      'others': ('wake',), 'locate': _locate_hand_over, 'stub': stub_hand_over,
