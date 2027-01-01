@@ -489,8 +489,19 @@ static void install_fps_state(module_t *m) {
 }
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
+// DM_SCREEN_ASPECT for a build without a state page: a recipe that patched the game to draw another shape (Fire Emblem: Three Houses at 1920x1200) needs only the present to know it.
+// It counts for textures and crops of that shape alone (nvn_mtl.m present_shape), so an unpatched game stays 16:9
+static void screen_shape_no_stubs(void) {
+    const char *as = getenv("DM_SCREEN_ASPECT");
+    if (!as || !*as || !strcmp(as, "0") || !strcmp(as, "auto")) return;
+    char *end; float a = strtof(as, &end);
+    if (end == as || *end || !(a >= 1.3f && a < 1.77f)) { LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from 1.3 to 1.77; keeping 16:9", as); return; }
+    uint32_t h = (uint32_t)(1920.0f / a + 0.5f);
+    extern void mtl_present_screen(uint32_t w, uint32_t h); mtl_present_screen(1920, h);
+    LOG("screen shape %.3f: a picture of 1920x%u's shape is shown in it (DM_SCREEN_ASPECT; this build has no screen-shape stubs)", a, h);
+}
 void dm_fps_state_apply(void) {
-    if (!dm_fps_state) return;
+    if (!dm_fps_state) { screen_shape_no_stubs(); return; }
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     // The step's unit, before the target: 120 (ticks of 1/120 s) for a stub that takes them, fixed for the run (nvn_fstep.h FSTEP_UNIT_OFF); 0 = vsyncs of 1/60 s
     uint32_t unit = g_fstep_t120 ? 120 : 0; __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_UNIT_OFF), unit, __ATOMIC_RELAXED);
