@@ -1,5 +1,6 @@
 """Follow ARM BLX-immediate calls into Thumb code. Normalize ordinary Thumb
 instructions to ARM for arm32_xlate, keeping the original PCs for interworking."""
+import os
 import re
 import struct
 import subprocess
@@ -105,6 +106,7 @@ def records(seen):
         for word in (code if isinstance(code, list) else [code]):
             lines.append(f'.long {pc}, {kind}, {arg}')
             lines.append(f'.long {word}' if isinstance(word, int) else word)
+    if os.environ.get('DM_PREBUILT'): sys.exit('[RED] arm32_thumb: this 32-bit game has Thumb code, which Xcode\'s assembler translates, and this Mac has no Xcode')   # clang would open the window that installs it
     # The assembler input has no symbols or relocations. Read the ELF32 .text section.
     elf = subprocess.run(['clang', '-target', 'armv7-none-eabi', '-march=armv8-a', '-mfpu=neon-fp-armv8',
                         '-x', 'assembler', '-c', '-o', '-', '-'], input='\n'.join(lines).encode(), stdout=subprocess.PIPE, check=True).stdout

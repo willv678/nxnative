@@ -60,6 +60,9 @@ def _source_digest(files):
 
 
 def _build_dylib():
+    if ready := os.environ.get('DM_PREBUILT'):   # a Mac without Xcode: made ahead (scripts/prebuild_mac.sh)
+        if not (lib := Path(ready) / 'lzham.dylib').is_file(): raise ValueError(f'DM_PREBUILT names {ready}, which has no lzham.dylib: build the folder with scripts/prebuild_mac.sh')
+        return lib
     files = source_files()
     cpps = [str(p) for p in files if p.suffix == '.cpp']
     if not API_SOURCE.is_file() or len(cpps) < 2:

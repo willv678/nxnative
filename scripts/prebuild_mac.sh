@@ -14,6 +14,9 @@ cp "$REPO/dm/host/gen/dmhost" "$OUT/dmhost"
 MIN=$(sed -n 's/^MACOS_MIN := *//p' "$REPO/dm/mac/min_os.mk")
 xcrun clang -O2 -Wall -Wextra -Wno-unused-function "-mmacosx-version-min=$MIN" "-I$REPO/dm/host" "$REPO/dm/tools/arm32_xlate.c" -o "$OUT/arm32_xlate"
 for c in yaz0 nvn_arch_trim; do src=$(find "$REPO/dm/gfx" -name "$c.c" | head -1); xcrun clang -arch arm64 -O2 -shared "-mmacosx-version-min=$MIN" -o "$OUT/$c.dylib" "$src"; done   # dm/tools/native_c.py
+T=$REPO/dm/gfx/tools; L=$REPO/dm/third_party/lzham   # archives of TT Games (dm/gfx/tools/lzham.py) and Serious Engine shaders (vk_gro.py)
+xcrun clang++ -arch arm64 -O2 -fno-strict-aliasing -DNDEBUG -fPIC -shared -w "-mmacosx-version-min=$MIN" "-I$L/include" "-I$L/lzhamdecomp" "$L"/lzhamdecomp/*.cpp "$T/lzham_api.cpp" -o "$OUT/lzham.dylib"
+xcrun clang++ -arch arm64 -std=c++11 -O2 "-mmacosx-version-min=$MIN" "$T/smolv/decode.cpp" "$T/smolv/smolv.cpp" -o "$OUT/smolv_decode"
 cd "$REPO" && PYTHONPATH="$REPO/dm/mac:$REPO/dm/tools:$REPO/scripts" "${PYTHON:-python3}" - "$OUT" "$MIN" <<'PY'
 import subprocess, sys, tempfile
 from pathlib import Path

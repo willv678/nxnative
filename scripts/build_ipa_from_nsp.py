@@ -1676,7 +1676,7 @@ def check_prereqs(env, xlate, mac=False):   # mac: a Mac-only build (PLATFORM 'm
     if gone: raise BuildError('tools not found: ' + ', '.join(gone))
     sdk_out = None if mac else check_ios_sdk(env)   # before the Metal check, whose message would blame the Metal toolchain
     mtl_sdk = 'macosx' if mac else 'iphoneos'
-    check_sdk_version(env, mtl_sdk, sdk_out)   # --allow-other-metal only takes another Metal compiler: an older SDK still cannot compile the host
+    if not (mac and env.get('DM_PREBUILT')): check_sdk_version(env, mtl_sdk, sdk_out)   # (nothing is compiled against an SDK with a host built ahead) --allow-other-metal only takes another Metal compiler: an older SDK still cannot compile the host
     mtl = subprocess.run(['xcrun', '-sdk', mtl_sdk, 'metal', '--version'], capture_output=True, text=True, env=env)   # Xcode 26 and later install the Metal toolchain separately
     if mtl.returncode:
         mtl = subprocess.run(['xcrun', '--kill-cache', '-sdk', mtl_sdk, 'metal', '--version'], capture_output=True, text=True, env=env)
@@ -3857,7 +3857,8 @@ def spirv_cross(repo, env=None):   # resolve the same selection the shader tools
 
 
 def toolchain(repo, env=None):   # Metal is a separate Xcode download: its version and SDK must invalidate reuse too
-    return (('cmd', ['xcodebuild', '-version']), ('files', [spirv_cross(repo, env)]),
+    xcode = () if (os.environ if env is None else env).get('DM_PREBUILT') else (('cmd', ['xcodebuild', '-version']),)   # without Xcode, asking for it opens macOS's window that installs the developer tools
+    return (*xcode, ('files', [spirv_cross(repo, env)]),
             *(('tool', ['xcrun', '-sdk', sdk, *args]) for sdk in ('macosx', 'iphoneos')   # 'tool': without the machine's lines (InstalledDir, Target), as the per-shader keys take it
               for args in (['metal', '--version'], ['metallib', '--version'], ['--show-sdk-version'], ['--show-sdk-build-version'])))
 

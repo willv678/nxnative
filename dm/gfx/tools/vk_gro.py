@@ -36,12 +36,17 @@ def is_shader_archive(path, head):
 
 def shader_modules(path):
     with tempfile.TemporaryDirectory(prefix='smolv-') as tmp:
-        decoder = Path(tmp) / 'decode'
-        build = subprocess.run(['xcrun', '--sdk', 'macosx', 'clang++', '-std=c++11', '-O2',
-                                SMOLV / 'decode.cpp', SMOLV / 'smolv.cpp', '-o', decoder],
-                               capture_output=True, text=True)
-        if build.returncode:
-            raise ValueError(f'SMOL-V decoder: {build.stderr.strip()}')
+        ready = os.environ.get('DM_PREBUILT')   # a Mac without Xcode: made ahead (scripts/prebuild_mac.sh)
+        decoder = Path(ready or tmp) / ('smolv_decode' if ready else 'decode')
+        if ready:
+            if not decoder.is_file():
+                raise ValueError(f'SMOL-V decoder: DM_PREBUILT names {ready}, which has no smolv_decode')
+        else:
+            build = subprocess.run(['xcrun', '--sdk', 'macosx', 'clang++', '-std=c++11', '-O2',
+                                    SMOLV / 'decode.cpp', SMOLV / 'smolv.cpp', '-o', decoder],
+                                   capture_output=True, text=True)
+            if build.returncode:
+                raise ValueError(f'SMOL-V decoder: {build.stderr.strip()}')
         with (open(path, 'rb') as source, zipfile.ZipFile(source) as archive,
               subprocess.Popen([decoder], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc):
             stdin, stdout = proc.stdin, proc.stdout
