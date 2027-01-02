@@ -4247,6 +4247,13 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `test_indexed_blend_and_program_binary` in `dm/gfx/tests/t_gl_imports.m` (`make -C dm/gfx/tests GAME=010014E00DB56000 check_t_gl_imports gl-imports-cpu`) verifies entry points and `gl_aliases.h` lookups, indexed vs broadcast blend state and queries, a 2-attachment MRT draw with distinct per-buffer blending read back on Metal under `MTL_DEBUG_LAYER=1`, null-pointer `glGet*v` calls, and program-binary fallback errors.
 - **Found on:** Asphalt 9: Legends (`01007B000C834000`, `3.2.2d`, OpenGL ES 3.2, PR `#4749`): entering Offline Mode calls `glDisablei(GL_BLEND, ...)` across MRT passes and probes `glGetProgramBinary` and compressed-format queries.
 
+### A larger render target hangs the GPU: shaders that count in pixels
+
+- **Symptom:** with `DM_TARGET_SCALE` above 1 the log says `Caused GPU Hang Error` when the first 3D scene starts, and the host stops. At 1 the game runs.
+- **Cause:** the game keeps a list of lamps for each tile of its own 1600x900 picture, and a pixel shader finds its tile from its position. In a larger target that runs past the lists, the end mark is never read, and the loop does not end.
+- **Fix:** the host hands pixel shaders 1 / the pass's factor (`nvn_descriptors.inc`, third word of the block at buffer 28), and NXRemaster's shader patcher `pixel_scale` multiplies the position by it. The translator does not do this itself yet (open): with the game's own shaders, leave the factor at 1.
+- **Found on:** [ASTRAL CHAIN](../../dm/games/01007300020FA000/README.md) 1.0.1, 586 pixel shaders.
+
 ### Render targets larger than the game asked for
 
 - **Symptom:** a game whose own resolution is fixed stays at it on a larger screen: Bayonetta draws 1280x720 and is stretched to 1440p. Changing the size in the game's code is a search per game, and its interface can use the same numbers as its 3D view (there, a half-size interface).

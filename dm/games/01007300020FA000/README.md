@@ -52,6 +52,7 @@ Validation on the M4 Pro:
 
 ## Found on this game
 
+- [A larger render target hangs the GPU: shaders that count in pixels](../../../docs/reference/rendering.md#a-larger-render-target-hangs-the-gpu-shaders-that-count-in-pixels)
 - [Frame-step state with a front patch area](../../../docs/reference/rewriter.md#frame-step-state-with-a-front-patch-area).
 - [Jump tables proved over control flow](../../../docs/reference/rewriter.md#jump-tables-proved-over-control-flow): `main+0x6db1b4` sits behind `x17` tables indexed by `lsr x17,x11,#32; cmp w17,#5`, and its own guard on `w12 - 2` is joined from four blocks of a loop; shifts bound their result and widening keeps the parts that held.
 - [PKZ version 1 archives](../../../docs/reference/shaders.md#pkz-version-1-archives).
