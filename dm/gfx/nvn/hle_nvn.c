@@ -3896,6 +3896,7 @@ static int fps_60_free(void) {
 static int fps_free_hz(void) { return nvn_fstep_target(dm_fps_state) > 60 ? 120 : 60; }   // the most frames a second the free rate shows
 static int fps_free(void) {
     if (!dm_fps_state || nvn_fstep_target(dm_fps_state) < (fps_60_free() ? 60 : 61) || dm_movie_hz() || thermal_capped()) return 0;
+    if (__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED)) return 0;   // a step the game fixes itself (a scene in steps of 1/30 s): held that long, or it plays too fast
     if (!mtl_has_window()) return 1;
     int hz = dm_low_power_now() ? 60 : front_screen_capable_fps(); if (hz <= 0) hz = mtl_display_hz();
     return hz >= 120;
@@ -4091,7 +4092,7 @@ static void present_cfg(const win_t *o) {
     LOG("[nvn] present tick %d Hz, interval mode %s (%s; present interval set by the game %d; %s)", g_hz, g_display_mode ? "display (one frame per tick, a cut)" : "game (original semantics)",
         m ? "DM_PRESENT_INTERVAL" : "game profile present_interval", o->interval, scr > 0 ? "window" : "no window");
 }
-static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : game_itv(o); }   // vsyncs per frame that presentation follows
+static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode || fps_free() ? 1 : game_itv(o); }   // vsyncs per frame that presentation follows; a free rate shows a frame when it is ready, whatever interval the game set (ASTRAL CHAIN: 2, 60 fps of 120)
 // Present interval 0 swaps without waiting for a vsync on Horizon: the window's acquire waits only for a texture the display has let go of, the display shows the newest frame at each
 // vsync, and the game paces itself (or runs as fast as it can; the Switch's unlocked-frame-rate mods set interval 0 to go past 60). The acquire took it as 1 and waited a display
 // tick each frame. Ori and the Blind Forest: Definitive Edition sets Unity's vSyncCount to 0 only for its shader prewarm behind the first loading screen and back to 1 after it: the

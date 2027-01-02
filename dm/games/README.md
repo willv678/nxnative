@@ -74,7 +74,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [ACE COMBAT 7: SKIES UNKNOWN DELUXE EDITION (cartridge)](010039301B7E0000/README.md) | `010039301B7E0000` | 1.0.0 (provisional Mac profile) | 15.3.2 | Unreal Engine 4.18.2, trueSKY, CRIWARE, Wwise | NVN | [60 fps target](010039301B7E0000/README.md#frame-rate) |
 | [Advance Wars 1+2: Re-Boot Camp](0100300012F2A000/README.md) | `0100300012F2A000` | 1.0.0 (base) | 10.4.1 | Unity 2020.2.1f3 IL2CPP | NVN | <!-- frame-rate-note --> [60 fps mode](0100300012F2A000/README.md#frame-rate) |
 | [AI: THE SOMNIUM FILES](010089B00D09C000/README.md) | `010089B00D09C000` | 1.0.1 | 6.4.2 | Unity 2017.4.17f1 IL2CPP | NVN | — |
-| [ASTRAL CHAIN](01007300020FA000/README.md) | `01007300020FA000` | 1.0.1 | 6.4.0 | PlatinumGames' engine | NVN | [60 fps target](01007300020FA000/README.md#frame-rate) |
+| [ASTRAL CHAIN](01007300020FA000/README.md) | `01007300020FA000` | 1.0.1 | 6.4.0 | PlatinumGames' engine | NVN | 60 fps target, [120 fps option](01007300020FA000/README.md#frame-rate) |
 | [AI: THE SOMNIUM FILES - nirvanA Initiative](0100713016CCC000/README.md) | `0100713016CCC000` | 1.0.2 | 13.3.5 | Unity 2020.3.30f1 IL2CPP | NVN | — |
 | [Alan Wake Remastered](0100623017A58000/README.md) | `0100623017A58000` | 1.0.1 | 13.3.0 | Remedy, Havok, FMOD | NVN | [60 fps target](0100623017A58000/README.md#frame-rate) |
 | [Alba: A Wildlife Adventure](01007FB013B10000/README.md) | `01007FB013B10000` | 1.2.3 (base, Mac opening verified) | 10.4.1 | Unity 2019.4.13f1 IL2CPP, Wwise, FMOD | NVN | [60 fps target](01007FB013B10000/README.md#frame-rate) |

@@ -62,7 +62,7 @@ def frame_step(ctx):
     # epilogue restores d8/x19/x20/x21. s0/s1/s2 and x8/x16/x17 are scratch here.
     core = ctx.here(); ctx.emit(ADRP(16, core, ctx.state))
     for i, w in enumerate(clock):
-        if i == 22: w = B(ctx.here(), 0x8a9570) | 0x80000000  # game's positive speed override
+        if i == 28: w = B(ctx.here(), 0x8a9570) | 0x80000000  # game's positive speed override
         elif i == len(clock) - 1: w = B(ctx.here(), 0x91dcb4)  # timestamp and epilogue
         ctx.emit(w)
     targets = {0xa0e7d0: core, 0xa0e828: core}
@@ -110,11 +110,17 @@ clock = (
     0x1e27d001,  # fmov s1, #30.00000000
     0x1e212821,  # fadd s1, s1, s1
     0x1e201820,  # fdiv s0, s1, s0
-    0x1e390011,  # fcvtzu w17, s0
+    0x1e290011,  # fcvtpu w17, s0: rounded up, so a target above 60 starts with one vsync and never with a step of 0
     0x1e230228,  # ucvtf s8, w17
     0x1e2c1001,  # fmov s1, #0.50000000
     0x1e210908,  # fmul s8, s8, s1
-    0x34000115,  # cbz w21, #0x68
+    0x340000d5,  # cbz w21, +6: a fixed-step cinematic keeps its two vsyncs
+    0xbd404600,  # ldr s0, [x16, #0x44]: a free rate above 60 (nvn_fstep.h FSTEP_FREE_OFF), frames a second
+    0x1e202008,  # fcmp s0, #0.0
+    0x5400006d,  # b.le +3: none
+    0x1e27d001,  # fmov s1, #30.00000000
+    0x1e201828,  # fdiv s8, s1, s0: this frame in steps of 1/30 s
+    0x34000115,  # cbz w21, +8
     0xf9401a08,  # ldr x8, [x16, #0x30]
     0x8b314108,  # add x8, x8, w17, uxtw
     0xf9001a08,  # str x8, [x16, #0x30]

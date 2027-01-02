@@ -92,6 +92,17 @@ class Timing(unittest.TestCase):
         self.assertEqual(self.read32(self.state+4), 0)
         self.assertEqual(self.read32(self.state+0x24), 0)
 
+    def test_a_free_rate_steps_by_the_time_that_passed(self):
+        self.u.mem_write(self.state, struct.pack('<f', 120))
+        self.assertEqual(self.step(0)[0], 0.5)   # before the host has measured a frame
+        for rate in (120, 90, 75):
+            self.u.mem_write(self.obj+0xd4, bytes(4)); self.u.mem_write(self.state+0x44, struct.pack('<f', rate))
+            total = dts = 0
+            for _ in range(rate):
+                dt, ticks = self.step(0); dts += dt; total += ticks
+            self.assertAlmostEqual(dts, 30, places=3); self.assertIn(total, (29, 30))   # one second; the last tick may be a rounding away
+        self.assertEqual(self.step(0, False)[0], 1.0)   # a fixed-step cinematic takes no free rate
+
     def test_initial_step_follows_target(self):
         self.assertEqual(self.step(0), (0.5, 0))
         self.u.mem_write(self.state, struct.pack('<f', 30))
