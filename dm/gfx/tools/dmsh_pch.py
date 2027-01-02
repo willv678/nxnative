@@ -5,9 +5,10 @@
 # The translated source stays as it was: the header only adds the two includes the sources start with and completes classes, and declares no name. A class left out of CLASSES costs only its
 # time. The output is byte-identical (checked on a shader of every kind in make(), so a compiler that behaves otherwise builds without the header), so -include-pch is not in the compile records
 # (dmsh_build.py MAC_RECORD, ios_metal.RECORD), and like dmsh_mtlcache.py this file is not part of the chain version: it never changes the code in an output, it only makes one faster and keeps the source's name out of it (_run).
+# DM_METAL_SERVE=1 (a Mac without Xcode): a compiler that stays is asked instead of a new one each time (Served).
 # One header per compile convention, made at the first compile of a process (about 2 s) and removed when it ends. Environment: DMSH_PCH=0 compiles without it.
 import atexit, os, shutil, subprocess, sys, tempfile, threading
-from typing import cast
+from typing import Any, cast
 
 SAMPLED = ('texture2d', 'texture2d_array', 'texture3d', 'texturecube', 'texturecube_array', 'depth2d', 'depth2d_array', 'depthcube', 'depthcube_array')
 WRITTEN = ('texture2d', 'texture2d_array', 'texture3d')
@@ -33,6 +34,13 @@ if hasattr(os, 'register_at_fork'):
     os.register_at_fork(after_in_child=_reset_spawn_lock)
 
 
+def spawn_start(args, **kwargs):
+    if not kwargs.get('pass_fds'):
+        kwargs.setdefault('close_fds', False)
+    with _spawn_lock:
+        return subprocess.Popen(args, **kwargs)
+
+
 def spawn_run(args, *, input=None, capture_output=False, timeout=None, check=False, **kwargs):
     """Run a child process with posix_spawn on macOS (close_fds=False) without leaking pipes across threads.
     CPython falls back to fork_exec on macOS whenever close_fds=True (_HAVE_POSIX_SPAWN_CLOSEFROM is False).
@@ -47,10 +55,10 @@ def spawn_run(args, *, input=None, capture_output=False, timeout=None, check=Fal
             raise ValueError('stdout and stderr arguments may not both be used with capture_output.')
         kwargs['stdout'] = subprocess.PIPE
         kwargs['stderr'] = subprocess.PIPE
-    if not kwargs.get('pass_fds'):
-        kwargs.setdefault('close_fds', False)
-    with _spawn_lock:
-        proc = subprocess.Popen(args, **kwargs)
+    if input is None and serving() and os.path.basename(args[0]) == 'metallib' and 'stdin' not in kwargs:
+        r = Served.run(args)   # dmsh_build.mac_compile's second step
+        if r and not r.returncode: return r
+    proc = spawn_start(args, **kwargs)
     with proc:
         try:
             stdout, stderr = proc.communicate(input, timeout=timeout)
@@ -65,6 +73,49 @@ def spawn_run(args, *, input=None, capture_output=False, timeout=None, check=Fal
         if check and retcode:
             raise subprocess.CalledProcessError(retcode, proc.args, output=stdout, stderr=stderr)
     return subprocess.CompletedProcess(proc.args, retcode, stdout, stderr)
+
+
+class Served:
+    """One compiler that stays (`metal --serve`, DM_METAL_SERVE=1): a Mac without Xcode compiles through Metal.framework, which starts a compiler service for each process that asks.
+    That start is most of a small shader's time, so the same process is asked again. Request and answer: see the tool, NXRemaster tools/toolbox/xcrun.m."""
+    idle, lock = [], threading.Lock()
+
+    def __init__(self, tool): self.tool, self.asked = tool, 0; self.p = spawn_start([tool, '--serve'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def ask(self, args, source):
+        w, r = cast(Any, self.p.stdin), cast(Any, self.p.stdout); args = [os.fsencode(a) for a in args]
+        w.write(b'%d %d\n' % (len(args), len(source)) + b''.join(b'%d\n' % len(a) + a for a in args) + source); w.flush()
+        head = r.readline().split()
+        if len(head) != 2: raise OSError('the compiler ended')
+        said = r.read(int(head[1])); self.asked += 1
+        return int(head[0]), said
+
+    def end(self):
+        for f in (self.p.stdin, self.p.stdout):
+            try: cast(Any, f).close()
+            except OSError: pass
+        self.p.wait()
+
+    @classmethod
+    def run(cls, args, source=b''):
+        """args: [.../metal or .../metallib, its arguments]. None when no such compiler answers: the caller then starts the tool itself"""
+        tool = os.path.join(os.path.dirname(args[0]), 'metal')
+        with cls.lock: s = cls.idle.pop() if cls.idle else None
+        try: s = s or cls(tool); rc, said = s.ask([os.path.basename(args[0]), *args[1:]], source)
+        except (OSError, ValueError):
+            if s: s.end()
+            return None
+        if s.asked >= 2000: s.end()   # nothing a compiler holds on to grows without end
+        else:
+            with cls.lock: cls.idle.append(s)
+        return subprocess.CompletedProcess(args, rc, b'', said)
+
+    @classmethod
+    def forget(cls): cls.idle, cls.lock = [], threading.Lock()   # a forked worker: the parent's compilers are the parent's
+
+
+def serving(): return os.environ.get('DM_METAL_SERVE') == '1'
+if hasattr(os, 'register_at_fork'): os.register_at_fork(after_in_child=Served.forget)
 
 
 def make(metal):
@@ -109,6 +160,12 @@ def compile(metal, msl, air):
         r = _run([*metal, '-include-pch', pch], msl, air, capture_output=True, text=False)
         if not r.returncode:
             sys.stderr.buffer.write(cast(bytes, r.stderr)); sys.stderr.flush()
+            return
+    if serving():
+        with open(msl, 'rb') as f: source = f.read()
+        r = Served.run([*metal, '-x', 'metal', '-', '-o', air], source)
+        if r and not r.returncode:
+            sys.stderr.buffer.write(r.stderr); sys.stderr.flush()
             return
     try: _run(metal, msl, air, check=True)
     except subprocess.CalledProcessError: print(f'{msl}: does not compile (the messages above say <stdin>)', file=sys.stderr, flush=True); raise

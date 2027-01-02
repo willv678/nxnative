@@ -168,6 +168,7 @@ DM_MEM_CAP_GB	switch	`=<GB>`: the memory watchdog exits when resident memory exc
 DM_MENU_BUTTON	player	iPhone and iPad in-game menu button (startup-only): `dim` (default) dims the draggable gear to 25% after three idle seconds and brightens when touched; `fade` fades it to 0% until any touch reveals it without opening the menu; `off` hides it completely
 DM_METAL_CAPTURE	diagnostic	`=1` makes `build_ipa.sh` produce a build that can write GPU frame captures (`MetalCaptureEnabled` in `Info.plist`), for `DM_GPU_CAPTURE`
 DM_METAL_HUD	player	`1` shows Apple's Metal performance HUD over the game (frame rate, frame and GPU time, memory)
+DM_METAL_SERVE	diagnostic	`=1`, for a shader build on a Mac without Xcode: the `metal` in `PATH` is NXRemaster's stand-in, which compiles through Metal.framework, and each worker keeps one (`metal --serve`, `dm/gfx/tools/dmsh_pch.py`) instead of starting one for each shader
 DM_MIC	player	`1` lets a game use the Mac, iPhone, or iPad microphone through SDK polling/event-based input streams or legacy AudioIn, after OS permission is granted. Off by default. Packed apps ask before launching the host, including with the settings screen hidden
 DM_MIC_DEVICE	player	Core Audio input device UID for Mac microphone capture. Unset or `default` follows the system default. If the selected device is absent, capture uses the system default until it returns
 DM_MIC_GAIN	player	Gain on the microphone before the soft limiter, from 1 to 8 (default 1)
