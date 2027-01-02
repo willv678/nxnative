@@ -3845,10 +3845,12 @@ static inline int lop_on(void);
 static uint32_t rop_word(const uint8_t *lm) { return rop_word_for(g_pass.cfmt, lm, S.color.blend_en, S.blend, lop_on()); }   // lm as bz_word's
 // The two words at fragment buffer DMSH_BLEND_BUFFER (zero, round), for every draw of a shader that reads them: a copy in the frame arena per value and pass, as at_bind.
 // lm is the draw's map, the one its pipeline was made with (draw_ passes its copy: it clears g_pso_lmap once it has the pipeline)
-static uint32_t g_bz_last[2];   // the words bz_bind bound last (t_blend_zero, t_rop_round)
+static uint32_t g_bz_last[3];   // the words bz_bind bound last (t_blend_zero, t_rop_round)
 static uint64_t g_bz_gpu, g_bz_pass, g_bz_sgen;
 static __attribute__((noinline)) void bz_bind_slow(__unsafe_unretained id<MTLCommandEncoder> en, const uint8_t *lm) {
-    uint32_t v[2] = {bz_word(lm), rop_word(lm)};
+    // third word: 1 / the factor DM_TARGET_SCALE made this pass's targets at, as a float: a shader that counts in pixels (a lamp list per tile, a place on the screen
+    // from gl_FragCoord) multiplies its pixel position by it and is back in the game's own pixels. ASTRAL CHAIN read past its tile lists without it: a GPU hang
+    uint32_t v[3] = {bz_word(lm), rop_word(lm), 0}; float px = (float)(1.0 / (g_pass.ts ? g_pass.ts : 1.0)); memcpy(&v[2], &px, 4);
     if (!g_bz_gpu || g_bz_pass != g_pass.serial || memcmp(v, g_bz_last, sizeof v)) {
         __unsafe_unretained id<MTLBuffer> b; arena_at at = arena_take_u(16, &b); (void)b;
         memset(at.cpu, 0, 16); memcpy(at.cpu, v, sizeof v);
