@@ -5494,12 +5494,13 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
         g_stat_args_patch++;
         return 1;
     }
-    if (base_ok && pgen_dirty && !g_args_geo_only && args_cbuf_only(sh) && args_pool_patchable(sh)) {
+    // With replacement textures (DM_TEX_OVERRIDE_DIR) a block whose textures changed is made whole: only encode_args_slow looks each one up (nxr_bind)
+    if (!g_nxr_bind_on && base_ok && pgen_dirty && !g_args_geo_only && args_cbuf_only(sh) && args_pool_patchable(sh)) {
         int pr = encode_args_patch_pool(en, sh, nvn_stage, metal_vertex, render_binding);
         if (pr != 0) return pr > 0 ? 1 : 0;
     }
     if (reusable && args_cbuf_only(sh) && encode_args_patch_cb(en, sh, nvn_stage, metal_vertex)) return 1;
-    if (live && !base_ok && !pgen_dirty && !g_args_geo_only && sh->ab_other_gen == g_args_other_gen[nvn_stage] && args_slot_patchable(sh)) {
+    if (!g_nxr_bind_on && live && !base_ok && !pgen_dirty && !g_args_geo_only && sh->ab_other_gen == g_args_other_gen[nvn_stage] && args_slot_patchable(sh)) {
         int sp = encode_args_patch_slots(en, sh, nvn_stage, metal_vertex, render_binding);
         if (sp != 0) return sp > 0 ? 1 : 0;
     }
